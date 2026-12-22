@@ -466,7 +466,7 @@ fn surface_lost_warning(e: &std::io::Error) -> RunWarningDto {
         code: "surface-results".to_string(),
         message: format!(
             "The 2D surface results could not be saved, so this run has none to \
-             show: {e}. Its network results are complete"
+             show: {e}. Its network results are complete."
         ),
         element_id: None,
         // About the file, not about a moment of the simulation.
