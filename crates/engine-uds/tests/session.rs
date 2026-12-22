@@ -6686,3 +6686,60 @@ fn a_mesh_model_is_served() {
         assert!(err.to_string().contains("Manning"), "{err}");
     }
 }
+
+/// §3.2: re-routing runoff onto a plane that has no area keeps the water.
+///
+/// The routed share used to be deducted from the source plane and handed
+/// to nothing, so half the runoff left the model in either direction. The
+/// parcel routes to its outlet instead, which is the same model with
+/// `OUTLET` written.
+#[test]
+fn runoff_rerouted_to_a_plane_with_no_area_reaches_the_outlet() {
+    for (imperv, direction) in [(100.0, "PERVIOUS"), (0.0, "IMPERVIOUS")] {
+        let run = |route: &str| {
+            // No infiltration, so everything the source plane sheds is runoff.
+            let inp = runoff_model(imperv, 25.0, "HORTON")
+                .replace("25  OUTLET", &format!("25  {route}"))
+                .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0");
+            let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+            sim.run();
+            let surf = sim.ledgers().surface.expect("surface ledger");
+            (sim.report().inflow, surf.error_percent)
+        };
+        let (outlet, _) = run("OUTLET");
+        let (rerouted, error) = run(&format!("{direction}  50"));
+        assert!(outlet > 0.0);
+        assert!(
+            error.abs() < 0.01,
+            "{direction} at {imperv}% impervious leaves {error}% of the surface unaccounted"
+        );
+        assert_eq!(
+            rerouted, outlet,
+            "{direction} at {imperv}% impervious delivered {rerouted} m³, not {outlet}"
+        );
+    }
+}
+
+/// §3.2: where the receiving plane does have area, re-routing still
+/// happens. The guard above must not turn a declared re-routing off.
+#[test]
+fn runoff_rerouted_to_a_plane_with_area_still_crosses_it() {
+    for direction in ["PERVIOUS", "IMPERVIOUS"] {
+        let run = |route: &str| {
+            let inp = runoff_model(50.0, 25.0, "HORTON")
+                .replace("25  OUTLET", &format!("25  {route}"))
+                .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0");
+            let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+            sim.run();
+            let surf = sim.ledgers().surface.expect("surface ledger");
+            assert!(surf.error_percent.abs() < 0.01, "{}", surf.error_percent);
+            sim.report().inflow
+        };
+        let outlet = run("OUTLET");
+        let rerouted = run(&format!("{direction}  50"));
+        assert!(
+            (rerouted - outlet).abs() > 1e-6 * outlet,
+            "{direction} re-routing changed nothing: {rerouted} against {outlet}"
+        );
+    }
+}

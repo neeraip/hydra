@@ -137,7 +137,10 @@ the parcel system exactly as a node-bound runoff does (the predecessor's
 own self-outlet does the same — its run-on step skips the self case and
 its node inflow reads node outlets only — which is why §14.15 spells a
 surface outlet that way); a fraction of impervious runoff
-may re-route onto the pervious sub-area or (exclusively) the reverse; and
+may re-route onto the pervious sub-area or (exclusively) the reverse, but
+only where the receiving plane has area: a parcel whose receiving plane has
+none, whether by its impervious percentage or because control measures
+occupy all of it, routes to its outlet as if no re-routing were declared; and
 $n = 0$ bypasses routing entirely — ponded water above depression storage
 converts to runoff each step — permitting runoff-coefficient emulation.
 The width parameter is the calibration handle and carries the predecessor's

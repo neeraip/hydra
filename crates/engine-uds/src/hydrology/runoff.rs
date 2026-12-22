@@ -91,6 +91,21 @@ impl GageRain {
     }
 }
 
+/// The §3.2 internal re-routing a parcel can carry out: the declared one,
+/// or the outlet where the receiving plane has no area to receive on.
+fn effective_routing(declared: SubareaRouting, sub: &[Subarea; 3]) -> SubareaRouting {
+    let receiving_area = match declared {
+        SubareaRouting::Pervious => sub[2].area,
+        SubareaRouting::Impervious => sub[0].area + sub[1].area,
+        SubareaRouting::Outlet => return declared,
+    };
+    if receiving_area > 0.0 {
+        declared
+    } else {
+        SubareaRouting::Outlet
+    }
+}
+
 /// One sub-area's reservoir.
 #[derive(Debug, Clone, Copy)]
 struct Subarea {
@@ -760,7 +775,7 @@ impl Surface {
             let mut degraded = false;
             let (imp_in, perv_in) = (input, perv_input);
             let mut runoff = [0.0_f64; 3];
-            match p.routing {
+            match effective_routing(p.routing, &p.sub) {
                 SubareaRouting::Pervious => {
                     // Impervious first; a fraction of its runoff becomes
                     // extra input on the pervious plane.
@@ -768,11 +783,7 @@ impl Surface {
                         runoff[i] = p.sub[i].advance(imp_in - e, dt, &mut degraded);
                     }
                     let routed = (runoff[0] + runoff[1]) * p.frac_routed;
-                    let extra = if p.sub[2].area > 0.0 {
-                        routed / dt / p.sub[2].area
-                    } else {
-                        0.0
-                    };
+                    let extra = routed / dt / p.sub[2].area;
                     runoff[2] = p.sub[2].advance(perv_in + extra - e - f_rate, dt, &mut degraded);
                     runoff[0] *= 1.0 - p.frac_routed;
                     runoff[1] *= 1.0 - p.frac_routed;
@@ -781,11 +792,7 @@ impl Surface {
                     runoff[2] = p.sub[2].advance(perv_in - e - f_rate, dt, &mut degraded);
                     let routed = runoff[2] * p.frac_routed;
                     let a_imp = p.sub[0].area + p.sub[1].area;
-                    let extra = if a_imp > 0.0 {
-                        routed / dt / a_imp
-                    } else {
-                        0.0
-                    };
+                    let extra = routed / dt / a_imp;
                     for i in 0..2 {
                         runoff[i] = p.sub[i].advance(imp_in + extra - e, dt, &mut degraded);
                     }
