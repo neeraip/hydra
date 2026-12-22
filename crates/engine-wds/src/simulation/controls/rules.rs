@@ -1,47 +1,37 @@
-use crate::{ActionValue, LinkState, Network, NodeState};
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
+use crate::{ActionValue, LinkKind, LinkState, LinkStatus, Network, NodeState};
 
 use super::premises::evaluate_premises;
 use super::simple::{resolve_control_action, CONST_HP_INIT_FLOW_M3S};
 
 /// Evaluates §4.2 rules against the current hydraulic state at time `t`.
 ///
-/// Returns `Some(actions)` when at least one THEN action differs from the
-/// current link state (i.e., at least one rule "fires" per §4.2.1 step 3).
-/// The returned vector contains the conflict-resolved set of actions (both THEN
-/// actions from fired rules and ELSE actions from non-fired rules with ELSE
-/// clauses), ready for application by [`apply_link_actions`].
+/// Every rule contributes its THEN actions (premise true) or its ELSE actions
+/// (premise false) to one pending set. The set is resolved to one winner per
+/// link, and only then are the winners that change nothing dropped (§4.2.3).
+/// What is left is ready for [`apply_link_actions`], at most one action per
+/// link.
 ///
-/// Returns `None` when no actions are produced at all.
-/// When no THEN fires but ELSE actions exist, still returns `Some` so ELSE
-/// actions are applied (§4.2.3).
-///
-/// The boolean flag in the return indicates whether any THEN rule fired
-/// (true = terminate sub-step loop; false = continue).
-///
-/// Conflict resolution (§4.2.3): when two or more actions target the same
-/// `(link, attribute)` pair, the action from the rule with the **numerically
-/// highest priority value** wins.
+/// Returns `None` when no action is left. The boolean says whether any
+/// remaining action came from a THEN clause.
 pub(crate) fn eval_rules(
     network: &Network,
     node_states: &[NodeState],
     link_states: &[LinkState],
     t: f64,
 ) -> Option<(Vec<(usize, ActionValue)>, bool)> {
-    struct Pending {
+    struct Pending<'a> {
         link: usize,
-        value: ActionValue,
+        value: &'a ActionValue,
         priority: f64,
         is_then: bool,
-        is_status: bool,
     }
 
-    let pending_cap: usize = network
-        .rules
-        .iter()
-        .map(|r| r.then_actions.len().max(r.else_actions.len()))
-        .sum();
-    let mut pending: Vec<Pending> = Vec::with_capacity(pending_cap);
-    let mut any_then_fire = false;
+    // One entry per link, and where each link's entry sits.
+    let mut winners: Vec<Pending> = Vec::new();
+    let mut slot_of: HashMap<usize, usize> = HashMap::new();
 
     for rule in &network.rules {
         let premise_true = evaluate_premises(&rule.premises, network, node_states, link_states, t);
@@ -52,83 +42,61 @@ pub(crate) fn eval_rules(
         };
 
         for action in actions {
-            let link_1based = action.link;
-            if link_1based < 1 || link_1based > link_states.len() {
+            if action.link < 1 || action.link > link_states.len() {
                 continue;
             }
-            let link = link_1based - 1;
-            let is_status = matches!(action.value, ActionValue::Status(_));
-
-            if premise_true {
-                let differs = match &action.value {
-                    ActionValue::Status(s) => *s != link_states[link].status,
-                    ActionValue::Setting(v) => *v != link_states[link].setting,
-                };
-                if differs {
-                    any_then_fire = true;
-                }
-            }
-
-            pending.push(Pending {
-                link,
-                value: action.value.clone(),
+            let candidate = Pending {
+                link: action.link - 1,
+                value: &action.value,
                 priority: rule.priority,
                 is_then: premise_true,
-                is_status,
-            });
+            };
+            match slot_of.entry(candidate.link) {
+                Entry::Vacant(slot) => {
+                    slot.insert(winners.len());
+                    winners.push(candidate);
+                }
+                Entry::Occupied(slot) => {
+                    let holder = &mut winners[*slot.get()];
+                    // Strictly higher: a tie stays with the first listed.
+                    if candidate.priority > holder.priority {
+                        *holder = candidate;
+                    }
+                }
+            }
         }
     }
 
-    if !any_then_fire {
-        let mut else_pending: Vec<&Pending> = Vec::with_capacity(pending.len());
-        for p in &pending {
-            if !p.is_then {
-                else_pending.push(p);
-            }
-        }
-        if else_pending.is_empty() {
-            return None;
-        }
-
-        let mut else_sorted = else_pending;
-        else_sorted.sort_by(|a, b| {
-            b.priority
-                .partial_cmp(&a.priority)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mut seen: std::collections::HashSet<(usize, bool)> =
-            std::collections::HashSet::with_capacity(else_sorted.len());
-        let mut result: Vec<(usize, ActionValue)> = Vec::with_capacity(else_sorted.len());
-        for p in else_sorted {
-            let key = (p.link, p.is_status);
-            if seen.insert(key) {
-                result.push((p.link, p.value.clone()));
-            }
-        }
-        if result.is_empty() {
-            return None;
-        }
-        return Some((result, false));
-    }
-
-    pending.sort_by(|a, b| {
-        b.priority
-            .partial_cmp(&a.priority)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    winners.retain(|w| {
+        action_changes_link(w.value, &network.links[w.link].kind, &link_states[w.link])
     });
+    if winners.is_empty() {
+        return None;
+    }
+    let any_then = winners.iter().any(|w| w.is_then);
+    let actions = winners
+        .into_iter()
+        .map(|w| (w.link, w.value.clone()))
+        .collect();
+    Some((actions, any_then))
+}
 
-    let mut seen: std::collections::HashSet<(usize, bool)> =
-        std::collections::HashSet::with_capacity(pending.len());
-    let mut result: Vec<(usize, ActionValue)> = Vec::with_capacity(pending.len());
-    for p in pending {
-        let key = (p.link, p.is_status);
-        if seen.insert(key) {
-            result.push((p.link, p.value));
+/// Whether a winning rule action would change the link it names (§4.2.3).
+///
+/// A pipe's setting only means closed (zero) or open, and a status action
+/// leaves the stored setting alone, so for a pipe the status is compared too.
+fn action_changes_link(value: &ActionValue, kind: &LinkKind, state: &LinkState) -> bool {
+    match value {
+        ActionValue::Status(s) => *s != state.status,
+        ActionValue::Setting(v) => {
+            let implied = if *v == 0.0 {
+                LinkStatus::Closed
+            } else {
+                LinkStatus::Open
+            };
+            *v != state.setting || (matches!(kind, LinkKind::Pipe(_)) && implied != state.status)
         }
     }
-
-    Some((result, true))
 }
 
 /// Applies a conflict-resolved set of link actions to `link_states`.
@@ -305,6 +273,30 @@ mod tests {
             ActionValue::Setting(value) => assert_eq!(*value, 2.0),
             _ => panic!("expected setting action"),
         }
+    }
+
+    #[test]
+    fn pump_already_at_the_ordered_speed_is_left_alone() {
+        // §4.2.3: only a pipe's setting stands for its status. A pump the
+        // solver has shut for want of head is already at the speed ordered,
+        // so the action changes nothing and must not shorten the period.
+        let network = pump_network_with_rules(vec![Rule {
+            priority: 1.0,
+            premises: vec![],
+            then_actions: vec![],
+            else_actions: vec![RuleAction {
+                link: 1,
+                value: ActionValue::Setting(1.2),
+            }],
+        }]);
+        let state = |setting| LinkState {
+            status: LinkStatus::XHead,
+            setting,
+            ..LinkState::default()
+        };
+        let nodes = [NodeState::default()];
+        assert!(eval_rules(&network, &nodes, &[state(1.2)], 0.0).is_none());
+        assert!(eval_rules(&network, &nodes, &[state(1.0)], 0.0).is_some());
     }
 
     #[test]
