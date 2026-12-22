@@ -276,6 +276,30 @@ mod tests {
     }
 
     #[test]
+    fn actions_naming_no_link_are_skipped() {
+        // Link indices are 1-based: 0 and one past the end name nothing, and
+        // must not stop the rule's other action from standing.
+        let close = |link| RuleAction {
+            link,
+            value: ActionValue::Status(LinkStatus::Closed),
+        };
+        let network = pump_network_with_rules(vec![Rule {
+            priority: 1.0,
+            premises: vec![],
+            then_actions: vec![],
+            else_actions: vec![close(0), close(2), close(1)],
+        }]);
+        let open = LinkState {
+            status: LinkStatus::Open,
+            ..LinkState::default()
+        };
+        let (actions, _) = eval_rules(&network, &[NodeState::default()], &[open], 0.0)
+            .expect("the valid action stands");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].0, 0);
+    }
+
+    #[test]
     fn pump_already_at_the_ordered_speed_is_left_alone() {
         // §4.2.3: only a pipe's setting stands for its status. A pump the
         // solver has shut for want of head is already at the speed ordered,
