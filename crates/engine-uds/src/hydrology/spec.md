@@ -317,7 +317,10 @@ conductivity, capped by aquifer storability where §4.1 is modelled;
 evapotranspiration cascades top-down with the predecessor's suppression
 rules, and has the first claim in the surface and soil layers: intake is
 limited to the surface water it leaves, and percolation to the drainable
-water it leaves; the underdrain is the power relation $q_3 = C_{3D} h_3^{\eta_{3D}}$
+water it leaves (the vegetative swale is the exception: its evaporation,
+infiltration, and outflow draw on the channel together, sharing by one
+factor where they would empty it, as **Advance** below states); the
+underdrain is the power relation $q_3 = C_{3D} h_3^{\eta_{3D}}$
 with its head regimes — the head is the storage layer's water depth, and
 only once storage is full does it stack upward: first the saturated-excess
 fraction of the soil layer, $(\theta_2 - \theta_{FC})/(\phi_2 -
