@@ -15,6 +15,7 @@ import {
   engineByKey,
   fetchProjectsShared,
   loadProjectNetwork,
+  ModelLoadError,
   type Project,
   type ProjectView,
   useEngines,
@@ -24,6 +25,7 @@ import { fetchInto } from "./hooks/fetchInto";
 import { formatIpcError, onIpcError } from "./hooks/ipc";
 import { useNetworkData } from "./hooks/NetworkDataContext";
 import { useNetworkVersion } from "./hooks/NetworkVersionContext";
+import { type NetworkLoad, settleNetworkLoad } from "./networkLoad";
 import { startPerfSpan } from "./perfTrace";
 import { reselectsCurrentView } from "./projectViewNav";
 import { SimulationProvider } from "./SimulationContext";
@@ -490,6 +492,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // and NOT on scenario switches, where keeping the old geometry visible while
   // the sibling scenario loads is deliberate.
   const networkDataProjectRef = useRef<string | null>(null);
+  // Persistent record of a failed model load (e.g. the INP was hand-edited
+  // outside Hydra and no longer parses). Toasts vanish; this feeds a durable
+  // issue in the Issues panel until the next successful load clears it.
+  const [networkLoadFailure, setNetworkLoadFailure] = useState<string | null>(
+    null,
+  );
+  // The failure of a scenario the base model was just shown in place of,
+  // handed to the load that making the base active starts.
+  const scenarioFallbackRef = useRef<{
+    projectId: string;
+    failure: string | null;
+  } | null>(null);
   useEffect(() => {
     if (!s.activeProjectId) return;
     let cancelled = false;
@@ -502,6 +516,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (networkDataProjectRef.current !== projectId) {
       networkDataProjectRef.current = projectId;
       clearNetworkData();
+      setNetworkLoadFailure(null);
     }
 
     const delay = (ms: number) =>
@@ -509,36 +524,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
         window.setTimeout(resolve, ms);
       });
 
+    // Resolves null only when this effect run was superseded.
     const loadWithRetry = async (
       targetScenarioId: string | null,
       attempts = 3,
-    ) => {
+    ): Promise<NetworkLoad | null> => {
       const loadSpan = startPerfSpan("network-load-with-retry", {
         projectId,
         scenarioId: targetScenarioId ?? "base",
         maxAttempts: attempts,
       });
       try {
+        let outcome: NetworkLoad = { status: "absent" };
         for (let i = 0; i < attempts; i += 1) {
           const attemptSpan = startPerfSpan("network-load-attempt", {
             projectId,
             scenarioId: targetScenarioId ?? "base",
             attempt: i + 1,
           });
-          let snapshot: Awaited<ReturnType<typeof loadProjectNetwork>>;
           try {
-            snapshot = await loadProjectNetwork(projectId, targetScenarioId);
+            const network = await loadProjectNetwork(
+              projectId,
+              targetScenarioId,
+            );
+            outcome = network
+              ? { status: "loaded", network }
+              : { status: "absent" };
           } catch (err) {
-            // Decode failure (frontend/backend layout mismatch) — not
-            // retryable; end the span and let the outer catch surface it.
-            attemptSpan.end({ loaded: false, error: true });
-            throw err;
+            if (!(err instanceof ModelLoadError)) {
+              // Decode failure (frontend/backend layout mismatch) — not
+              // retryable; end the span and let the outer catch surface it.
+              attemptSpan.end({ loaded: false, error: true });
+              throw err;
+            }
+            outcome = { status: "failed", reason: err.message };
           }
-          attemptSpan.end({ loaded: snapshot !== null });
+          attemptSpan.end({ loaded: outcome.status === "loaded" });
           if (cancelled) return null;
-          if (snapshot !== null) {
+          if (outcome.status === "loaded") {
             loadSpan.end({ loaded: true, attempt: i + 1 });
-            return snapshot;
+            return outcome;
           }
           if (i < attempts - 1) {
             await delay(120 * (i + 1));
@@ -546,54 +571,51 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         }
         loadSpan.end({ loaded: false });
-        return null;
+        return outcome;
       } catch (err) {
         loadSpan.end({ loaded: false, error: true });
         throw err;
       }
     };
 
+    // Set by the run before this one when it fell back to the base model.
+    const fallback = scenarioFallbackRef.current;
+    scenarioFallbackRef.current = null;
+    const carried =
+      scenarioId === null && fallback?.projectId === projectId
+        ? fallback.failure
+        : null;
+
     void (async () => {
       try {
-        const net = await loadWithRetry(scenarioId);
-        if (cancelled) return;
-        if (net !== null) {
-          primeNetworkData(net);
-          setNetworkLoadFailure(null);
-          bumpNetwork();
-          return;
+        const target = await loadWithRetry(scenarioId);
+        if (cancelled || target === null) return;
+        // Recover to the base model if a scenario-specific load fails.
+        let base: NetworkLoad | undefined;
+        if (scenarioId !== null && target.status !== "loaded") {
+          const baseLoad = await loadWithRetry(null);
+          if (cancelled || baseLoad === null) return;
+          base = baseLoad;
         }
 
-        // A base-model load that comes back absent is not a failure: the
-        // project has no model yet (freshly created and never imported).
-        // Prime an empty snapshot so the store leaves the loading state that
-        // `clearNetworkData` entered — without this the app sits in
-        // `loading` forever and consumers keep rendering whatever was there.
-        if (scenarioId === null) {
-          primeNetworkData({ nodes: [], links: [] });
-          setNetworkLoadFailure(null);
-          bumpNetwork();
-          return;
+        const settled = settleNetworkLoad({ target, base, carried });
+        primeNetworkData(settled.network);
+        setNetworkLoadFailure(settled.failure);
+        if (settled.showBase) {
+          scenarioFallbackRef.current = {
+            projectId,
+            failure: settled.failure,
+          };
+          setS((prev) => {
+            if (
+              prev.activeProjectId !== projectId ||
+              prev.activeScenarioId !== scenarioId
+            )
+              return prev;
+            return { ...prev, activeScenarioId: null };
+          });
         }
-
-        // Recover to base model if a scenario-specific load fails.
-        if (scenarioId !== null) {
-          const baseNet = await loadWithRetry(null);
-          if (cancelled) return;
-          if (baseNet !== null) {
-            primeNetworkData(baseNet);
-            setNetworkLoadFailure(null);
-            setS((prev) => {
-              if (
-                prev.activeProjectId !== projectId ||
-                prev.activeScenarioId !== scenarioId
-              )
-                return prev;
-              return { ...prev, activeScenarioId: null };
-            });
-            bumpNetwork();
-          }
-        }
+        bumpNetwork();
       } catch (err) {
         // `loadProjectNetwork` throws on snapshot decode failures — without
         // this catch the async IIFE turned them into unhandled rejections.
@@ -997,17 +1019,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const recentIpcToastRef = useRef<{ message: string; at: number } | null>(
     null,
   );
-  // Persistent record of a failed model load (e.g. the INP was hand-edited
-  // outside Hydra and no longer parses). Toasts vanish; this feeds a durable
-  // issue in the Issues panel until the next successful load clears it.
-  const [networkLoadFailure, setNetworkLoadFailure] = useState<string | null>(
-    null,
-  );
   useEffect(
     () =>
       onIpcError((cmd, err) => {
         const message = `Backend error (${cmd}): ${formatIpcError(err)}`;
-        if (cmd === "load_project_network" || cmd === "get_network_snapshot") {
+        // `load_project_network` is settled by the effect that asked, which
+        // knows whether a retry or the base model answered in the end.
+        if (cmd === "get_network_snapshot") {
           setNetworkLoadFailure(formatIpcError(err));
         }
         const now = Date.now();
