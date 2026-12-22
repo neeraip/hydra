@@ -383,6 +383,9 @@ pub const QUANTITIES: &[QuantityDescriptor] = &[
     // storm totals read in millimetres and inches.
     q("precipitation", "mm", "in", 0.039_370_1, 0.0, 1, 2),
     q("area", "ha", "ac", 2.471_05, 0.0, 2, 2),
+    // Water surface of a storage unit, distinct from the catchment "area"
+    // above: a small tank in hectares rounds to nothing.
+    q("surfaceArea", "m²", "ft²", 10.763_910_4, 0.0, 2, 1),
     q("volume", "m³", "ft³", 35.314_7, 0.0, 1, 0),
     // A pollutant declares which of these three its concentrations are
     // in (§2.8), so a result variable carries the key matching its own
@@ -505,7 +508,7 @@ fn own_attributes(kind_id: &str) -> Vec<AttributeDescriptor> {
             // depth. One number cannot describe a tabulated or fitted
             // relation, and an element that has no such value carries no
             // row for it (§4.5.1) rather than a misleading one.
-            rw("surfaceArea", "Surface area", num(), Some("area")),
+            rw("surfaceArea", "Surface area", num(), Some("surfaceArea")),
         ],
         "raingage" => vec![
             attr("format", "Data format", text(), None),
@@ -1755,6 +1758,31 @@ mod tests {
             assert!(v.quantity.is_some(), "{} carries no quantity", v.id);
         }
         assert!(vars.iter().any(|v| v.id == "depth"));
+    }
+
+    /// A storage unit's area is held in m² and served as it is held. Under
+    /// the catchment "area" (hectares) the same number reads ten thousand
+    /// times too large.
+    #[test]
+    fn a_storage_area_is_in_square_metres_and_a_catchment_area_in_hectares() {
+        let label = |kind: &str, key: &str| {
+            let a = attribute_schema(kind)
+                .into_iter()
+                .find(|a| a.key == key)
+                .expect("attribute");
+            let q = a.quantity.expect("quantity");
+            QUANTITIES
+                .iter()
+                .find(|d| d.key == q.as_str())
+                .map(|d| (d.si_label, d.us_label))
+                .expect("descriptor")
+        };
+        assert_eq!(label("storage", "surfaceArea"), ("m²", "ft²"));
+        assert_eq!(label("subcatchment", "area"), ("ha", "ac"));
+
+        let q = QUANTITIES.iter().find(|q| q.key == "surfaceArea").unwrap();
+        // A large pond still reads right at the one decimal ft² shows.
+        assert!((q.si_to_us(100_000.0 * 0.3048 * 0.3048) - 100_000.0).abs() < 0.05);
     }
 
     #[test]
