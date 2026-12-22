@@ -299,9 +299,10 @@ Library, CLI and GUI stay on separate branches because of the release tracks.
 | 11 | `fix/cli-output-collision` | 747ef3f8 | surface2 |
 | 12 | `fix/epanet-reliability-units` | 39ed1f3b | wds1 |
 | 13 | `fix/gui-aux-collision` | b0026d16 | gui1 |
-| 14 | `fix/gui-staleness` | 45cac20d | gui3, gui4 |
-| 15 | `fix/gui-silent-failures` | 9a6fbd2e | gui2, gui9 |
+| 14 | `fix/gui-staleness` | 93ade5ea | gui3, gui4, and input files (see below) |
+| 15 | `fix/gui-silent-failures` | 5d4c1b1d | gui2, gui9, and lost 2D results (see below) |
 | 16 | `fix/gui-aquifer-defaults` | 849cf172 | follow-up to 1, see below |
+| 17 | `fix/gui-storage-tidal-units` | ec48bbee | drainage editor units, see below |
 
 Conflicts to expect, and how the test merge settled them:
 
@@ -311,10 +312,13 @@ Conflicts to expect, and how the test merge settled them:
   `build_network(bytes, mode)`, reading `String::from_utf8_lossy(strip_bom(bytes))`.
 - **11 after 10**, `cli/tests/cli.rs`: keep both sets of tests.
 - **14 after 13**, `gui/src/commands/run_queue.rs`: keep the `base_text` lookup
-  and the three-argument `open_uds_with_aux`, passing `app_data`, not `&app_data`.
-- **15 after 14**, no textual conflict but it does not compile:
-  `gui/src/commands/simulation.rs` needs `model_hash: None,` in the
-  `RunContext` of two tests.
+  and the three-argument `open_uds_with_aux`, passing `app_data`, not
+  `&app_data`. Keep branch 14's record of the files read, made inside branch
+  13's `aux_bytes` under the name `stored_file` resolved to, or the plain name
+  when there is no file. One test in `aux_files.rs` then needs
+  `let (mut sim, ..)`.
+- **15 after 14**, `gui/src/commands/simulation.rs`: tests that build a
+  `RunContext` need `inputs: RunInputs::default(),`.
 
 Branch 2 is on `origin` as `fix/uds-surface-balance-v2`, because a pushed commit
 was amended. `origin/fix/uds-surface-balance` is an older copy; ignore it.
@@ -358,6 +362,16 @@ merged build. The water distribution byte gate is identical on all 11 models.
   percolation 0.002 in/hr, initial moisture 0.30. The two elevations stay at 0.
   The same branch fixes conductivity and deep percolation, which were shown and
   stored in m/s under a mm/hr label.
+- **Drainage editor units** (owner's choice). Storage surface area, and the area
+  column of a storage curve, are shown and typed in m² or ft². They were shown
+  in m² under a ha or ac label and stored as typed. A tidal curve's hours are
+  hours, not seconds. Branch 17.
+- **Input files count for staleness** (owner's choice). Results show as out of
+  date when a rain, climate or interface file the run read has changed since.
+  Branch 14. External `[TIMESERIES]` files do not count, because no GUI run
+  reads them.
+- **Lost 2D results** (owner's choice). A run whose 2D results file cannot be
+  created or published finishes as Done with a warning. Branch 15.
 
 ## What a reviewer should know
 
@@ -388,8 +402,7 @@ they are outside the approved items.
 **Reports and CLI**
 
 1. Settled: see epanet-reliability-units above.
-2. `hydra report -o` can still overwrite a series, rain or climate file the
-   model names. `run` can overwrite a rain record under a misspelt section
+2. `run` can overwrite a rain record under a misspelt section
    header such as `[RAINGAGE]` with `USE RAINFALL`, the first of two files for a
    series declared twice, and a `[BACKDROP]` image. The CLI guide says all
    declared files are covered, so narrow the text or close these. A record that
@@ -431,18 +444,20 @@ they are outside the approved items.
 
 20. Auxiliary file names that differ only by case, or one file serving two
     references when one is missing. Older affected projects cannot be detected.
-21. Editing an auxiliary file does not mark results as out of date.
-22. A run whose 2D output cannot be opened still says Done.
+21. Settled: see "Input files count for staleness" above.
+22. **Fix soon.** A disk error while 2D results are being written fails the run
+    at its end and discards its network results too. The engine reports one error
+    for both files (`engine.rs`, `finish_results`), so the fix starts there.
 23. A failed load keeps the previous network in memory behind the error.
 24. The GUI and demo do not use the new `open_with_auxiliaries`.
-25. **Fix soon.** The drainage editor shows a storage unit's surface area, and a
-    storage curve's area column, in m² under a ha or ac label. It stores what is
-    typed without converting: 0.04 ha becomes 0.04 m², not 400
-    (`uds_attrs.rs:205`, `:645`, `:2145`, `collection_contents.rs:91`, and the
-    create form). An existing test asserts the wrong value.
-26. **Fix soon.** A tidal curve's "Hour of day" column holds seconds. Hour 6
-    shows as 21600, and typing 6 stores 6 seconds (`uds_attrs.rs:647`,
-    `collection_contents.rs:91`).
+25. **Fix soon.** A resumed run's 2D results hold only the part after the resume,
+    while its network results hold all of it. The GUI uses one period number for
+    both, so the surface is shown at the wrong times. By reading, not run.
+26. If an old `results.2d.out` cannot be deleted (a Windows file lock), the GUI
+    can show it as the new run's surface.
+27. Undoing a role change away from a weir is probably refused: the editor reads
+    `WeirCoeff` and accepts only `WEIR` (`uds_attrs.rs:971`,
+    `uds_create.rs:354`). By reading, not run.
 
 ## Rejected
 
