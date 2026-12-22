@@ -16,7 +16,7 @@ Hydra reports problems in three ways: **exit codes** (CLI process status), **str
 | Code | Meaning |
 |---|---|
 | `0` | Simulation completed (the report may still contain warnings) |
-| `1` | Input error: bad arguments, bad `.inp` file, missing input, HTTP 4xx, or a network validation failure |
+| `1` | Input error: bad arguments, bad `.inp` file, missing input, HTTP 4xx, an output path that names an input or another output, or a network validation failure |
 | `2` | Solver error: hydraulics or quality did not converge |
 | `3` | I/O error: write failed, permission denied, HTTP 5xx, or network failure |
 | `4` | Internal error: unexpected engine state; please report a bug |

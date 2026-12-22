@@ -6,11 +6,13 @@
 //
 // Exit codes:
 //   0 — simulation completed (warnings may appear in the report)
-//   1 — usage/input error (bad arguments, bad INP, HTTP 4xx, missing input file)
+//   1 — usage/input error (bad arguments, bad INP, HTTP 4xx, missing input file,
+//       an output path naming an input or another output)
 //   2 — solver error (non-convergence or singularity)
 //   3 — I/O error (permission denied, HTTP 5xx, network failure)
 //   4 — internal error (unexpected engine state; please report a bug)
 
+mod collisions;
 mod report_cmd;
 mod uds_cmd;
 
@@ -19,13 +21,15 @@ use std::process;
 use std::time::Instant;
 
 use clap::{CommandFactory, Parser};
+use collisions::NamedPath;
 use hydra::io;
 use hydra::{SessionError, Simulation};
 
 // Exit-code contract (see module doc above and `docs/src/getting-started/cli.md`).
 /// Simulation completed (warnings may appear in the report).
 const EXIT_OK: i32 = 0;
-/// Usage/input error (bad arguments, bad INP, HTTP 4xx, missing input file).
+/// Usage/input error (bad arguments, bad INP, HTTP 4xx, missing input file,
+/// an output path naming an input or another output).
 const EXIT_INPUT: i32 = 1;
 /// Solver error (non-convergence or singularity).
 const EXIT_SOLVER: i32 = 2;
@@ -366,6 +370,17 @@ fn run(args: &RunArgs, cli: &Cli) -> i32 {
             ));
             return EXIT_INPUT;
         }
+    }
+
+    let mut writes = Vec::new();
+    if let Some(results) = args.results.as_deref() {
+        writes.extend(collisions::results_outputs(results));
+    }
+    if let Some(summary) = args.summary.as_deref() {
+        writes.push(NamedPath::new("--summary", summary));
+    }
+    if let Err(code) = collisions::refuse(&[NamedPath::new("the model", input_path)], &writes) {
+        return code;
     }
 
     let network = match io::parse(&bytes) {

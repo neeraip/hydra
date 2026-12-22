@@ -697,3 +697,271 @@ fn checkpointing_a_distribution_model_is_refused() {
         .code(1)
         .stderr(predicate::str::contains("does not checkpoint"));
 }
+
+// ── Output paths that name another file the command needs ───────────────
+
+/// Every file directly inside `dir`, with its contents.
+fn files_in(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.is_file())
+        .map(|p| (p.clone(), std::fs::read(&p).expect("read")))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Run `args` in `dir` and require a refusal: exit 1, one input error naming
+/// both files by the words in `labels`, and the directory left as it was.
+fn assert_collision_refused(dir: &std::path::Path, args: &[&str], labels: [&str; 2]) {
+    let before = files_in(dir);
+    hydra()
+        .args(args)
+        .current_dir(dir)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("input/arguments"))
+        .stderr(predicate::str::contains("names the same file as"))
+        .stderr(predicate::str::contains(labels[0]))
+        .stderr(predicate::str::contains(labels[1]));
+    let changed = before != files_in(dir);
+    assert!(!changed, "a refused command touched a file: {args:?}");
+}
+
+/// A directory holding a water model `w.inp` and a drainage model `u.inp`,
+/// the second with `extra` appended.
+fn collision_dir(extra: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(fixture_path("four_node_loop.inp"), dir.path().join("w.inp")).expect("copy");
+    std::fs::write(
+        dir.path().join("u.inp"),
+        uds_fixture("00:30:00") + "\n" + extra,
+    )
+    .expect("write");
+    dir
+}
+
+/// `hydra run w.inp --summary w.inp` replaced the model with a report and
+/// exited 0. So did every other output flag, on both engines.
+#[test]
+fn a_run_refuses_to_overwrite_its_model() {
+    let dir = collision_dir("");
+    for (model, respelled) in [("w.inp", "./w.inp"), ("u.inp", "./u.inp")] {
+        for flag in ["--results", "--summary"] {
+            for output in [model, respelled] {
+                assert_collision_refused(
+                    dir.path(),
+                    &["run", model, flag, output],
+                    [flag, "the model"],
+                );
+            }
+        }
+    }
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--checkpoint", "u.inp"],
+        ["--checkpoint", "the model"],
+    );
+}
+
+#[test]
+fn a_run_refuses_two_outputs_in_one_file() {
+    let dir = collision_dir("");
+    for model in ["w.inp", "u.inp"] {
+        assert_collision_refused(
+            dir.path(),
+            &["run", model, "--results", "a.out", "--summary", "a.out"],
+            ["--results", "--summary"],
+        );
+    }
+    // The warnings beside the results are an output too.
+    assert_collision_refused(
+        dir.path(),
+        &[
+            "run",
+            "w.inp",
+            "--results",
+            "a",
+            "--summary",
+            "a.warnings.json",
+        ],
+        ["warnings file written beside --results", "--summary"],
+    );
+    assert_collision_refused(
+        dir.path(),
+        &[
+            "run",
+            "u.inp",
+            "--results",
+            "a",
+            "--checkpoint",
+            "a.warnings.json",
+        ],
+        ["warnings file written beside --results", "--checkpoint"],
+    );
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--checkpoint", "a", "--summary", "a"],
+        ["--checkpoint", "--summary"],
+    );
+}
+
+#[test]
+fn a_run_refuses_to_overwrite_the_checkpoint_it_resumes_from() {
+    let dir = collision_dir("");
+    hydra()
+        .args(["run", "u.inp", "--checkpoint", "a.hcp"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--resume", "a.hcp", "--results", "a.hcp"],
+        ["--resume", "--results"],
+    );
+}
+
+/// The files a drainage model declares are the user's as much as the model
+/// is: neither a flag nor the model's own SAVE may land on one.
+#[test]
+fn a_run_refuses_to_overwrite_the_files_its_model_declares() {
+    let dir = collision_dir("[FILES]\nSAVE HOTSTART end.hsf\n");
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--summary", "end.hsf"],
+        ["--summary", "SAVE HOTSTART"],
+    );
+    hydra()
+        .args(["run", "u.inp"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    assert!(dir.path().join("end.hsf").exists(), "no hotstart written");
+
+    let reading = uds_fixture("00:30:00") + "\n[FILES]\nUSE HOTSTART end.hsf\n";
+    std::fs::write(dir.path().join("u.inp"), reading).expect("write");
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--results", "end.hsf"],
+        ["--results", "USE HOTSTART"],
+    );
+
+    // The path was authored on another machine. Only its last part exists
+    // here, which is how it comes to mean the model itself.
+    let saving = uds_fixture("00:30:00") + "\n[FILES]\nSAVE RUNOFF site\\u.inp\n";
+    std::fs::write(dir.path().join("u.inp"), saving).expect("write");
+    assert_collision_refused(dir.path(), &["run", "u.inp"], ["SAVE RUNOFF", "the model"]);
+}
+
+/// Loading a hotstart and saving the end state over it is how a rolling
+/// series of runs is written. The predecessor runs it, and so does this.
+#[test]
+fn a_model_may_save_its_hotstart_over_the_one_it_used() {
+    let dir = collision_dir("[FILES]\nSAVE HOTSTART roll.hsf\n");
+    let run = || {
+        hydra()
+            .args(["run", "u.inp"])
+            .current_dir(dir.path())
+            .assert()
+            .success();
+    };
+    run();
+    let rolling =
+        uds_fixture("00:30:00") + "\n[FILES]\nUSE HOTSTART roll.hsf\nSAVE HOTSTART roll.hsf\n";
+    std::fs::write(dir.path().join("u.inp"), rolling).expect("write");
+    run();
+}
+
+/// A mesh model writes a second results file nobody named on the command
+/// line, so nobody would think to keep clear of it.
+#[test]
+fn a_run_refuses_an_output_that_lands_on_the_surface_results() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("mesh.inp"),
+        "[OPTIONS]\nFLOW_UNITS CMS\nROUTING_STEP 5\nEND_TIME 00:10:00\n\
+         [JUNCTIONS]\nJ1 10 4 0 0 0\n[OUTFALLS]\nO1 9 FREE NO\n\
+         [CONDUITS]\nC1 J1 O1 100 0.013 0 0 0 0\n\
+         [XSECTIONS]\nC1 CIRCULAR 1 0 0 0 1\n\
+         [2D_VERTICES]\n0 0 10\n1 0 10\n0 1 10\n[2D_TRIANGLES]\n0 1 2 0.02\n",
+    )
+    .expect("write");
+    assert_collision_refused(
+        dir.path(),
+        &[
+            "run",
+            "mesh.inp",
+            "--results",
+            "a.out",
+            "--summary",
+            "a.2d.out",
+        ],
+        ["surface results written beside --results", "--summary"],
+    );
+}
+
+#[test]
+fn a_report_refuses_to_overwrite_what_it_reads() {
+    let (dir, _out) = run_for_results();
+    std::fs::copy(fixture_path("four_node_loop.inp"), dir.path().join("w.inp")).expect("copy");
+    std::fs::write(dir.path().join("t.json"), "{}").expect("write");
+    std::fs::write(dir.path().join("mine.json"), "[]").expect("write");
+    let base = ["report", "--model", "w.inp", "--results", "net.out", "-o"];
+    for (extra, output, label) in [
+        (&[][..], "w.inp", "--model"),
+        (&[][..], "net.out", "--results"),
+        (&["--template", "t.json"][..], "t.json", "--template"),
+        (&["--warnings", "mine.json"][..], "mine.json", "--warnings"),
+        (
+            &[][..],
+            "net.out.warnings.json",
+            "warnings file beside --results",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.push(output);
+        args.extend_from_slice(extra);
+        assert_collision_refused(dir.path(), &args, ["--out", label]);
+    }
+}
+
+/// The guard is about files. Throwing output away, or sending it to the
+/// terminal, stays an ordinary thing to do with every flag at once.
+#[cfg(unix)]
+#[test]
+fn outputs_may_share_a_device() {
+    let dir = collision_dir("");
+    for model in ["w.inp", "u.inp"] {
+        hydra()
+            .args(["run", model, "--results", "/dev/null"])
+            .args(["--summary", "/dev/null"])
+            .current_dir(dir.path())
+            .assert()
+            .success();
+        hydra()
+            .args(["run", model, "--summary", "/dev/stdout"])
+            .current_dir(dir.path())
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty().not());
+    }
+}
+
+/// Redirecting a stream to a file makes it a regular file on some platforms.
+/// Naming the stream for two outputs is still allowed.
+#[cfg(unix)]
+#[test]
+fn a_redirected_stream_may_take_two_outputs() {
+    let dir = collision_dir("");
+    let captured = std::fs::File::create(dir.path().join("captured")).expect("create");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_hydra"))
+        .args(["run", "u.inp", "--checkpoint", "/dev/stdout"])
+        .args(["--summary", "/dev/stdout"])
+        .current_dir(dir.path())
+        .stdout(captured)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run");
+    assert!(status.success(), "{status}");
+}

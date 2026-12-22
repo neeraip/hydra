@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 
 use hydra::swmm::climate::parse_any_climate_file;
 use hydra::swmm::objects::parse_network;
-use hydra::uds::model::TemperatureSource;
+use hydra::uds::model::{FileMode, GageSource, InterfaceFiles, Network, TemperatureSource};
 use hydra::uds::simulation::engine::{OpenError, Simulation};
 
+use crate::collisions::{self, NamedPath};
 use crate::{
     emit_error, Cli, ProgressReporter, RunArgs, EXIT_INPUT, EXIT_INTERNAL, EXIT_IO, EXIT_OK,
 };
@@ -190,6 +191,7 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     // §14.15: a declared external mesh file is the caller's to read,
     // like every auxiliary.
     let mesh_file = net.overland.as_ref().and_then(|m| m.mesh_file.clone());
+    let declared = declared_reads(&net);
     drop(net);
     let mesh_text = match &mesh_file {
         Some(name) => {
@@ -420,6 +422,49 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
         }
     }
 
+    // ── Check that nothing is about to be overwritten ─────────────────────────
+    // Here because only an open session knows its control-measure reports
+    // and whether it has a surface, and nothing has been written yet.
+    let saves = match SavePaths::resolve(&args.model, &iface, &sim) {
+        Ok(saves) => saves,
+        Err(code) => return code,
+    };
+    let mut reads = vec![NamedPath::new("the model", &args.model)];
+    if let Some(path) = &args.resume {
+        reads.push(NamedPath::new("--resume", path));
+    }
+    for (label, name) in &declared {
+        let path = match resolve_aux_path(&args.model, name) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let read = NamedPath::new(*label, path);
+        reads.push(if *label == USE_HOTSTART {
+            read.in_family("hotstart")
+        } else {
+            read
+        });
+    }
+    let mut writes = saves.named();
+    if let Some(results) = args.results.as_deref() {
+        writes.extend(collisions::results_outputs(results));
+        if sim.has_overland() {
+            writes.push(NamedPath::new(
+                "the surface results written beside --results",
+                two_d_results_path(results),
+            ));
+        }
+    }
+    if let Some(path) = &args.checkpoint {
+        writes.push(NamedPath::new("--checkpoint", path));
+    }
+    if let Some(path) = &args.summary {
+        writes.push(NamedPath::new("--summary", path));
+    }
+    if let Err(code) = collisions::refuse(&reads, &writes) {
+        return code;
+    }
+
     // ── Run ───────────────────────────────────────────────────────────────────
     // The drive loop, results persistence, warning emission, and summary
     // writing are the shared per-engine dispatch in hydra::engines — only
@@ -481,12 +526,8 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
         emit_error("internal", "uds session lost its engine", None, None);
         return EXIT_INTERNAL;
     };
-    if let Some(name) = &iface.hotstart_save {
-        let path = match resolve_aux_path(&args.model, name) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        if let Err(e) = create_and_write(&path, |w| sim.save_hotstart(w)) {
+    if let Some(path) = &saves.hotstart {
+        if let Err(e) = create_and_write(path, |w| sim.save_hotstart(w)) {
             emit_error(
                 "io/hotstart",
                 &format!("hotstart file {}: {e}", path.display()),
@@ -496,12 +537,8 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
             return EXIT_IO;
         }
     }
-    if let Some(name) = &iface.outflows {
-        let path = match resolve_aux_path(&args.model, name) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        if let Err(e) = create_and_write(&path, |w| {
+    if let Some(path) = &saves.outflows {
+        if let Err(e) = create_and_write(path, |w| {
             hydra::swmm::session::write_routing_outflows(sim, w)
         }) {
             emit_error(
@@ -516,12 +553,8 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     // §14.8.1: SAVE keeps the convolved hydrograph so a later run need not
     // recompute it. SCRATCH asks for the same work and then discards it, so
     // it is not written; the results are identical either way.
-    if let Some((hydra::uds::model::FileMode::Save, name)) = &iface.rdii {
-        let path = match resolve_aux_path(&args.model, name) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        if let Err(e) = create_and_write(&path, |w| {
+    if let Some(path) = &saves.rdii {
+        if let Err(e) = create_and_write(path, |w| {
             hydra::swmm::session::write_rdii(sim, w).map(|_| ())
         }) {
             emit_error(
@@ -535,12 +568,8 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     }
     // §14.8.4: each usage line naming a report file gets one, written
     // beside the model like every auxiliary file.
-    for (i, (name, parcel, control)) in sim.lid_report_files().iter().enumerate() {
-        let path = match resolve_aux_path(&args.model, name) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        if let Err(e) = create_and_write(&path, |w| sim.write_lid_report(i, w)) {
+    for (i, (path, parcel, control)) in saves.lid_reports.iter().enumerate() {
+        if let Err(e) = create_and_write(path, |w| sim.write_lid_report(i, w)) {
             emit_error(
                 "io/interface",
                 &format!(
@@ -576,12 +605,8 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     }
     // §14.8.3: SAVE keeps the parsed rain records so a later run need not
     // parse them again.
-    if let Some((hydra::uds::model::FileMode::Save, name)) = &iface.rainfall {
-        let path = match resolve_aux_path(&args.model, name) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        if let Err(e) = create_and_write(&path, |w| {
+    if let Some(path) = &saves.rainfall {
+        if let Err(e) = create_and_write(path, |w| {
             hydra::swmm::session::write_rain(sim, w).map(|_| ())
         }) {
             emit_error(
@@ -595,12 +620,8 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     }
     // §14.8.2: SAVE keeps the hydrology this run computed so a later run
     // can redo its routing without recomputing the surface.
-    if let Some((hydra::uds::model::FileMode::Save, name)) = &iface.runoff {
-        let path = match resolve_aux_path(&args.model, name) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        if let Err(e) = create_and_write(&path, |w| {
+    if let Some(path) = &saves.runoff {
+        if let Err(e) = create_and_write(path, |w| {
             hydra::swmm::session::write_runoff(sim, w).map(|_| ())
         }) {
             emit_error(
@@ -631,9 +652,109 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     EXIT_OK
 }
 
-/// Resolve an auxiliary file named by the model, relative to the model
-/// file's directory. Needs a local model path: a model fetched over HTTP
-/// has no directory to resolve against.
+/// The label of the hotstart a run starts from, which the run may also save
+/// over.
+const USE_HOTSTART: &str = "USE HOTSTART in [FILES]";
+
+/// The auxiliary files this model makes a run read, each with the section
+/// that declares it.
+///
+/// Gage records are left out when a rainfall interface file stands in for
+/// them (§14.8.3), because then the run never opens them.
+fn declared_reads(net: &Network) -> Vec<(&'static str, String)> {
+    let mut reads = Vec::new();
+    if let Some(TemperatureSource::File { name, .. }) = &net.climate.temperature {
+        reads.push(("the climate file in [TEMPERATURE]", name.clone()));
+    }
+    let files = &net.interface_files;
+    if let Some((FileMode::Use, name)) = &files.rainfall {
+        reads.push(("USE RAINFALL in [FILES]", name.clone()));
+    } else {
+        for gage in &net.gages {
+            if let GageSource::File { file, .. } = &gage.source {
+                reads.push(("the rain file in [RAINGAGES]", file.clone()));
+            }
+        }
+    }
+    if let Some(name) = net.overland.as_ref().and_then(|m| m.mesh_file.as_ref()) {
+        reads.push(("the mesh file in [2D_MESH_FILE]", name.clone()));
+    }
+    if let Some(name) = &files.hotstart_use {
+        reads.push((USE_HOTSTART, name.clone()));
+    }
+    if let Some(name) = &files.inflows {
+        reads.push(("USE INFLOWS in [FILES]", name.clone()));
+    }
+    if let Some((FileMode::Use, name)) = &files.runoff {
+        reads.push(("USE RUNOFF in [FILES]", name.clone()));
+    }
+    if let Some((FileMode::Use, name)) = &files.rdii {
+        reads.push(("USE RDII in [FILES]", name.clone()));
+    }
+    reads
+}
+
+/// Where the files a model asks a run to save will go.
+///
+/// Resolved once, before the run, so the paths that were checked for
+/// collisions are the paths that are written. Resolving looks at what
+/// exists, and a run's own outputs would change the answer.
+struct SavePaths {
+    hotstart: Option<PathBuf>,
+    outflows: Option<PathBuf>,
+    rainfall: Option<PathBuf>,
+    runoff: Option<PathBuf>,
+    rdii: Option<PathBuf>,
+    /// `(path, parcel, control)`, in the engine's own order.
+    lid_reports: Vec<(PathBuf, String, String)>,
+}
+
+impl SavePaths {
+    fn resolve(model: &str, iface: &InterfaceFiles, sim: &Simulation) -> Result<Self, i32> {
+        let at = |name: Option<&String>| name.map(|n| resolve_aux_path(model, n)).transpose();
+        let saved = |slot: &Option<(FileMode, String)>| match slot {
+            Some((FileMode::Save, name)) => at(Some(name)),
+            _ => Ok(None),
+        };
+        Ok(Self {
+            hotstart: at(iface.hotstart_save.as_ref())?,
+            outflows: at(iface.outflows.as_ref())?,
+            rainfall: saved(&iface.rainfall)?,
+            runoff: saved(&iface.runoff)?,
+            rdii: saved(&iface.rdii)?,
+            lid_reports: sim
+                .lid_report_files()
+                .into_iter()
+                .map(|(name, parcel, control)| {
+                    Ok((resolve_aux_path(model, &name)?, parcel, control))
+                })
+                .collect::<Result<_, i32>>()?,
+        })
+    }
+
+    fn named(&self) -> Vec<NamedPath> {
+        let mut named = Vec::new();
+        if let Some(path) = &self.hotstart {
+            named.push(NamedPath::new("SAVE HOTSTART in [FILES]", path).in_family("hotstart"));
+        }
+        for (label, path) in [
+            ("SAVE OUTFLOWS in [FILES]", &self.outflows),
+            ("SAVE RAINFALL in [FILES]", &self.rainfall),
+            ("SAVE RUNOFF in [FILES]", &self.runoff),
+            ("SAVE RDII in [FILES]", &self.rdii),
+        ] {
+            if let Some(path) = path {
+                named.push(NamedPath::new(label, path));
+            }
+        }
+        for (path, parcel, control) in &self.lid_reports {
+            let label = format!("the report file of {control} in {parcel} in [LID_USAGE]");
+            named.push(NamedPath::new(label, path).in_family("control report"));
+        }
+        named
+    }
+}
+
 /// The sections the auxiliary-file survey reads, verbatim, and no others.
 ///
 /// Section headers are `[NAME]` at the start of a line, case-insensitively,
@@ -665,6 +786,9 @@ fn survey_sections(text: &str) -> String {
     out
 }
 
+/// Resolve an auxiliary file named by the model, relative to the model
+/// file's directory. Needs a local model path: a model fetched over HTTP
+/// has no directory to resolve against.
 fn resolve_aux_path(model: &str, name: &str) -> Result<PathBuf, i32> {
     if model.starts_with("http://") || model.starts_with("https://") {
         emit_error(
@@ -776,6 +900,94 @@ J1  0  0
         // And a section the survey does not read cannot smuggle lines in
         // by sharing a prefix.
         assert!(!survey_sections("[FILESYSTEM]\nx  y\n").contains("x  y"));
+    }
+
+    /// Every file a run opens on the model's behalf is one an output must
+    /// not land on, and nothing that is only saved is counted as read.
+    #[test]
+    fn every_file_the_model_makes_a_run_read_is_listed() {
+        let reads = |inp: &str| -> Vec<(String, String)> {
+            declared_reads(&parse_network(inp).0)
+                .into_iter()
+                .map(|(label, name)| (label.to_string(), name))
+                .collect()
+        };
+        let base = "\
+[TEMPERATURE]
+FILE  temp.dat
+
+[RAINGAGES]
+G1  INTENSITY  0:05  1.0  FILE  rain1.dat  STA1  IN
+G2  INTENSITY  0:05  1.0  FILE  rain2.dat  STA1  IN
+
+[2D_MESH_FILE]
+FILE  mesh.2dm
+
+[FILES]
+USE HOTSTART  hot.hsf
+USE INFLOWS   in.txt
+USE RUNOFF    run.rff
+USE RDII      rdii.txt
+SAVE OUTFLOWS out.txt
+";
+        let names = |inp: &str| -> Vec<String> { reads(inp).into_iter().map(|r| r.1).collect() };
+        assert_eq!(
+            names(base),
+            [
+                "temp.dat",
+                "rain1.dat",
+                "rain2.dat",
+                "mesh.2dm",
+                "hot.hsf",
+                "in.txt",
+                "run.rff",
+                "rdii.txt"
+            ]
+        );
+        for (label, name) in reads(base) {
+            let section = match name.as_str() {
+                "temp.dat" => "[TEMPERATURE]",
+                "rain1.dat" | "rain2.dat" => "[RAINGAGES]",
+                "mesh.2dm" => "[2D_MESH_FILE]",
+                "hot.hsf" => "USE HOTSTART in [FILES]",
+                "in.txt" => "USE INFLOWS in [FILES]",
+                "run.rff" => "USE RUNOFF in [FILES]",
+                _ => "USE RDII in [FILES]",
+            };
+            assert!(label.contains(section), "{name} is labelled {label}");
+        }
+
+        // A rainfall interface file stands in for the gages' own records.
+        let cached = names(&format!("{base}USE RAINFALL cache.rff\n"));
+        assert!(cached.contains(&"cache.rff".to_string()), "{cached:?}");
+        assert!(!cached.contains(&"rain1.dat".to_string()), "{cached:?}");
+
+        let saving = "[FILES]\nSAVE RAINFALL a\nSAVE RUNOFF b\nSAVE RDII c\nSAVE HOTSTART d\n";
+        assert_eq!(names(saving), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_file_the_model_saves_is_compared_and_two_reports_may_share_one() {
+        let path = |name: &str| Some(PathBuf::from(name));
+        let report = |name: &str| (PathBuf::from(name), "S1".to_string(), "GR1".to_string());
+        let saves = SavePaths {
+            hotstart: path("a"),
+            outflows: path("b"),
+            rainfall: path("c"),
+            runoff: path("d"),
+            rdii: path("e"),
+            lid_reports: vec![report("f"), report("f")],
+        };
+        // The two reports share a name and nothing else does.
+        assert_eq!(collisions::refuse(&[], &saves.named()), Ok(()));
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            let read = [NamedPath::new("the model", name)];
+            assert_eq!(
+                collisions::refuse(&read, &saves.named()),
+                Err(EXIT_INPUT),
+                "{name}"
+            );
+        }
     }
 
     #[test]
