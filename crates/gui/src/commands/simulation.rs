@@ -208,6 +208,14 @@ pub(crate) struct RunMeta {
     /// can catch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_digest: Option<String>,
+    /// Hash of the model file's bytes as the run read them, from
+    /// [`model_content_hash`]. The digest above covers node and link ids
+    /// only, so a changed diameter leaves it alone. This covers every byte,
+    /// and is what tells a listing that results describe an older model.
+    /// Absent for results written before the field existed, which means
+    /// unknown rather than out of date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hash: Option<String>,
     /// Wall-clock instant the run started, milliseconds since the Unix
     /// epoch. Absent for results written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +232,66 @@ pub(crate) struct RunMeta {
 pub(crate) fn read_run_meta(results_path: &std::path::Path) -> Option<RunMeta> {
     let bytes = std::fs::read(run_meta_path(results_path)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Hash of a model file's bytes, as 16 lowercase hex characters.
+///
+/// FNV-1a, 64 bit, written out here because the value is stored in `run.json`
+/// and compared by later versions of the app. The standard library's hasher
+/// promises nothing between releases, so an upgrade could mark every result
+/// out of date. This guards against edits, not tampering, so it does not need
+/// to be cryptographic.
+pub(crate) fn model_content_hash(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = bytes
+        .iter()
+        .fold(OFFSET_BASIS, |h, &b| (h ^ u64::from(b)).wrapping_mul(PRIME));
+    crate::commands::results::digest_hex(hash)
+}
+
+/// What a file looked like when it was hashed, and the hash.
+struct HashedFile {
+    modified: std::time::SystemTime,
+    len: u64,
+    hash: String,
+}
+
+/// Hashes of the model files listings have asked about, by path.
+///
+/// Listing projects asks about every simulated model there is, and a listing
+/// follows every run. Without this each one would read them all again.
+static MODEL_HASHES: parking_lot::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, HashedFile>,
+> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// [`model_content_hash`] of the file at `path`, reading it only when its
+/// modification time or size has changed since the last call. `None` when the
+/// file cannot be read.
+pub(crate) fn model_file_hash(path: &std::path::Path) -> Option<String> {
+    // Looked at before the read. If the file is replaced in between, the
+    // entry holds the older time and the next call reads it again. The other
+    // order would file the old bytes' hash under the new time for good.
+    let looked_at = std::fs::metadata(path).ok()?;
+    let modified = looked_at.modified().ok()?;
+    let len = looked_at.len();
+    if let Some(known) = MODEL_HASHES.lock().get(path) {
+        if known.modified == modified && known.len == len {
+            return Some(known.hash.clone());
+        }
+    }
+    // Read with the lock released, so one large model does not hold up a
+    // listing of the others.
+    let hash = model_content_hash(&std::fs::read(path).ok()?);
+    MODEL_HASHES.lock().insert(
+        path.to_path_buf(),
+        HashedFile {
+            modified,
+            len,
+            hash: hash.clone(),
+        },
+    );
+    Some(hash)
 }
 
 /// Persist or clear the `run.json` sibling, on the same terms as
@@ -468,6 +536,10 @@ pub(crate) struct RunContext {
     /// results so a consumer can tell later that the model has been
     /// edited since. `None` for engines whose model has no digest yet.
     pub network_digest: Option<u64>,
+    /// [`model_content_hash`] of the bytes this run's model was parsed from,
+    /// recorded beside the results so a later listing can tell whether the
+    /// file still holds that model.
+    pub model_hash: Option<String>,
     /// Warnings raised before the session existed, opening the model and
     /// reading the files it names. This function owns `warnings.json`, so
     /// it owns the whole set: a notice from the opener would otherwise
@@ -496,6 +568,7 @@ where
     let RunContext {
         duration_seconds,
         network_digest,
+        model_hash,
         pre_run_warnings,
     } = run;
     let wall_start = std::time::Instant::now();
@@ -758,6 +831,7 @@ where
                     final_path,
                     Some(&RunMeta {
                         network_digest: network_digest.map(crate::commands::results::digest_hex),
+                        model_hash,
                         started_at_ms: Some(started_at_ms),
                         finished_at_ms: Some(crate::meta::now_ms()),
                     }),
@@ -844,6 +918,89 @@ mod tests {
         assert_eq!(meta.finished_at_ms, None);
     }
 
+    #[test]
+    fn a_run_json_without_a_model_hash_reads_as_unknown() {
+        let meta: RunMeta = serde_json::from_slice(br#"{"startedAtMs":1}"#).unwrap();
+        assert_eq!(meta.model_hash, None);
+        // And writing "unknown" writes no field, so it reads back as unknown.
+        assert_eq!(
+            serde_json::to_string(&meta).unwrap(),
+            r#"{"startedAtMs":1}"#
+        );
+    }
+
+    #[test]
+    fn a_finished_run_records_the_hash_of_the_model_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        let hash = model_content_hash(b"the model");
+        let (_sim, err, _wall, _steps) = run_sim_loops(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            Some(out.clone()),
+            RunContext {
+                duration_seconds: 0.0,
+                network_digest: Some(0),
+                model_hash: Some(hash.clone()),
+                pre_run_warnings: Vec::new(),
+            },
+            |_, _, _, _, _| {},
+            || false,
+        );
+        assert!(err.is_none(), "run must succeed: {err:?}");
+        assert_eq!(read_run_meta(&out).unwrap().model_hash, Some(hash));
+        // By name too: it is the file format, not only a round trip.
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(run_meta_path(&out)).unwrap()).unwrap();
+        assert!(json["modelHash"].is_string());
+    }
+
+    // ── model content hash ────────────────────────────────────────────────
+
+    #[test]
+    fn model_content_hash_matches_the_published_fnv1a_vectors() {
+        // Stored in files that later versions read, so the values are fixed
+        // here and not merely equal to themselves.
+        assert_eq!(model_content_hash(b""), "cbf29ce484222325");
+        assert_eq!(model_content_hash(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(model_content_hash(b"foobar"), "85944171f73967e8");
+    }
+
+    fn set_modified(path: &std::path::Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_model_is_read_again_only_when_its_time_or_size_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.inp");
+        std::fs::write(&path, b"one").unwrap();
+        set_modified(&path, 1_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"one")));
+
+        // Same time and size over different bytes, which no edit produces.
+        // The old hash is how a test can see that the file was not read.
+        std::fs::write(&path, b"two").unwrap();
+        set_modified(&path, 1_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"one")));
+
+        // A new time alone is enough to look again.
+        set_modified(&path, 2_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"two")));
+
+        // So is a new size alone.
+        std::fs::write(&path, b"three").unwrap();
+        set_modified(&path, 2_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"three")));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(model_file_hash(&path), None);
+    }
+
     // ── run-target lock ───────────────────────────────────────────────────
 
     #[test]
@@ -884,6 +1041,7 @@ mod tests {
             RunContext {
                 duration_seconds: 3600.0,
                 network_digest: None,
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |phase, _, _, _, _| phases.lock().unwrap().push(phase),
@@ -950,6 +1108,7 @@ mod tests {
             RunContext {
                 duration_seconds: 600.0,
                 network_digest: None,
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -988,6 +1147,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1013,6 +1173,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1034,6 +1195,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1061,6 +1223,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1206,6 +1369,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1243,6 +1407,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: opening.clone(),
             },
             |_, _, _, _, _| {},
@@ -1294,6 +1459,7 @@ Duration  0
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1323,6 +1489,7 @@ Duration  0
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},

@@ -508,6 +508,7 @@ mod tests {
             crate::commands::simulation::RunContext {
                 duration_seconds: 3600.0,
                 network_digest: None,
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -674,6 +675,7 @@ mod tests {
             crate::commands::simulation::RunContext {
                 duration_seconds: 3600.0,
                 network_digest: None,
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -824,6 +826,7 @@ mod tests {
             crate::commands::simulation::RunContext {
                 duration_seconds: 3600.0,
                 network_digest: None,
+                model_hash: None,
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},

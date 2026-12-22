@@ -1,4 +1,4 @@
-import type { ScenarioDto } from "../../../hooks";
+import { hasResults, type ScenarioDto } from "../../../hooks";
 
 export interface FlatScenario extends ScenarioDto {
   depth: number;
@@ -197,10 +197,25 @@ export function ancestryLabel(dtos: ScenarioDto[], id: string): string {
     .join(" ▸ ");
 }
 
+/**
+ * How many targets in a project hold results, base model included: what a
+ * project-wide clear would remove. Zero until the project has loaded.
+ */
+export function countWithResults(
+  baseState: string | null | undefined,
+  scenarios: readonly { state: string }[],
+): number {
+  return (
+    (hasResults(baseState) ? 1 : 0) +
+    scenarios.filter((s) => hasResults(s.state)).length
+  );
+}
+
 export const STATE_LABEL: Record<string, string> = {
   "not-run": "Not run",
   running: "Running…",
   simulated: "Simulated",
+  stale: "Edited",
   failed: "Failed",
 };
 
@@ -208,6 +223,7 @@ export const STATE_COLOR: Record<string, string> = {
   "not-run": "var(--text-tertiary)",
   running: "#d9aa57",
   simulated: "#7bbf95",
+  stale: "#f59e0b",
   failed: "#d97b7b",
 };
 

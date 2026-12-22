@@ -4,7 +4,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { ScenarioRow } from "./Rows";
+import { BaseRow, ScenarioRow } from "./Rows";
 import type { FlatScenario } from "./shared";
 
 function scenario(over: Partial<FlatScenario> = {}): FlatScenario {
@@ -19,10 +19,15 @@ function scenario(over: Partial<FlatScenario> = {}): FlatScenario {
   };
 }
 
-function renderRow(over: { isResumable?: boolean; onResume?: () => void }) {
+function renderRow(over: {
+  isResumable?: boolean;
+  onResume?: () => void;
+  state?: string;
+  onClearResults?: () => void;
+}) {
   render(
     <ScenarioRow
-      scenario={scenario()}
+      scenario={scenario({ state: over.state ?? "not-run" })}
       isActive={false}
       isRenaming={false}
       renameValue=""
@@ -38,7 +43,7 @@ function renderRow(over: { isResumable?: boolean; onResume?: () => void }) {
       onRun={() => {}}
       onResume={over.onResume ?? (() => {})}
       isResumable={over.isResumable ?? false}
-      onClearResults={() => {}}
+      onClearResults={over.onClearResults ?? (() => {})}
       onDelete={() => {}}
       onOpenFolder={() => {}}
     />,
@@ -65,5 +70,47 @@ describe("ScenarioRow — continuing an interrupted run", () => {
     fireEvent.click(entry);
     expect(onResume).not.toHaveBeenCalled();
     expect(screen.getByText(/no interrupted run/i)).toBeTruthy();
+  });
+});
+
+describe("a row whose results are out of date", () => {
+  it("says a scenario was edited and still lets its results be cleared", () => {
+    const onClearResults = vi.fn();
+    renderRow({ state: "stale", onClearResults });
+    expect(screen.getByText("Edited")).toBeTruthy();
+    fireEvent.click(screen.getByText("Clear results"));
+    expect(onClearResults).toHaveBeenCalledTimes(1);
+  });
+
+  function renderBase(state: string) {
+    const onClearResults = vi.fn();
+    render(
+      <BaseRow
+        isActive={false}
+        onActivate={() => {}}
+        onNewScenario={() => {}}
+        canBranch
+        state={state}
+        onClearResults={onClearResults}
+        clearAllCount={0}
+        onClearAllResults={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("Base model actions"));
+    return onClearResults;
+  }
+
+  it("says the base model was edited and still lets it be cleared", () => {
+    const onClearResults = renderBase("stale");
+    expect(screen.getByText("Edited")).toBeTruthy();
+    fireEvent.click(screen.getByText("Clear results"));
+    expect(onClearResults).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers nothing to clear on a base model that was never run", () => {
+    const onClearResults = renderBase("ready");
+    expect(screen.queryByText("Edited")).toBeNull();
+    fireEvent.click(screen.getByText("Clear results"));
+    expect(onClearResults).not.toHaveBeenCalled();
   });
 });

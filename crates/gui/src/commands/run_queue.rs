@@ -756,6 +756,11 @@ async fn run_sim_for_queue(
         }
     };
 
+    // Taken from the bytes this run parses, so an edit saved while it is
+    // running shows up as a difference. A scenario is a whole model of its
+    // own, so its file is the only one that counts for it.
+    let model_hash = Some(super::simulation::model_content_hash(&raw_bytes));
+
     // Per-engine session construction; everything after this point drives
     // the run through the engine-neutral session.
     let engine_key = project_engine_key(&app_data, project_id);
@@ -829,6 +834,7 @@ async fn run_sim_for_queue(
             RunContext {
                 duration_seconds,
                 network_digest,
+                model_hash,
                 pre_run_warnings,
             },
             |phase, ss, done, failed, msg| {

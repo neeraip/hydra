@@ -11,7 +11,7 @@ use super::mutations::{validation_findings, ValidationFindingDto};
 use super::network_dto::{
     format_read_error, network_to_dto, NetworkDto, NetworkState, NetworkStateInner,
 };
-use super::simulation::try_acquire_run_target;
+use super::simulation::{model_file_hash, read_run_meta, try_acquire_run_target};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +33,9 @@ pub struct Project {
     /// an explicit unsupported state, never a fallback.
     pub engine: String,
     pub scenario_count: u32,
+    /// The base model's state: "draft" | "ready" | "simulated" | "stale" (it
+    /// has results, and the model has changed since the run that produced
+    /// them).
     pub state: String,
     pub modified_label: String,
     /// Epoch seconds of the last modification (mtime of `base/model.inp`,
@@ -1237,6 +1240,37 @@ pub(crate) fn model_path_for(
     }
 }
 
+/// A target's simulation state as its files give it: `"not-run"`, `"done"`,
+/// or `"stale"` when the model has changed since the run that produced its
+/// results.
+///
+/// Each target is compared with its own model file. A scenario is a full copy
+/// of the model rather than a set of differences, and a run reads only that
+/// copy, so editing the base model leaves a scenario's results correct.
+///
+/// Results whose run did not record a hash are `"done"`: nobody can say
+/// whether they match, and calling them out of date would flag every project
+/// run before the field existed. `run.json` is read first, so their models
+/// are never opened.
+fn target_sim_state(
+    app_data: &std::path::Path,
+    project_id: &str,
+    scenario_id: Option<&str>,
+) -> &'static str {
+    let results_path = results_path_for(app_data, project_id, scenario_id);
+    let state = meta::sim_state_from_results(&results_path);
+    if state != "done" {
+        return state;
+    }
+    let Some(run_hash) = read_run_meta(&results_path).and_then(|m| m.model_hash) else {
+        return state;
+    };
+    match model_file_hash(&model_path_for(app_data, project_id, scenario_id)) {
+        Some(model_hash) if model_hash != run_hash => "stale",
+        _ => state,
+    }
+}
+
 /// Read a target's model bytes, distinguishing "there is no model yet" from
 /// a genuine read failure.
 ///
@@ -1306,13 +1340,16 @@ pub struct ScenarioDto {
     pub project_id: String,
     pub parent_scenario_id: Option<String>,
     pub name: String,
-    /// "not-run" | "simulated" (extended later)
+    /// "not-run" | "simulated" | "stale" (it has results, and its model has
+    /// changed since the run that produced them)
     pub state: String,
 }
 
 /// Return every scenario for `project_id` as a flat list. The frontend
 /// assembles the tree from `parent_scenario_id`.
-#[tauri::command]
+// Off the main thread, like `list_projects`: after a restart this reads every
+// simulated scenario's model once, to see whether it has changed.
+#[tauri::command(async)]
 /// Scan the project `scenarios/` directory and return all scenarios.
 pub fn list_scenarios(
     app: tauri::AppHandle,
@@ -1340,13 +1377,11 @@ pub fn list_scenarios(
             Ok(m) => m,
             Err(_) => continue,
         };
-        let results_path = bundle::scenario_results_path(&app_data, &project_id, &sc_id);
-        let sim_state = meta::sim_state_from_results(&results_path);
-        result.push(scenario_meta_to_dto(
-            &sc_id,
+        result.push(scenario_dto_from_disk(
+            &app_data,
             &project_id,
+            &sc_id,
             &sc_meta,
-            sim_state,
         ));
     }
     sort_scenarios_by_name(&mut result);
@@ -1430,6 +1465,18 @@ fn scenario_source_model(
     Ok(src)
 }
 
+/// Build a [`ScenarioDto`] from the scenario's files: its state comes from
+/// them, the rest from its `meta.json`.
+fn scenario_dto_from_disk(
+    app_data: &std::path::Path,
+    project_id: &str,
+    id: &str,
+    m: &meta::ScenarioMeta,
+) -> ScenarioDto {
+    let sim_state = target_sim_state(app_data, project_id, Some(id));
+    scenario_meta_to_dto(id, project_id, m, sim_state)
+}
+
 fn scenario_meta_to_dto(
     id: &str,
     project_id: &str,
@@ -1438,6 +1485,7 @@ fn scenario_meta_to_dto(
 ) -> ScenarioDto {
     let state = match sim_state {
         "done" => "simulated",
+        "stale" => "stale",
         _ => "not-run",
     };
     ScenarioDto {
@@ -1631,7 +1679,8 @@ pub fn open_scenario_folder(
 }
 
 /// Build a [`Project`] DTO from a project's on-disk bundle state: scenario
-/// count, sim state + last-run time derived from `base/results.out`, and
+/// count, sim state from [`target_sim_state`], last-run time from
+/// `base/results.out`, and
 /// `modified_at` from `base/model.inp` (falling back to the project directory
 /// mtime, then to "now"). Shared by `list_projects` / `rename_project` so
 /// both always derive identical rows.
@@ -1643,7 +1692,7 @@ fn project_dto_from_disk(
 ) -> Project {
     let scenario_count = count_scenario_dirs(app_data, id);
     let results_path = bundle::base_results_path(app_data, id);
-    let sim_state = meta::sim_state_from_results(&results_path);
+    let sim_state = target_sim_state(app_data, id, None);
     let last_run_at = if results_path.exists() {
         meta::mtime_secs(&results_path)
     } else {
@@ -1675,6 +1724,7 @@ fn project_to_dto(
     let last_run_label = last_run_at.map(format_modified);
     let state = match sim_state {
         "done" => "simulated",
+        "stale" => "stale",
         _ if meta.node_count > 0 || meta.link_count > 0 => "ready",
         _ => "draft",
     };
@@ -3597,6 +3647,125 @@ R1  0.0  0.0
     fn dto_state_simulated_when_done() {
         let dto = project_to_dto("s", &sample_meta(5, 4), 0, None, "done", false, 0);
         assert_eq!(dto.state, "simulated");
+    }
+
+    #[test]
+    fn dto_state_stale_when_the_model_changed_since_the_run() {
+        // The exact word, as it goes over the wire: `hooks/projects.ts` and
+        // `hooks/scenarios.ts` compare against this literal.
+        let project = project_to_dto("s", &sample_meta(5, 4), 0, None, "stale", false, 0);
+        let json = serde_json::to_value(&project).unwrap();
+        assert_eq!(json["state"], "stale");
+
+        let scenario = scenario_meta_to_dto("s1", "p1", &sample_scenario(), "stale");
+        let json = serde_json::to_value(&scenario).unwrap();
+        assert_eq!(json["state"], "stale");
+    }
+
+    // ── results that no longer match their model ──────────────────────────
+
+    const MODEL: &[u8] = b"[PIPES]\nP1  J1  J2  100  300  100\n";
+    /// One diameter different. Same ids and same length, so neither the
+    /// topology digest nor the file size can see it.
+    const MODEL_EDITED: &[u8] = b"[PIPES]\nP1  J1  J2  100  350  100\n";
+
+    fn sample_scenario() -> meta::ScenarioMeta {
+        meta::ScenarioMeta {
+            name: "s1".into(),
+            parent_scenario_id: None,
+        }
+    }
+
+    /// Put a target on disk as a completed run leaves it.
+    fn write_run(app_data: &std::path::Path, scenario_id: Option<&str>, run_json: Option<&str>) {
+        bundle::atomic_write(&model_path_for(app_data, "p1", scenario_id), MODEL).unwrap();
+        let results = results_path_for(app_data, "p1", scenario_id);
+        bundle::atomic_write(&results, b"results").unwrap();
+        if let Some(run_json) = run_json {
+            bundle::atomic_write(&results.with_file_name("run.json"), run_json.as_bytes()).unwrap();
+        }
+    }
+
+    /// The `run.json` of a run that read [`MODEL`].
+    fn run_json_of_model() -> String {
+        format!(
+            r#"{{"modelHash":"{}"}}"#,
+            crate::commands::simulation::model_content_hash(MODEL)
+        )
+    }
+
+    /// The states the two listings report: base model, then scenario `s1`.
+    fn listed_states(app_data: &std::path::Path) -> (String, String) {
+        let project_dir = bundle::project_dir(app_data, "p1");
+        (
+            project_dto_from_disk(app_data, &project_dir, "p1", &sample_meta(2, 1)).state,
+            scenario_dto_from_disk(app_data, "p1", "s1", &sample_scenario()).state,
+        )
+    }
+
+    fn states(base: &str, scenario: &str) -> (String, String) {
+        (base.into(), scenario.into())
+    }
+
+    #[test]
+    fn a_target_is_stale_only_when_its_own_model_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(app_data, None, Some(&run_json_of_model()));
+        write_run(app_data, Some("s1"), Some(&run_json_of_model()));
+        assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+
+        // The scenario was run from its own copy, which still says what it
+        // said. Its results are right whatever happens to the base model.
+        let base_model = model_path_for(app_data, "p1", None);
+        bundle::atomic_write(&base_model, MODEL_EDITED).unwrap();
+        assert_eq!(listed_states(app_data), states("stale", "simulated"));
+
+        // And the other way about.
+        bundle::atomic_write(&base_model, MODEL).unwrap();
+        bundle::atomic_write(&model_path_for(app_data, "p1", Some("s1")), MODEL_EDITED).unwrap();
+        assert_eq!(listed_states(app_data), states("simulated", "stale"));
+    }
+
+    #[test]
+    fn a_run_that_recorded_no_hash_is_unknown_and_not_stale() {
+        // Every project run before the field existed. No `run.json` at all is
+        // the same answer from an older build still.
+        for run_json in [Some(r#"{"networkDigest":"0000000000000abc"}"#), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let app_data = dir.path();
+            write_run(app_data, None, run_json);
+            write_run(app_data, Some("s1"), run_json);
+            bundle::atomic_write(&model_path_for(app_data, "p1", None), MODEL_EDITED).unwrap();
+            bundle::atomic_write(&model_path_for(app_data, "p1", Some("s1")), MODEL_EDITED)
+                .unwrap();
+            assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+        }
+    }
+
+    #[test]
+    fn a_hash_without_results_is_not_run() {
+        // Clearing results leaves `run.json` behind, and an edited model is
+        // not stale when there is nothing for it to disagree with.
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(app_data, None, Some(&run_json_of_model()));
+        write_run(app_data, Some("s1"), Some(&run_json_of_model()));
+        for scenario_id in [None, Some("s1")] {
+            bundle::atomic_write(&model_path_for(app_data, "p1", scenario_id), MODEL_EDITED)
+                .unwrap();
+            remove_results_file(&results_path_for(app_data, "p1", scenario_id)).unwrap();
+        }
+        assert_eq!(listed_states(app_data), states("ready", "not-run"));
+    }
+
+    #[test]
+    fn results_whose_model_cannot_be_read_are_not_called_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(app_data, None, Some(&run_json_of_model()));
+        std::fs::remove_file(model_path_for(app_data, "p1", None)).unwrap();
+        assert_eq!(target_sim_state(app_data, "p1", None), "done");
     }
 
     #[test]

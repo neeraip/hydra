@@ -39,6 +39,7 @@ import {
   type ArchiveScan,
   deleteAllSimulations,
   deleteProjectOnDisk,
+  hasResults,
   type ImportedModel,
   openAndScanArchive,
   openBaseFolder,
@@ -364,7 +365,7 @@ export function ProjectsPage() {
               <span
                 style={{ fontSize: "var(--text-md)", color: STATE_COLORS[s] }}
               >
-                {s === "simulated" || s === "running" ? "● " : "○ "}
+                {hasResults(s) || s === "running" ? "● " : "○ "}
                 {STATE_LABELS[s]}
               </span>
             );
@@ -679,9 +680,7 @@ export function ProjectsPage() {
                       ? undefined
                       : `Frees ${formatBytes(bulkBytes)}`,
                   onSelect: () => setPendingBulk("clear"),
-                  disabled: !selectedProjects.some(
-                    (p) => p.state === "simulated",
-                  ),
+                  disabled: !canClearResults(selectedProjects),
                   disabledReason: "None of these have been simulated",
                   danger: true,
                 },
@@ -1050,6 +1049,13 @@ export function ProjectsPage() {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
+
+/** Whether clearing results would do anything for these projects. */
+export function canClearResults(
+  projects: readonly Pick<Project, "state">[],
+): boolean {
+  return projects.some((p) => hasResults(p.state));
+}
 
 /**
  * Numeric sort value for an optional epoch-ms field: finite numbers pass

@@ -35,9 +35,12 @@ import {
   type PumpEnergyRecord,
   type ResultMeta,
   type RunQueueItem,
+  resultsOutOfDate,
   runWarningsToIssues,
   type Task,
+  targetState,
   useProjects,
+  useScenarios,
   validationFindingsToIssues,
 } from "./hooks";
 import { fetchInto } from "./hooks/fetchInto";
@@ -135,6 +138,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
     bumpProjects,
     bumpScenarios,
     projectsVersion,
+    scenariosVersion,
     activeProjectId,
     activeScenarioId,
     networkLoadFailure,
@@ -169,6 +173,17 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
   const [validationIssues, setValidationIssues] = useState<Issue[]>([]);
   // Last run's solver warnings (`get_run_warnings`), mapped to Issue shape.
   const [runWarningIssues, setRunWarningIssues] = useState<Issue[]>([]);
+
+  const projects = useProjects(projectsVersion);
+  const scenarios = useScenarios(activeProjectId, scenariosVersion);
+  const activeResultsOutOfDate = resultsOutOfDate(
+    isEdited(activeProjectId, activeScenarioId),
+    targetState(
+      projects.find((p) => p.id === activeProjectId),
+      scenarios,
+      activeScenarioId,
+    ),
+  );
 
   // Fetch validation findings whenever the active project/scenario changes or
   // the network structurally changes (`networkVersion` is the same retrigger
@@ -395,7 +410,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
       });
     }
 
-    if (isEdited(activeProjectId, activeScenarioId ?? null)) {
+    if (activeResultsOutOfDate) {
       pushIssue({
         id: `preflight-stale-${activeScenarioId ?? "base"}`,
         severity: "warn",
@@ -435,7 +450,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
     coordMissingCount,
     coordStatus,
     coordTotalCount,
-    isEdited,
+    activeResultsOutOfDate,
     networkLoadFailure,
     resultMeta,
     resultsTopologyStale,
@@ -484,7 +499,6 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
 
   // Keep a live ref to the project list so the queue event handler can resolve
   // project names without being captured in a stale closure.
-  const projects = useProjects(projectsVersion);
   const projectsRef = useRef(projects);
   useEffect(() => {
     projectsRef.current = projects;

@@ -26,7 +26,9 @@ export function Header({
         ? "var(--accent)"
         : project.state === "failed"
           ? "var(--status-error)"
-          : "var(--text-tertiary)";
+          : project.state === "stale"
+            ? "#f59e0b"
+            : "var(--text-tertiary)";
   const stateLabel =
     project.state === "simulated"
       ? "Simulated"
