@@ -6744,6 +6744,29 @@ fn runoff_rerouted_to_a_plane_with_area_still_crosses_it() {
     }
 }
 
+/// §3.2: the impervious plane is two sub-areas, with and without
+/// depression storage, and either one alone is somewhere to route to.
+#[test]
+fn runoff_is_rerouted_to_either_part_of_the_impervious_plane() {
+    for percent_without_storage in [0, 100] {
+        let run = |route: &str| {
+            let inp = runoff_model(50.0, 25.0, "HORTON")
+                .replace("25  OUTLET", &format!("{percent_without_storage}  {route}"))
+                .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0");
+            let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+            sim.run();
+            sim.report().inflow
+        };
+        let outlet = run("OUTLET");
+        let rerouted = run("IMPERVIOUS  50");
+        assert!(
+            (rerouted - outlet).abs() > 1e-6 * outlet,
+            "with {percent_without_storage}% of it lacking storage, \
+             re-routing changed nothing: {rerouted} against {outlet}"
+        );
+    }
+}
+
 // ── §10.1 evaporation change dates ──────────────────────────────────────
 
 /// Three rainless days over a tank of constant 10 000 m² surface, so the
@@ -6980,6 +7003,16 @@ EVP  60:00  2";
         [1., 8., 10., 17., 24., 31., 38., 45., 52., 59., 60., 67., 74.]
     );
 
+    // Dated entries stand at their own date and hour of the run.
+    let dated = "[EVAPORATION]
+TIMESERIES  EVP
+
+[TIMESERIES]
+EVP  06/01/2024  0:00   1
+EVP  06/01/2024  10:00  4
+EVP  06/03/2024  12:00  2";
+    assert_eq!(step_ends(dated, &same), step_ends(series, &same));
+
     // Monthly averages change at the month boundary, here twelve hours
     // in, and only where the two months differ.
     let from_may = |inp: String| {
@@ -6995,6 +7028,19 @@ EVP  60:00  2";
     assert_eq!(
         step_ends("[EVAPORATION]\nMONTHLY 1 1 1 1 1 1 2 1 1 1 1 1", &from_may),
         untouched
+    );
+    // Over New Year the next month belongs to the next year.
+    let from_december = |inp: String| {
+        inp.replace("START_DATE    06/01/2024", "START_DATE    12/31/2024")
+            .replace("START_TIME    00:00", "START_TIME    12:00")
+            .replace("END_DATE      06/04/2024", "END_DATE      01/01/2025")
+    };
+    assert_eq!(
+        step_ends(
+            "[EVAPORATION]\nMONTHLY 2 1 1 1 1 1 1 1 1 1 1 1",
+            &from_december
+        ),
+        [1., 8., 12.]
     );
     // A monthly adjustment moves a constant rate the same way.
     assert_eq!(
@@ -7092,6 +7138,60 @@ fn evaporation_of_rerouted_runoff_is_booked() {
         errors.push((direction, error));
     }
     assert!(errors.iter().all(|(_, e)| e.abs() < 1e-6), "{errors:?}");
+}
+
+/// §3.1/§3.3: water standing on the plane is shared the same way. Both
+/// draw on it at their own rates while it lasts, and the step that empties
+/// it gives evaporation its share before infiltration takes the rest.
+#[test]
+fn evaporation_and_infiltration_share_ponded_water() {
+    // 40 mm falls on a depression that sheds none of it. Infiltration
+    // takes 5 mm/h and evaporation 2 mm/h, so the water is gone within the
+    // run and five sevenths of it went into the ground.
+    let inp = runoff_model(0.0, 20.0, "HORTON")
+        .replace(
+            "WET_STEP      0:05:00",
+            "WET_STEP      0:05:00\nDRY_STEP      0:05:00",
+        )
+        .replace("0.05  0.05  25  OUTLET", "50  50  25  OUTLET")
+        .replace("S1  20  5  4  7  0", "S1  5  5  4  7  0")
+        + "\n[EVAPORATION]\nCONSTANT 48\nDRY_ONLY NO\n";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let report = sim.report_inputs();
+    let surface = report.surface.expect("surface ledger");
+    let (evaporated, infiltrated) = (surface[2], surface[3]);
+    assert!(
+        (evaporated + infiltrated - 800.0).abs() < 1e-6,
+        "{evaporated} m³ evaporated and {infiltrated} m³ infiltrated of 800"
+    );
+    // Within one five-minute step's evaporation of the even share.
+    let share = 800.0 * 2.0 / 7.0;
+    assert!(
+        (evaporated - share).abs() < 2.0 / 12.0 / 1000.0 * 20_000.0,
+        "{evaporated} m³ evaporated, not about {share}"
+    );
+    // The one parcel's own totals are the whole surface's.
+    let parcel = report.parcel_totals[0];
+    assert!((parcel.evap - evaporated).abs() < 1e-9, "{}", parcel.evap);
+    assert!(
+        (parcel.infil - infiltrated).abs() < 1e-9,
+        "{}",
+        parcel.infil
+    );
+}
+
+/// §3.2/§3.3: a pervious plane receiving re-routed runoff infiltrates it,
+/// and the ledger still closes with evaporation drawing on it too.
+#[test]
+fn rerouted_runoff_that_infiltrates_closes_the_surface_ledger() {
+    let inp = runoff_model(50.0, 25.0, "HORTON").replace("25  OUTLET", "25  PERVIOUS  100")
+        + "\n[EVAPORATION]\nCONSTANT 24\nDRY_ONLY NO\n";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    assert!(surface[3] > 0.0, "nothing infiltrated: {surface:?}");
+    assert!(surface[8].abs() < 1e-6, "{}% unaccounted", surface[8]);
 }
 
 /// §3.4: a trench's evaporation, exfiltration and drain cannot take more

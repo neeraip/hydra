@@ -1610,6 +1610,54 @@ mod tests {
     }
 
     #[test]
+    fn soil_percolation_falls_off_below_saturation() {
+        // §3.4: K·exp(−k_slope·(φ − θ)), here a tenth below saturation on a
+        // slope of ten, with far more drainable water than it can pass.
+        let mut control = bioretention_control();
+        let soil = control.soil.as_mut().expect("soil");
+        soil.k_sat = 1.0e-6;
+        soil.k_slope = 10.0;
+        let u = one_step(&control, 0.4, 0.0, 0.0, 0.0);
+        let want = 1.0e-6 * (-1.0_f64).exp();
+        assert!(near(u.soil_perc_step, want), "{}", u.soil_perc_step);
+    }
+
+    #[test]
+    fn storage_evaporates_only_what_the_layers_above_left_unmet() {
+        // §3.4: half the plan area is pavers, so 5e-6 m/s of demand is
+        // 2.5e-6 below the surface. The course and the soil hold 1 mm each,
+        // a thousand seconds of 1e-6, and storage has plenty for the rest.
+        let control = LidControl {
+            kind: Some(LidKind::PermeablePavement),
+            pavement: buffered_pavement_control().pavement,
+            ..bioretention_control()
+        };
+        let mut u = LidUnit::build(
+            &control,
+            &swale_usage(),
+            None,
+            InfiltrationModel::Horton,
+            &[],
+            false,
+        )
+        .expect("build");
+        u.pave_perv_frac = 0.5;
+        u.d_pave = 1.0e-3 / u.pave_void;
+        u.theta2 = u.soil_wp + 1.0e-3 / u.soil_thick;
+        u.d3 = 0.5;
+        let before = u.d3 * u.stor_void;
+        let f = LidForcing {
+            evap: 5.0e-6,
+            ..forcing(0.0)
+        };
+        u.step(&f, 1000.0);
+        assert!(near(u.evap_used, 2.5e-6), "{}", u.evap_used);
+        // Storage lost its 5e-7 and the 2e-6 it exfiltrates.
+        let lost = (before - u.d3 * u.stor_void) / 1000.0;
+        assert!((lost - 2.5e-6).abs() < 1e-14, "{lost}");
+    }
+
+    #[test]
     fn surface_evaporation_comes_before_intake() {
         // §3.4: each template could pass all 3e-6 m/s of the rain to the
         // layer below. Evaporation takes its 1e-6 first.
