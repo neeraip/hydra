@@ -8,8 +8,8 @@ use crate::meta::{self, bundle};
 
 use super::network_dto::{format_inp_parse_error, format_read_error};
 use super::projects::{
-    app_data_dir, checkpoint_path_for, project_engine_key, read_model_bytes, results_path_for,
-    validate_id,
+    app_data_dir, checkpoint_model_hash_path_for, checkpoint_path_for, project_engine_key,
+    read_model_bytes, results_path_for, validate_id,
 };
 use super::simulation::{
     emit_or_warn, progress_percent, run_loop_outcome, run_sim_loops, try_acquire_run_target,
@@ -729,28 +729,34 @@ pub(crate) fn open_uds_with_aux(
     Ok((sim, warnings))
 }
 
-/// Run a single simulation on behalf of the queue processor.
+/// A queued run ready to start: its session, and what is recorded about it.
+struct OpenedRun {
+    es: hydra::engines::EngineSession,
+    /// Whether the model asks for water quality, for progress reporting.
+    run_quality: bool,
+    context: RunContext,
+}
+
+/// Open the run a queue item asks for from the target's files on disk.
 ///
-/// Reads the model entirely from disk and returns only success/failure —
-/// results are accessed on demand from `results.out`. The INP `[OPTIONS]`
-/// section is the sole source of truth for the quality mode.
-async fn run_sim_for_queue(
-    app: &tauri::AppHandle,
-    run_id: &str,
+/// Separate from [`run_sim_for_queue`] because it needs no running
+/// application, so a test can check which model a run read and what it
+/// will say about it.
+fn open_run(
+    app_data: &std::path::Path,
     project_id: &str,
     scenario_id: Option<&str>,
     resume: bool,
-) -> Result<QueueRunResult, String> {
+) -> Result<OpenedRun, String> {
     use hydra::{QualityMode, Simulation};
 
-    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let raw_bytes: Vec<u8> = match scenario_id {
         Some(sid) => {
-            let path = bundle::scenario_model_path(&app_data, project_id, sid);
+            let path = bundle::scenario_model_path(app_data, project_id, sid);
             std::fs::read(&path).map_err(|e| format!("Cannot read scenario '{}': {}", sid, e))?
         }
         None => {
-            let path = bundle::base_model_path(&app_data, project_id);
+            let path = bundle::base_model_path(app_data, project_id);
             std::fs::read(&path)
                 .map_err(|e| format!("Cannot read base model '{}': {}", project_id, e))?
         }
@@ -759,11 +765,11 @@ async fn run_sim_for_queue(
     // Taken from the bytes this run parses, so an edit saved while it is
     // running shows up as a difference. A scenario is a whole model of its
     // own, so its file is the only one that counts for it.
-    let model_hash = Some(super::simulation::model_content_hash(&raw_bytes));
+    let mut model_hash = Some(super::simulation::model_content_hash(&raw_bytes));
 
     // Per-engine session construction; everything after this point drives
     // the run through the engine-neutral session.
-    let engine_key = project_engine_key(&app_data, project_id);
+    let engine_key = project_engine_key(app_data, project_id);
     let mut pre_run_warnings: Vec<super::simulation::RunWarningDto> = Vec::new();
     let (es, network_digest, run_quality, duration_seconds) = match engine_key.as_str() {
         "wds" => {
@@ -785,7 +791,7 @@ async fn run_sim_for_queue(
         }
         "uds" => {
             let text = String::from_utf8_lossy(&raw_bytes).into_owned();
-            let aux_dir = bundle::aux_dir(&app_data, project_id);
+            let aux_dir = bundle::aux_dir(app_data, project_id);
             let (sim, opening_warnings) = open_uds_with_aux(&text, &aux_dir)?;
             pre_run_warnings = opening_warnings;
             let duration_seconds = sim.duration();
@@ -804,19 +810,72 @@ async fn run_sim_for_queue(
     };
 
     // §12.3: an item queued as a resume continues the run a cancellation
-    // interrupted, rather than starting the model again. A checkpoint that
-    // no longer matches the model is refused by the engine, and the item
-    // fails saying so, which is the honest outcome: the model has been
-    // edited since, and continuing would report the edit's results under
-    // the old run's first half.
+    // interrupted, rather than starting the model again. The engine refuses
+    // a checkpoint whose elements are not this model's, and the item fails
+    // saying so. It compares ids and counts, not values, so it accepts one
+    // from before a roughness or a diameter was edited. What the run
+    // records has to say so instead.
     let mut es = es;
     if resume {
-        let path = checkpoint_path_for(&app_data, project_id, scenario_id);
+        let path = checkpoint_path_for(app_data, project_id, scenario_id);
         let bytes = std::fs::read(&path).map_err(|e| format!("This run cannot be resumed: {e}"))?;
         es.load_checkpoint(&bytes)
             .map_err(|e| format!("This run cannot be resumed: {e}"))?;
+        let hash_path = checkpoint_model_hash_path_for(app_data, project_id, scenario_id);
+        let interrupted = std::fs::read_to_string(hash_path).ok();
+        model_hash = resumed_model_hash(interrupted, model_hash);
     }
-    let es = es;
+
+    Ok(OpenedRun {
+        es,
+        run_quality,
+        context: RunContext {
+            duration_seconds,
+            network_digest,
+            model_hash,
+            pre_run_warnings,
+        },
+    })
+}
+
+/// The model hash a resumed run records: `interrupted` is the one kept with
+/// the checkpoint, `current` the model file's now.
+///
+/// The same model on both sides is that model. An edit in between makes the
+/// results part one model and part the other, so the answer is a value that
+/// is neither's hash. Keeping the older hash would mark them out of date
+/// only until the edit was undone. Unknown on either side stays unknown.
+fn resumed_model_hash(interrupted: Option<String>, current: Option<String>) -> Option<String> {
+    let (interrupted, current) = (interrupted?, current?);
+    if interrupted == current {
+        return Some(current);
+    }
+    Some(super::simulation::model_content_hash(
+        format!("{interrupted} then {current}").as_bytes(),
+    ))
+}
+
+/// Run a single simulation on behalf of the queue processor.
+///
+/// Reads the model entirely from disk and returns only success/failure —
+/// results are accessed on demand from `results.out`. The INP `[OPTIONS]`
+/// section is the sole source of truth for the quality mode.
+async fn run_sim_for_queue(
+    app: &tauri::AppHandle,
+    run_id: &str,
+    project_id: &str,
+    scenario_id: Option<&str>,
+    resume: bool,
+) -> Result<QueueRunResult, String> {
+    let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let OpenedRun {
+        es,
+        run_quality,
+        context,
+    } = open_run(&app_data, project_id, scenario_id, resume)?;
+    let duration_seconds = context.duration_seconds;
+    // The run takes the context with it, and a cancellation needs this after.
+    let model_hash = context.model_hash.clone();
 
     let out_path = results_path_for(&app_data, project_id, scenario_id);
 
@@ -831,12 +890,7 @@ async fn run_sim_for_queue(
         run_sim_loops(
             es,
             Some(out_path),
-            RunContext {
-                duration_seconds,
-                network_digest,
-                model_hash,
-                pre_run_warnings,
-            },
+            context,
             |phase, ss, done, failed, msg| {
                 emit_or_warn(
                     &app_emit,
@@ -885,7 +939,13 @@ async fn run_sim_for_queue(
             // file and discards it on cancellation, so `results.out` still
             // holds the previous successful run (if any).
             RunLoopError::Cancelled => {
-                write_interrupted_checkpoint(app, &es, project_id, scenario_id);
+                write_interrupted_checkpoint(
+                    &app_data,
+                    &es,
+                    project_id,
+                    scenario_id,
+                    model_hash.as_deref(),
+                );
                 Ok(QueueRunResult::Cancelled)
             }
         };
@@ -893,7 +953,7 @@ async fn run_sim_for_queue(
 
     // A finished run has nothing to resume, and a stale checkpoint offering
     // to resume it would be worse than none.
-    clear_interrupted_checkpoint(app, project_id, scenario_id);
+    clear_interrupted_checkpoint(&app_data, project_id, scenario_id);
     Ok(QueueRunResult::Done)
 }
 
@@ -903,19 +963,25 @@ async fn run_sim_for_queue(
 /// user the chance to resume, and failing the cancellation over it would
 /// cost them the cancellation as well. It is logged and the run is still
 /// cancelled.
+///
+/// `model_hash` is what the interrupted run would have recorded, kept beside
+/// the checkpoint so a resume can tell whether the model was edited since.
 fn write_interrupted_checkpoint(
-    app: &tauri::AppHandle,
+    app_data: &std::path::Path,
     es: &hydra::engines::EngineSession,
     project_id: &str,
     scenario_id: Option<&str>,
+    model_hash: Option<&str>,
 ) {
     if !es.checkpoints() {
         return;
     }
-    let Ok(app_data) = app_data_dir(app) else {
-        return;
-    };
-    let path = checkpoint_path_for(&app_data, project_id, scenario_id);
+    let path = checkpoint_path_for(app_data, project_id, scenario_id);
+    // Gone before the checkpoint it describes is replaced, and written after
+    // it: stopping in between leaves a checkpoint whose model is unknown,
+    // never one paired with another run's hash.
+    let hash_path = checkpoint_model_hash_path_for(app_data, project_id, scenario_id);
+    let _ = std::fs::remove_file(&hash_path);
     let written = std::fs::File::create(&path)
         .map_err(|e| e.to_string())
         .and_then(|f| {
@@ -930,20 +996,32 @@ fn write_interrupted_checkpoint(
             "could not keep the cancelled run's checkpoint; it cannot be resumed"
         );
         let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if let Some(hash) = model_hash {
+        if let Err(e) = bundle::atomic_write(&hash_path, hash.as_bytes()) {
+            tracing::warn!(
+                path = %hash_path.display(),
+                error = %e,
+                "could not record the cancelled run's model; a resume cannot tell if it was edited"
+            );
+        }
     }
 }
 
 /// Drop a target's checkpoint, so nothing offers to resume a run that has
 /// since finished or been superseded.
 fn clear_interrupted_checkpoint(
-    app: &tauri::AppHandle,
+    app_data: &std::path::Path,
     project_id: &str,
     scenario_id: Option<&str>,
 ) {
-    let Ok(app_data) = app_data_dir(app) else {
-        return;
-    };
-    let _ = std::fs::remove_file(checkpoint_path_for(&app_data, project_id, scenario_id));
+    let _ = std::fs::remove_file(checkpoint_path_for(app_data, project_id, scenario_id));
+    let _ = std::fs::remove_file(checkpoint_model_hash_path_for(
+        app_data,
+        project_id,
+        scenario_id,
+    ));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -954,6 +1032,8 @@ enum QueueRunResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::projects::model_path_for;
+    use super::super::simulation::model_content_hash;
     use super::*;
 
     /// A drainage model whose only gage reads an external rain file.
@@ -1112,6 +1192,186 @@ C1  CIRCULAR  1.0  0  0  0
         let aux = tempfile::tempdir().expect("aux dir");
         std::fs::write(aux.path().join("se_hot_start_test.hsf"), &hsf).expect("write hsf");
         open_uds_with_aux(HOTSTART_INP, aux.path()).expect("opens with hotstart");
+    }
+
+    // ── which model a run says it used ────────────────────────────────────
+
+    const RUN_PROJECT: &str = "11111111-1111-4111-8111-111111111111";
+    const RUN_SCENARIO: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// A drainage model whose one conduit has the given roughness. That
+    /// value is all that varies, and the engine's checkpoint check cannot
+    /// see it.
+    fn drainage_model(roughness: &str) -> Vec<u8> {
+        format!(
+            "\
+[OPTIONS]
+FLOW_UNITS    CMS
+START_DATE    01/01/2020
+START_TIME    00:00
+END_DATE      01/01/2020
+END_TIME      01:00
+REPORT_STEP   00:05:00
+ROUTING_STEP  10
+
+[JUNCTIONS]
+J1  10  2
+
+[OUTFALLS]
+O1  9  FREE
+
+[CONDUITS]
+C1  J1  O1  100  {roughness}  0  0
+
+[XSECTIONS]
+C1  CIRCULAR  1.0  0  0  0
+"
+        )
+        .into_bytes()
+    }
+
+    fn write_model(app_data: &std::path::Path, scenario_id: Option<&str>, model: &[u8]) {
+        let path = model_path_for(app_data, RUN_PROJECT, scenario_id);
+        bundle::atomic_write(&path, model).unwrap();
+    }
+
+    /// A drainage project whose target holds `model`.
+    fn drainage_project(app_data: &std::path::Path, scenario_id: Option<&str>, model: &[u8]) {
+        let dir = bundle::project_dir(app_data, RUN_PROJECT);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), br#"{"name":"p","engine":"uds"}"#).unwrap();
+        assert_eq!(project_engine_key(app_data, RUN_PROJECT), "uds");
+        write_model(app_data, scenario_id, model);
+    }
+
+    /// Start or resume a run, cancel it a few steps in, and keep its
+    /// checkpoint, as the queue does.
+    fn run_and_cancel(app_data: &std::path::Path, scenario_id: Option<&str>, resume: bool) {
+        let opened = open_run(app_data, RUN_PROJECT, scenario_id, resume).expect("opens");
+        let model_hash = opened.context.model_hash.clone();
+        let polls = std::cell::Cell::new(0);
+        let (es, err, _, _) = run_sim_loops(
+            opened.es,
+            Some(results_path_for(app_data, RUN_PROJECT, scenario_id)),
+            opened.context,
+            |_, _, _, _, _| {},
+            || polls.replace(polls.get() + 1) == 5,
+        );
+        assert!(matches!(err, Some(RunLoopError::Cancelled)), "{err:?}");
+        write_interrupted_checkpoint(
+            app_data,
+            &es,
+            RUN_PROJECT,
+            scenario_id,
+            model_hash.as_deref(),
+        );
+        assert!(checkpoint_path_for(app_data, RUN_PROJECT, scenario_id).is_file());
+    }
+
+    /// The hash a run of this target would record beside its results.
+    fn recorded_hash(
+        app_data: &std::path::Path,
+        scenario_id: Option<&str>,
+        resume: bool,
+    ) -> Option<String> {
+        open_run(app_data, RUN_PROJECT, scenario_id, resume)
+            .expect("opens")
+            .context
+            .model_hash
+    }
+
+    #[test]
+    fn a_run_records_the_hash_of_its_own_targets_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, scenario) = (drainage_model("0.013"), drainage_model("0.020"));
+        drainage_project(dir.path(), None, &base);
+        write_model(dir.path(), Some(RUN_SCENARIO), &scenario);
+
+        assert_ne!(model_content_hash(&base), model_content_hash(&scenario));
+        assert_eq!(
+            recorded_hash(dir.path(), None, false),
+            Some(model_content_hash(&base))
+        );
+        assert_eq!(
+            recorded_hash(dir.path(), Some(RUN_SCENARIO), false),
+            Some(model_content_hash(&scenario))
+        );
+    }
+
+    /// The engine accepts the checkpoint, because only a value changed. The
+    /// results are then part one model and part the other, so they must not
+    /// be recorded as either: with the first model's hash, undoing the edit
+    /// would make them look current again.
+    #[test]
+    fn a_run_resumed_over_an_edit_matches_neither_model() {
+        let (before, after) = (drainage_model("0.013"), drainage_model("0.020"));
+        for scenario_id in [None, Some(RUN_SCENARIO)] {
+            let dir = tempfile::tempdir().unwrap();
+            drainage_project(dir.path(), scenario_id, &before);
+            run_and_cancel(dir.path(), scenario_id, false);
+
+            write_model(dir.path(), scenario_id, &after);
+            let mixed = recorded_hash(dir.path(), scenario_id, true);
+            assert!(mixed.is_some(), "the edit was seen, so not unknown");
+            assert_ne!(mixed, Some(model_content_hash(&after)));
+            assert_ne!(mixed, Some(model_content_hash(&before)));
+
+            // Still so after a second cancellation, with the edit undone.
+            run_and_cancel(dir.path(), scenario_id, true);
+            write_model(dir.path(), scenario_id, &before);
+            let mixed = recorded_hash(dir.path(), scenario_id, true);
+            assert!(mixed.is_some());
+            assert_ne!(mixed, Some(model_content_hash(&before)));
+        }
+    }
+
+    #[test]
+    fn a_run_resumed_without_an_edit_matches_its_model() {
+        let model = drainage_model("0.013");
+        let dir = tempfile::tempdir().unwrap();
+        drainage_project(dir.path(), None, &model);
+        run_and_cancel(dir.path(), None, false);
+        assert_eq!(
+            recorded_hash(dir.path(), None, true),
+            Some(model_content_hash(&model))
+        );
+    }
+
+    /// A checkpoint kept by an older version has no hash beside it, so
+    /// nobody can say which model its first part used.
+    #[test]
+    fn a_run_resumed_from_an_older_checkpoint_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        drainage_project(dir.path(), None, &drainage_model("0.013"));
+        run_and_cancel(dir.path(), None, false);
+        std::fs::remove_file(checkpoint_model_hash_path_for(
+            dir.path(),
+            RUN_PROJECT,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(recorded_hash(dir.path(), None, true), None);
+    }
+
+    #[test]
+    fn clearing_a_checkpoint_leaves_nothing_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        drainage_project(dir.path(), None, &drainage_model("0.013"));
+        run_and_cancel(dir.path(), None, false);
+        let kept = || {
+            std::fs::read_dir(
+                results_path_for(dir.path(), RUN_PROJECT, None)
+                    .parent()
+                    .unwrap(),
+            )
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("interrupted"))
+            .count()
+        };
+        assert_eq!(kept(), 2, "the checkpoint and its model hash");
+        clear_interrupted_checkpoint(dir.path(), RUN_PROJECT, None);
+        assert_eq!(kept(), 0);
     }
 
     // ── pre-flight simulability check ─────────────────────────────────────

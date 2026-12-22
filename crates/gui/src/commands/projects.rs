@@ -1010,6 +1010,18 @@ pub(crate) fn checkpoint_path_for(
     results_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.hcp")
 }
 
+/// The model hash of the run a checkpoint came from, beside the checkpoint.
+///
+/// A file of its own because the checkpoint's format is the engine's, and
+/// its check of the model covers ids and counts but not values.
+pub(crate) fn checkpoint_model_hash_path_for(
+    app_data: &std::path::Path,
+    project_id: &str,
+    scenario_id: Option<&str>,
+) -> std::path::PathBuf {
+    checkpoint_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.hash")
+}
+
 /// Delete a target's simulation results, returning it to its unsimulated
 /// state. Returns `true` when a results file was removed, `false` when the
 /// target had none (already unsimulated — not an error, so repeating the

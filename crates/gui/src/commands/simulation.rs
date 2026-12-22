@@ -214,6 +214,10 @@ pub(crate) struct RunMeta {
     /// and is what tells a listing that results describe an older model.
     /// Absent for results written before the field existed, which means
     /// unknown rather than out of date.
+    ///
+    /// A run resumed after its model was edited used two models. It records
+    /// a value that is neither one's hash, so its results never read as
+    /// matching the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_hash: Option<String>,
     /// Wall-clock instant the run started, milliseconds since the Unix
