@@ -218,7 +218,8 @@ rather than that the run raised none.
 Hydra checks every output path before it writes anything. If an output names
 the model, another file the command reads, or another output, the command stops
 with exit code `1`, says which two clash, and leaves every file as it was. The
-check covers the files a drainage model declares, and the files written beside
+check covers the files a drainage model declares, including rain records and
+time series files the run does not read. It also covers the files written beside
 `--results`. It follows symbolic links and different spellings of the same path.
 
 Devices such as `/dev/null` and `/dev/stdout` can be named more than once. A

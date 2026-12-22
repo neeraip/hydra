@@ -1,13 +1,15 @@
-//! Refusing an output path that names a file the command also needs.
+//! Refusing an output path that names a file the user would lose.
 //!
 //! Every output is opened with truncation, so a path that names the model
 //! destroys it, and one that names another output leaves neither usable.
 //! Both used to exit 0. `hydra run` (either engine) and `hydra report` list
-//! what they are about to read and write here before writing anything.
+//! what they are about to read and write here before writing anything, along
+//! with the data files a drainage model declares and the run does not read.
 
 use std::path::{Path, PathBuf};
 
-/// A file a command reads or writes, with the words the user knows it by.
+/// A file a command reads, writes or must leave alone, with the words the
+/// user knows it by.
 #[derive(Debug, Clone)]
 pub(crate) struct NamedPath {
     /// The flag, or the model section and keyword, that named the file.

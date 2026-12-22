@@ -194,6 +194,7 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     // like every auxiliary.
     let mesh_file = net.overland.as_ref().and_then(|m| m.mesh_file.clone());
     let declared = declared_reads(&net);
+    let unread_gages = unread_gage_files(&net);
     drop(net);
     let mesh_text = match &mesh_file {
         Some(name) => {
@@ -450,12 +451,14 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     // No run reads these, so a model fetched over HTTP may declare one, and
     // then there is no local file to protect.
     if !is_remote(&args.model) {
-        for name in series_files(sim.network()) {
+        let gages = unread_gages.iter().map(|name| (GAGE_FILE, name.as_str()));
+        let series = series_files(sim.network()).map(|name| ("a data file in [TIMESERIES]", name));
+        for (label, name) in gages.chain(series) {
             let path = match resolve_aux_path(&args.model, name) {
                 Ok(p) => p,
                 Err(code) => return code,
             };
-            reads.push(NamedPath::new("a data file in [TIMESERIES]", path));
+            reads.push(NamedPath::new(label, path));
         }
     }
     let mut writes = saves.named();
@@ -669,11 +672,15 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
 /// over.
 const USE_HOTSTART: &str = "USE HOTSTART in [FILES]";
 
+/// The label of a gage's own record, whether or not the run reads it.
+const GAGE_FILE: &str = "the rain file in [RAINGAGES]";
+
 /// The auxiliary files this model makes a run read, each with the section
 /// that declares it.
 ///
 /// Gage records are left out when a rainfall interface file stands in for
-/// them (§14.8.3), because then the run never opens them.
+/// them (§14.8.3), because then the run never opens them. They are listed by
+/// [`unread_gage_files`] instead.
 fn declared_reads(net: &Network) -> Vec<(&'static str, String)> {
     let mut reads = Vec::new();
     if let Some(TemperatureSource::File { name, .. }) = &net.climate.temperature {
@@ -683,11 +690,7 @@ fn declared_reads(net: &Network) -> Vec<(&'static str, String)> {
     if let Some((FileMode::Use, name)) = &files.rainfall {
         reads.push(("USE RAINFALL in [FILES]", name.clone()));
     } else {
-        for gage in &net.gages {
-            if let GageSource::File { file, .. } = &gage.source {
-                reads.push(("the rain file in [RAINGAGES]", file.clone()));
-            }
-        }
+        reads.extend(gage_files(net).map(|file| (GAGE_FILE, file.clone())));
     }
     if let Some(name) = net.overland.as_ref().and_then(|m| m.mesh_file.as_ref()) {
         reads.push(("the mesh file in [2D_MESH_FILE]", name.clone()));
@@ -705,6 +708,26 @@ fn declared_reads(net: &Network) -> Vec<(&'static str, String)> {
         reads.push(("USE RDII in [FILES]", name.clone()));
     }
     reads
+}
+
+/// The files the model's gages name as their own records.
+fn gage_files(net: &Network) -> impl Iterator<Item = &String> {
+    net.gages.iter().filter_map(|gage| match &gage.source {
+        GageSource::File { file, .. } => Some(file),
+        GageSource::Series { .. } => None,
+    })
+}
+
+/// The gage records a rainfall interface file stands in for, which the run
+/// never opens but an output must still not replace.
+///
+/// Asked of the survey, because opening the session turns a gage's record
+/// into a series and the file name is gone.
+fn unread_gage_files(net: &Network) -> Vec<String> {
+    match &net.interface_files.rainfall {
+        Some((FileMode::Use, _)) => gage_files(net).cloned().collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The files holding time series the model keeps outside itself.
@@ -986,10 +1009,20 @@ SAVE OUTFLOWS out.txt
             assert!(label.contains(section), "{name} is labelled {label}");
         }
 
-        // A rainfall interface file stands in for the gages' own records.
+        // A rainfall interface file stands in for the gages' own records,
+        // which are then unread but still listed, on their own.
         let cached = names(&format!("{base}USE RAINFALL cache.rff\n"));
         assert!(cached.contains(&"cache.rff".to_string()), "{cached:?}");
         assert!(!cached.contains(&"rain1.dat".to_string()), "{cached:?}");
+        let unread = |inp: &str| unread_gage_files(&parse_network(inp).0);
+        assert_eq!(
+            unread(&format!("{base}USE RAINFALL cache.rff\n")),
+            ["rain1.dat", "rain2.dat"]
+        );
+        for read in [base.to_string(), format!("{base}SAVE RAINFALL cache.rff\n")] {
+            assert_eq!(unread(&read), Vec::<String>::new());
+            assert!(names(&read).contains(&"rain1.dat".to_string()));
+        }
 
         let saving = "[FILES]\nSAVE RAINFALL a\nSAVE RUNOFF b\nSAVE RDII c\nSAVE HOTSTART d\n";
         assert_eq!(names(saving), Vec::<String>::new());

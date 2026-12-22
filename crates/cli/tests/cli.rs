@@ -873,6 +873,59 @@ fn a_run_refuses_to_overwrite_a_time_series_file() {
             [flag, "[TIMESERIES]"],
         );
     }
+
+    // The name is relative to the model's folder, wherever the run starts.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("create dir");
+    for name in ["u.inp", "series.dat"] {
+        std::fs::rename(dir.path().join(name), sub.join(name)).expect("move");
+    }
+    let before = files_in(&sub);
+    assert_collision_refused(
+        dir.path(),
+        &["run", "sub/u.inp", "--summary", "sub/series.dat"],
+        ["--summary", "[TIMESERIES]"],
+    );
+    assert!(before == files_in(&sub), "a refused command touched a file");
+}
+
+/// A run that takes its rain from an interface file never opens the gages'
+/// own records, but they are still the user's data.
+#[test]
+fn a_run_refuses_to_overwrite_a_rain_record_it_does_not_read() {
+    let model = |files: &str| {
+        let gage = "TIMESERIES  RAIN1";
+        let inp = uds_fixture("00:30:00");
+        assert!(inp.contains(gage), "the fixture's gage has changed");
+        inp.replace(gage, "FILE  rain.dat  STA1  IN") + "\n[FILES]\n" + files + "\n"
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.path().join(name), text).expect("write");
+    };
+    let run = || {
+        hydra()
+            .args(["run", "u.inp", "--summary", "u.rpt"])
+            .current_dir(dir.path())
+            .assert()
+            .success();
+    };
+    write(
+        "rain.dat",
+        "STA1 2020 1 1 0 0 0.5\nSTA1 2020 1 1 0 15 0.5\n",
+    );
+    write("u.inp", &model("SAVE RAINFALL cache.rff"));
+    run();
+    write("u.inp", &model("USE RAINFALL cache.rff"));
+    // The declaration alone is no reason to stop.
+    run();
+    for flag in ["--results", "--summary", "--checkpoint"] {
+        assert_collision_refused(
+            dir.path(),
+            &["run", "u.inp", flag, "rain.dat"],
+            [flag, "[RAINGAGES]"],
+        );
+    }
 }
 
 /// A model fetched over HTTP has no directory to look for the file in, and
