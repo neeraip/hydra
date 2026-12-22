@@ -129,11 +129,24 @@ spec §4.4.2);
 patterns at each reporting time, since the results file records what was delivered
 rather than what was asked for. Periods are read in a single streaming pass.
 
-**Deficit tolerance.** A per-period shortfall whose *rate* falls below the tolerance
-(default $10^{-9}$ m³/s) does not count as a deficit period. This exists solely to stop
-floating-point noise registering as service failure. It gates the period *counts* only
-— volumes still accumulate sub-threshold shortfalls, so a run of negligible shortfalls
-contributes volume without inflating the deficit-period count.
+**Deficit tolerance.** A period counts as a deficit period only when its shortfall
+*rate* exceeds
+
+$$\max\left(\varepsilon_{\text{abs}},\ 2^{-23}\, d_{\text{req}}\right)$$
+
+where $\varepsilon_{\text{abs}}$ is the deficit tolerance (default $10^{-9}$ m³/s) and
+$d_{\text{req}}$ is the required rate in that period. This exists solely to stop
+rounding registering as service failure. The second term is needed because delivered
+rates are read from 32-bit values, whose rounding error grows with the value: a fully
+served demand of 0.1 m³/s can read back several $10^{-9}$ m³/s short. $2^{-23}$ is the
+spacing of 32-bit values relative to their size, twice the largest error that rounding
+to the nearest one can make.
+
+The threshold gates the period *counts*, the streak, and the maximum deficit rate, and
+it decides which junctions the worst-junctions table lists (§4): a junction with no
+deficit period is treated as fully served and is not listed. Volumes still accumulate
+sub-threshold shortfalls, so a run of negligible shortfalls contributes volume without
+inflating the deficit-period count.
 
 **Per-junction metrics.** Writing $d_{\text{req}}$ and $d_{\text{del}}$ for the
 required and delivered rates in a period, the module accumulates required, delivered,
@@ -178,7 +191,7 @@ neutral content fragments for one completed simulation.
 | `wds.pump-energy` | Per-pump table: utilization, average efficiency, average and peak power, average daily cost; plus the network demand charge. | the network has ≥ 1 pump |
 | `wds.quality-summary` | Quality mode and global quality extremes with the mode's display unit. | the run produced water-quality results |
 | `wds.service-compliance` | Junction-pressure service compliance (§3.1): compliance ratio, violation counts, deficit integral, a worst-junctions table, and a narrative note ("N junctions below the minimum pressure criterion of X"). | the file holds ≥ 1 reporting period |
-| `wds.demand-reliability` | Delivered-vs-required demand reliability (§3.2): volumes, reliability ratio, deficit periods, and a worst-junctions table. | the file holds ≥ 1 reporting period |
+| `wds.demand-reliability` | Delivered-vs-required demand reliability (§3.2): volumes, reliability ratio, deficit periods, and a worst-junctions table listing only junctions with at least one deficit period. | the file holds ≥ 1 reporting period |
 | `wds.pressure-distribution` | Distribution of per-junction minimum pressure over the run: equal-width bins as a bar chart (counts per bin). | the file holds ≥ 1 reporting period |
 | `wds.velocity-distribution` | Distribution of per-**pipe** maximum velocity over the run: equal-width bins as a bar chart (counts per bin). Pumps and valves are excluded (§4.1.2). | the file holds ≥ 1 reporting period |
 | `wds.tank-levels` | Hydraulic head of each tank over the reporting horizon as a line chart (one series per tank, first 8 in node order with a note when more exist). | the network has ≥ 1 tank |
@@ -200,7 +213,7 @@ JSON authored per template block; this engine defines:
 | `wds.service-compliance` | `minPressure` | Minimum acceptable junction pressure, in the results file's pressure display unit | 14 (SI files, m) / 20 (US files, psi) |
 | `wds.service-compliance` | `maxPressure` | Optional maximum acceptable pressure, same unit | none |
 | `wds.service-compliance` | `worstCount` | Rows in the worst-junctions table | 10 |
-| `wds.demand-reliability` | `deficitTolerance` | Deficit flow-rate tolerance (m³/s) below which a per-period shortfall is not counted | 1e-9 |
+| `wds.demand-reliability` | `deficitTolerance` | Deficit flow-rate tolerance (m³/s); a per-period shortfall at or below it, or within 32-bit rounding of the required rate (§3.2), is not counted | 1e-9 |
 | `wds.demand-reliability` | `worstCount` | Rows in the worst-junctions table | 10 |
 | `wds.pipe-criticality` | `topCount` | Rows in the ranked-pipes table | 5 |
 | `wds.unit-headloss` | `topCount` | Rows in the ranked-pipes table | 10 |

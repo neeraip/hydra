@@ -8,9 +8,11 @@
 //! demand scaled by the wrong unit, and pressure-deficient networks were
 //! reported as fully supplied.
 
+use hydra_common::FragmentItem;
 use hydra_engine_wds::analysis::source::ResultsSource;
 use hydra_engine_wds::{
-    compute_demand_reliability_from_out, DemandReliabilityReport, FlowUnits, Network, Simulation,
+    compute_demand_reliability_from_out, produce_report_block, DemandModel,
+    DemandReliabilityReport, FlowUnits, Network, NodeKind, Simulation,
 };
 use hydra_interop_epanet as io;
 use hydra_interop_epanet::out_reader::{read_flow_units_code, OutFileSource};
@@ -159,6 +161,61 @@ fn reliability_does_not_depend_on_the_unit_the_file_is_written_in() {
     let network = pda_model("LPS", 20.0, 80.0, 1000.0);
     for (units, _) in FLOW_UNIT_CODES {
         assert_half_delivered(&reliability(&network, units), 1.0e-3);
+    }
+}
+
+/// A fully served network has no deficit periods, whatever unit its file is
+/// written in. Delivered demand is read back from 32-bit values, so a demand
+/// this large comes back short by more than the absolute tolerance in some
+/// units, and that is rounding rather than a shortfall.
+#[test]
+fn full_delivery_is_not_a_deficit_in_any_flow_unit() {
+    let mut network = pda_model("LPS", 80.0, 20.0, 1000.0);
+    network.options.demand_model = DemandModel::DemandDriven;
+    for base in [100.0, 123.4, 333.3, 777.7] {
+        // Litres per second, held in SI.
+        for node in &mut network.nodes {
+            if let NodeKind::Junction(junction) = &mut node.kind {
+                junction.demands[0].base_demand = base * 1.0e-3;
+            }
+        }
+        for (units, _) in FLOW_UNIT_CODES {
+            let report = reliability(&network, units);
+            assert_eq!(
+                report.summary.deficit_periods, 0,
+                "{base} L/s written in {units:?}: worst deficit {} m³/s",
+                report.summary.max_node_deficit_rate
+            );
+        }
+    }
+}
+
+/// The report's worst-junctions table follows the same rule: it lists the
+/// junctions that were short of water and nothing else.
+#[test]
+fn the_worst_junctions_table_leaves_out_fully_served_junctions() {
+    let listed = |network: &Network, units: FlowUnits| {
+        with_results(network, units, |path| {
+            let source = OutFileSource::open(path).expect("open .out");
+            let fragment =
+                produce_report_block("wds.demand-reliability", &source, network, None, None)
+                    .expect("block");
+            fragment
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    FragmentItem::Table { table } => Some(table.rows.len()),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        })
+    };
+    let mut served = pda_model("LPS", 80.0, 20.0, 1000.0);
+    served.options.demand_model = DemandModel::DemandDriven;
+    let short = pda_model("LPS", 20.0, 80.0, 1000.0);
+    for (units, _) in FLOW_UNIT_CODES {
+        assert_eq!(listed(&served, units), 0, "fully served, {units:?}");
+        assert_eq!(listed(&short, units), 2, "half served, {units:?}");
     }
 }
 
