@@ -144,7 +144,7 @@ to the nearest one can make.
 
 The threshold gates the period *counts*, the streak, and the maximum deficit rate, and
 it decides which junctions the worst-junctions table lists (§4): a junction with no
-deficit period is treated as fully served and is not listed. Volumes still accumulate
+deficit period is not listed, so raising the tolerance also shortens that table. Volumes still accumulate
 sub-threshold shortfalls, so a run of negligible shortfalls contributes volume without
 inflating the deficit-period count.
 
