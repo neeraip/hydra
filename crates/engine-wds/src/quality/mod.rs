@@ -56,9 +56,11 @@ pub fn init_quality(
     };
 
     // For Trace mode, the trace source node starts at 100 %.
+    let mut trace_node = None;
     if network.options.quality_mode == QualityMode::Trace {
         if let Some(ref trace_id) = network.options.trace_node {
-            if let Some(idx) = network.nodes.iter().position(|n| n.base.id == *trace_id) {
+            trace_node = network.nodes.iter().position(|n| n.base.id == *trace_id);
+            if let Some(idx) = trace_node {
                 node_conc[idx] = 100.0;
             }
         }
@@ -176,6 +178,7 @@ pub fn init_quality(
         mass_balance: MassBalance::default(),
         pipe_rate_coeff: vec![0.0; n_links],
         tank_overflows: vec![false; n_nodes],
+        trace_node,
     };
 
     state.mass_balance.init = total_mass(&state);
@@ -304,7 +307,11 @@ pub fn advance_quality(
         // Synchronise node_conc for tank nodes from their quality state.
         // For FIFO/LIFO, preserve the withdrawal-weighted average computed
         // in update_tank_mix (EPANET doesn't re-sync after reactions).
+        // A trace tank's node value stays at 100 %, whatever it stores (§6.1).
         for i in 0..network.nodes.len() {
+            if state.trace_node == Some(i) {
+                continue;
+            }
             if let Some(tq) = &state.tank_quality[i] {
                 match tq {
                     TankQuality::Fifo { .. } | TankQuality::Lifo { .. } => {}
