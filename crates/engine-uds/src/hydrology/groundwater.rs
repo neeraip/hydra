@@ -218,10 +218,13 @@ impl GwState {
     /// Advance one hydrology step. `infil` is the surface infiltration
     /// rate over the whole parcel area (m/s), `evap_used` the pervious
     /// surface evaporation already exerted (m/s over the parcel),
-    /// `max_evap` the potential rate scaled to the pervious fraction, and
-    /// `stage_elev` the receiving vertex's water-surface elevation (m).
+    /// `max_evap` the potential rate scaled to the pervious fraction,
+    /// `stage_elev` the receiving vertex's water-surface elevation (m), and
+    /// `vertex_supply` the most that vertex can give up over the step
+    /// (m³/s): its inflow rate plus its stored volume over `dt`.
     /// Returns the lateral discharge (m/s over the parcel area, positive
     /// toward the vertex).
+    #[allow(clippy::too_many_arguments)] // the §4.1 forcing set
     pub fn step(
         &mut self,
         dt: f64,
@@ -229,6 +232,7 @@ impl GwState {
         evap_used: f64,
         max_evap: f64,
         stage_elev: f64,
+        vertex_supply: f64,
         evap_pattern_factor: f64,
     ) -> f64 {
         // A micro-thin aquifer (under the clamp margin) cannot hold the
@@ -243,13 +247,13 @@ impl GwState {
 
         // Per-step flux caps (§4.1): percolation by drainable volume,
         // outflow by lower-zone storage, inflow by unsaturated
-        // acceptance.
+        // acceptance and by what the vertex has to give.
         let v_upper =
             ((self.total_depth - self.lower_depth) * (self.theta - self.field_capacity)).max(0.0);
         let max_perc = v_upper / dt;
         let max_flow_pos = self.lower_depth * self.porosity / dt;
-        let max_flow_neg =
-            -((self.total_depth - self.lower_depth) * (self.porosity - self.theta) / dt);
+        let acceptance = (self.total_depth - self.lower_depth) * (self.porosity - self.theta) / dt;
+        let max_flow_neg = -acceptance.min(vertex_supply / self.area);
 
         // §9.3 domain guards observed during flux evaluation, folded
         // into once-per-expression warnings after the step.
@@ -490,6 +494,82 @@ fn cash_karp2(x: f64, y: f64, h: f64, f: &dyn Fn(f64, f64) -> (f64, f64)) -> (f6
     let x4 = fourth(x, k1.0, k3.0, k4.0, k5.0, k6.0);
     let y4 = fourth(y, k1.1, k3.1, k4.1, k5.1, k6.1);
     (x5, y5, (x5 - x4).abs().max((y5 - y4).abs()))
+}
+
+#[cfg(test)]
+mod supply_bound_tests {
+    use super::*;
+
+    const DT: f64 = 900.0;
+    const AREA: f64 = 20_000.0;
+    /// Unsaturated acceptance of the state below: (5 − 3) m at a deficit of
+    /// 0.45 − 0.30, over one step.
+    const ACCEPTANCE: f64 = 2.0 * 0.15 / DT;
+
+    /// An aquifer with its water table at the threshold, so the power
+    /// relation is silent and the custom one is the whole flux.
+    fn aquifer(lateral: &str, fixed_surface_depth: f64) -> GwState {
+        let aq = Aquifer {
+            id: "AQ1".into(),
+            porosity: 0.45,
+            wilting_point: 0.10,
+            field_capacity: 0.35,
+            conductivity: 1.0e-6,
+            conductivity_slope: 10.0,
+            tension_slope: 1.0,
+            upper_evap_frac: 0.0,
+            lower_evap_depth: 0.0,
+            lower_loss_coeff: 0.0,
+            bottom_elev: 95.0,
+            water_table_elev: 98.0,
+            upper_moisture: 0.30,
+            evap_pattern: None,
+        };
+        let gw = GroundwaterLink {
+            aquifer: 0,
+            vertex: 0,
+            surface_elev: 100.0,
+            a1: 0.0,
+            b1: 1.0,
+            a2: 0.0,
+            b2: 0.0,
+            a3: 0.0,
+            fixed_surface_depth,
+            threshold_elev: None,
+            bottom_elev: None,
+            water_table_elev: None,
+            upper_moisture: None,
+            lateral_expression: Some(lateral.into()),
+            deep_expression: None,
+        };
+        GwState::build(&gw, &aq, 98.0, AREA, false).expect("build")
+    }
+
+    /// One step's lateral ledger volume, as a mean rate per area (m/s).
+    fn withdrawn(gw: &mut GwState, supply: f64) -> f64 {
+        gw.step(DT, 0.0, 0.0, 0.0, 98.5, supply, 1.0);
+        gw.lateral_out / AREA / DT
+    }
+
+    #[test]
+    fn a_withdrawal_takes_the_smaller_of_supply_and_acceptance() {
+        let close = |got: f64, want: f64| (got - want).abs() < 1e-9 * want.abs().max(1e-6);
+        // Asks for 10 m³/s per hectare, far past either limit.
+        let ask = "0 - 10";
+        let supply = 0.25 * ACCEPTANCE * AREA;
+        let q = withdrawn(&mut aquifer(ask, 0.0), supply);
+        assert!(close(q, -0.25 * ACCEPTANCE), "supply-limited {q}");
+        let q = withdrawn(&mut aquifer(ask, 0.0), 0.0);
+        assert!(q == 0.0, "nothing to take {q}");
+        let q = withdrawn(&mut aquifer(ask, 0.0), 4.0 * ACCEPTANCE * AREA);
+        assert!(close(q, -ACCEPTANCE), "acceptance-limited {q}");
+        // A fixed stage sets the head, not the water there is to take.
+        let q = withdrawn(&mut aquifer(ask, 0.5), supply);
+        assert!(close(q, -0.25 * ACCEPTANCE), "fixed stage {q}");
+        // Discharge to the vertex is not the vertex's to limit.
+        let q = withdrawn(&mut aquifer("0.01", 0.0), 0.0);
+        assert!(close(q, 1.0e-6), "discharge {q}");
+    }
 }
 
 // ── Checkpointing (§12.3) ────────────────────────────────────────────────────

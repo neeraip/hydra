@@ -445,9 +445,38 @@ with $h_{SW}$ the receiving vertex's stage (fixed or live) and $h^*$ a
 threshold defaulting to the vertex invert; the whole relation returns zero
 when $d_L \le h^*$ — surface water cannot recharge a depleted aquifer
 through the interaction terms — and negative $f_G$ (bank storage) is
-admitted when the interaction term is unused. The flux is bounded by
-aquifer storage, unsaturated-zone acceptance, and vertex supply. Custom
-expressions asymmetrically **replace** deep percolation but **add to**
+admitted when the interaction term is unused. The flux is bounded over a
+hydrology step $\Delta t$ by the state at its start:
+
+$$-\min\left(\frac{d_U\,(\phi - \theta)}{\Delta t},\;
+\frac{1}{A}\Big(Q_{in} + \frac{V}{\Delta t}\Big)\right)
+\;\le\; f_G \;\le\; \frac{d_L\,\phi}{\Delta t}.$$
+
+The upper limit is aquifer storage. The lower limit is the smaller of what
+the unsaturated zone can accept and what the receiving vertex can supply,
+where $A$ is the parcel area, $Q_{in}$ the vertex's inflow rate and $V$ its
+stored volume, both as the last routed step left them. $Q_{in}$ is the
+vertex's net lateral inflow where that is positive, plus every link flow
+arriving at it; a net lateral withdrawal counts as nothing, and does not
+reduce the flows that arrive. $V$ is the volume §11.1 accounts to the vertex, plus any
+pond standing over it (§6.6). The bound applies to the total flux, custom
+expression included, and is the same whether $h_{SW}$ is live or fixed: a
+fixed stage sets the head, not the water there is to take. Each parcel is
+bounded on its own, so several parcels draining to one vertex are each
+offered the whole supply.
+
+> **CORRESPONDENCE:** this is the predecessor's bound, including the two
+> places it is loose. Parcels sharing a vertex do not divide its supply, and
+> the supply is read once per hydrology step, so a withdrawal can outlast
+> the inflow or the volume it was measured against. A vertex drawn past what it has shows
+> as an error in the flow ledger (§11.1). One term differs in kind: an
+> ordinary junction stores nothing in the predecessor, while here $V$
+> includes the small nominal store of §6.3, which the flow ledger counts.
+>
+> *Source: `gwater.c:559–562` (`gwater_getGroundwater`), with the vertex
+> inflow assembled in `dynwave.c:318–329` (`initNodeStates`).*
+
+Custom expressions asymmetrically **replace** deep percolation but **add to**
 lateral discharge, and evaluate per §14.6's expression rule in the file's
 unit system. Their vocabulary is eleven names: `HGW` water-table height
 and `HSW` surface-water height above the aquifer bottom, `HCB` the
