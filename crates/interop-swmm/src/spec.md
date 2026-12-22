@@ -1505,7 +1505,11 @@ implicitly indexed from zero in file order.
 - `[2D_MESH_FILE]` — `FILE <path>`: an external file, resolved against
   the model's location and supplied in memory by the caller like every
   §14.8 auxiliary, carrying the same sections (nested mesh files
-  excluded). Only the first `FILE` line is honoured. The `.2dm`
+  excluded). Where the mesh is written changes nothing else about the
+  load: the climate records, rain records, and rainfall interface file
+  the model declares are supplied alongside the external mesh and are
+  honoured as they are for the same model with its mesh inline. Only the
+  first `FILE` line is honoured. The `.2dm`
   extension is conventional; the content is this grammar, not the SMS
   format of that name.
 
