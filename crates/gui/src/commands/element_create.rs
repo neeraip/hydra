@@ -732,9 +732,12 @@ mod tests {
             (0.5, 0.30, 0.15)
         );
         assert_eq!(a.upper_moisture, 0.30);
-        // 5 in/hr, and 15 ft: held in SI whatever the reader sees.
+        // 5 in/hr, 15 ft, 14 ft and 0.002 in/hr: held in SI whatever the reader sees.
         assert!((a.conductivity - 5.0 * 0.0254 / 3600.0).abs() < 1e-12);
         assert!((a.tension_slope - 15.0 * 0.3048).abs() < 1e-9);
+        assert!((a.lower_evap_depth - 14.0 * 0.3048).abs() < 1e-9);
+        assert!((a.lower_loss_coeff - 0.002 * 0.0254 / 3600.0).abs() < 1e-15);
+        assert_eq!((a.conductivity_slope, a.upper_evap_frac), (10.0, 0.35));
     }
 
     /// A divider's diverted link is a declared reference, so the form
