@@ -1181,11 +1181,11 @@ zero, and re-read as a value no test can satisfy. Where the predecessor's
 own readers require a fixed form for a field, that field's entry in §14.5
 governs and the constraint is noted there.
 
-Dividing by a conversion factor is not always the inverse of multiplying
-by it: the quotient can land a unit in the last place away from the number
-that reproduces the stored value. The property is the re-read value, so
-where the computed quotient does not re-import exactly and a neighbouring
-number does, the neighbour is written.
+Undoing a conversion of more than one step is not always its exact
+inverse: each step rounds, and the result can land a unit in the last place
+away from the number that reproduces the stored value. The property is the
+re-read value, so where the computed number does not re-import exactly and
+a neighbouring number does, the neighbour is written.
 
 The conversions a reader applies to climate values are inverted like any
 other. The longitude correction of `[TEMPERATURE]`'s `SNOWMELT` line is

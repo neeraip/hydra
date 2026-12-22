@@ -31,9 +31,11 @@ const FT: f64 = 0.3048;
 /// export of a model differs from the first — which is exactly how
 /// idempotence caught it.
 ///
-/// Even the single division can miss by a unit in the last place, so
-/// each method states the importer's own arithmetic beside it and
-/// [`exact`] settles on the neighbour that re-reads as the value held.
+/// Dividing once by the factor import multiplied by always lands on a
+/// number that re-reads as the value held. Undoing two such factors, or
+/// one import wrote as another number, does not always, so those
+/// conversions state the importer's own arithmetic and [`exact`] settles
+/// on the neighbour that does.
 pub(crate) struct Units {
     /// True when the file's unit system is US customary.
     us: bool,
@@ -77,7 +79,7 @@ impl Units {
     }
     /// m → the file's length unit.
     fn len(&self, v: f64) -> f64 {
-        exact(v / self.len, v, |x| x * self.len)
+        v / self.len
     }
     /// m² → the file's length unit squared. Import multiplies by the
     /// length factor twice, so the inverse divides by it twice.
@@ -86,28 +88,28 @@ impl Units {
     }
     /// m³ → the file's length unit cubed, as a Pump1 curve is indexed.
     fn vol(&self, v: f64) -> f64 {
-        exact(v / self.len.powi(3), v, |x| x * self.len.powi(3))
+        v / self.len.powi(3)
     }
     /// m³/s → the file's flow unit.
     fn flow(&self, v: f64) -> f64 {
-        exact(v / self.flow, v, |x| x * self.flow)
+        v / self.flow
     }
     /// m → the file's surface-depth unit (inches or millimetres).
     fn depth(&self, v: f64) -> f64 {
-        exact(v / self.rain_depth, v, |x| x * self.rain_depth)
+        v / self.rain_depth
     }
     /// m → the file's suction-head unit, which is the same measure the
     /// predecessor happens to convert through its own constant.
     fn suction(&self, v: f64) -> f64 {
-        exact(v / self.suction, v, |x| x * self.suction)
+        v / self.suction
     }
     /// m/s → the file's conductivity unit.
     fn rate(&self, v: f64) -> f64 {
-        exact(v / self.conductivity, v, |x| x * self.conductivity)
+        v / self.conductivity
     }
     /// m² → the file's land-area unit (acres or hectares).
     fn land(&self, v: f64) -> f64 {
-        exact(v / self.land_area, v, |x| x * self.land_area)
+        v / self.land_area
     }
     /// The groundwater lateral relation's flow-per-area factor: the
     /// file states these coefficients as flow per area against heads in
@@ -130,14 +132,13 @@ impl Units {
     /// m/s per °C → the file's melt coefficient (depth per hour per
     /// degree on the file's own temperature scale).
     fn melt(&self, v: f64) -> f64 {
-        let factor = self.conductivity * if self.us { 9.0 / 5.0 } else { 1.0 };
-        exact(v / factor, v, |x| x * factor)
+        v / (self.conductivity * if self.us { 9.0 / 5.0 } else { 1.0 })
     }
     /// °C → the file's temperature scale. A temperature is a reading
     /// rather than a quantity, so the inverse is affine.
     fn temperature(&self, v: f64) -> f64 {
         if self.us {
-            exact(v * 9.0 / 5.0 + 32.0, v, |x| (x - 32.0) * 5.0 / 9.0)
+            v * 9.0 / 5.0 + 32.0
         } else {
             v
         }
@@ -158,12 +159,11 @@ impl Units {
     }
     /// m/s → the file's evaporation rate (depth per day).
     fn evap(&self, v: f64) -> f64 {
-        exact(v / self.evap_factor(), v, |x| x * self.evap_factor())
+        v / self.evap_factor()
     }
     /// m/s → the file's wind speed.
     fn wind(&self, v: f64) -> f64 {
-        let factor = if self.us { 0.447_04 } else { 1.0 / 3.6 };
-        exact(v / factor, v, |x| x * factor)
+        v / (if self.us { 0.447_04 } else { 1.0 / 3.6 })
     }
     /// m/s → the file's velocity unit.
     fn vel(&self, v: f64) -> f64 {
@@ -180,16 +180,16 @@ impl Units {
     }
     /// m^½/s → the file's weir-coefficient unit.
     fn weir(&self, v: f64) -> f64 {
-        exact(v / self.weir_coeff, v, |x| x * self.weir_coeff)
+        v / self.weir_coeff
     }
 }
 
 /// `computed`, or the nearest number to it that import turns back into
 /// exactly `target` (§14.13.3).
 ///
-/// Dividing by a factor is not always the inverse of multiplying by it:
-/// the quotient can land a unit in the last place off, and the model that
-/// comes back then differs from the one that was saved. A value that was
+/// Undoing a conversion of several steps rounds at each one, so it can
+/// land a unit in the last place off, and the model that comes back then
+/// differs from the one that was saved. A value that was
 /// read from a file has such a number within a step or two. One that was
 /// computed may have none, and is written as closely as it can be.
 fn exact(computed: f64, target: f64, forward: impl Fn(f64) -> f64) -> f64 {
@@ -209,21 +209,20 @@ fn exact(computed: f64, target: f64, forward: impl Fn(f64) -> f64) -> f64 {
     computed
 }
 
-/// The number import divides by `factor` to reach `v`: a percentage held
-/// as a fraction, or a rate per day held per second.
-fn times(v: f64, factor: f64) -> f64 {
-    exact(v * factor, v, |x| x / factor)
-}
-
-/// The number import multiplies by `factor` to reach `v`: hours or days
-/// held in seconds.
-fn per(v: f64, factor: f64) -> f64 {
-    exact(v / factor, v, |x| x * factor)
-}
-
 /// A fraction as the percentage the file states.
 fn pct(fraction: f64) -> f64 {
-    times(fraction, 100.0)
+    fraction * 100.0
+}
+
+/// m → the millimetres a surface initial loss is stated in, whatever the
+/// model's own units (§14.15).
+fn loss_depth(v: f64) -> f64 {
+    v / 1e-3
+}
+
+/// m/s → the millimetres per hour a surface continuing loss is stated in.
+fn loss_rate(v: f64) -> f64 {
+    v / (1e-3 / 3600.0)
 }
 
 // ── Formatting primitives ───────────────────────────────────────────────
@@ -1086,7 +1085,7 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
                 offset(*off, l.from, network, u),
                 num(*discharge_coeff),
                 yes_no(*flap_gate),
-                num(per(*open_close_time, 3600.0)),
+                num(*open_close_time / 3600.0),
             ]),
             K::Weir {
                 form,
@@ -1541,7 +1540,7 @@ fn write_snow_rdii(network: &Network, u: &Units, out: &mut String) {
                         MONTHS[m],
                         CLASSES[k],
                         num(r.r),
-                        num(per(r.t_peak, 3600.0)),
+                        num(r.t_peak / 3600.0),
                         num(r.k),
                         num(u.depth(r.ia_max)),
                         num(u.depth(r.ia_recovery)),
@@ -1657,7 +1656,7 @@ fn write_lid(network: &Network, u: &Units, out: &mut String) {
                     )),
                     num(l.exponent),
                     num(u.depth(l.offset)),
-                    num(per(l.delay, 3600.0)),
+                    num(l.delay / 3600.0),
                     num(u.depth(l.h_open)),
                     num(u.depth(l.h_close)),
                     l.curve.map_or(String::new(), |c| id(&network.curves[c].id))
@@ -2090,7 +2089,7 @@ fn write_quality(network: &Network, out: &mut String) {
             num(c.c_rain),
             num(c.c_groundwater),
             num(c.c_rdii),
-            num(times(c.decay, 86_400.0)),
+            num(c.decay * 86_400.0),
             yes_no(c.snow_only),
             // The co-pollutant columns are positional, so a constituent
             // with none writes the predecessor's placeholder rather than
@@ -2357,8 +2356,8 @@ fn write_hydrology(network: &Network, u: &Units, out: &mut String) {
                 } => [
                     num(u.rate(*f0)),
                     num(u.rate(*f_min)),
-                    num(times(*decay, 3600.0)),
-                    num(per(*dry_time, 86_400.0)),
+                    num(decay * 3600.0),
+                    num(dry_time / 86_400.0),
                     num(u.depth(*f_max)),
                 ],
                 I::GreenAmpt {
@@ -2381,7 +2380,7 @@ fn write_hydrology(network: &Network, u: &Units, out: &mut String) {
                 } => [
                     num(*curve_number),
                     "0".into(),
-                    num(per(*dry_time, 86_400.0)),
+                    num(dry_time / 86_400.0),
                     String::new(),
                     String::new(),
                 ],
@@ -2671,7 +2670,7 @@ fn write_curves(network: &Network, u: &Units, out: &mut String) {
                 C::Diversion => (u.flow(*x), u.flow(*y)),
                 // A tidal curve's abscissa is an hour of the day, held
                 // in seconds.
-                C::Tidal => (per(*x, 3600.0), u.len(*y)),
+                C::Tidal => (*x / 3600.0, u.len(*y)),
                 C::Rating => (u.len(*x), u.flow(*y)),
                 // Control and shape curves are dimensionless, or in the
                 // units their consumer reads them in; either way import
@@ -2965,8 +2964,7 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
         // millimetres per hour, the SI rain conventions.
         let _ = writeln!(out, "\n[2D_INFILTRATION]");
         for r in &mesh.infiltration {
-            let il = exact(r.il * 1000.0, r.il, |x| x * 1e-3);
-            let cl = exact(r.cl * 3.6e6, r.cl, |x| x * (1e-3 / 3600.0));
+            let (il, cl) = (loss_depth(r.il), loss_rate(r.cl));
             let _ = writeln!(out, "{} {il} {cl}", id(&r.address));
         }
     }
@@ -3421,8 +3419,9 @@ O1  9  FREE  NO
     /// The forward column restates the reader's own arithmetic in
     /// literals, factor by factor and in its order, so an inverse is
     /// tested against the reader rather than against itself. The sweep is
-    /// long because a plain division is right for most numbers: a single
-    /// value per quantity says nothing about the ones it misses.
+    /// long because undoing a compound conversion step by step is right for
+    /// most numbers: a single value per quantity says nothing about the
+    /// ones it misses.
     #[test]
     fn every_unit_inverse_re_reads_as_the_value_held() {
         type Map<'a> = Box<dyn Fn(f64) -> f64 + 'a>;
@@ -3492,15 +3491,21 @@ O1  9  FREE  NO
                 ),
                 ("percent", Box::new(pct), Box::new(|x| x / 100.0)),
                 (
-                    "per day",
-                    Box::new(|v| times(v, 86_400.0)),
-                    Box::new(|x| x / 86_400.0),
+                    "surface initial loss",
+                    Box::new(loss_depth),
+                    Box::new(|x| x * 1e-3),
                 ),
                 (
-                    "hours",
-                    Box::new(|v| per(v, 3600.0)),
-                    Box::new(|x| x * 3600.0),
+                    "surface continuing loss",
+                    Box::new(loss_rate),
+                    Box::new(|x| x * (1e-3 / 3600.0)),
                 ),
+                (
+                    "per day",
+                    Box::new(|v| v * 86_400.0),
+                    Box::new(|x| x / 86_400.0),
+                ),
+                ("hours", Box::new(|v| v / 3600.0), Box::new(|x| x * 3600.0)),
             ];
             for (what, inverse, forward) in &table {
                 for i in 0..=5000_i32 {
@@ -3519,6 +3524,16 @@ O1  9  FREE  NO
                 }
             }
         }
+    }
+
+    /// A row is as full as the limits allow: 20 short names, fewer as the
+    /// names widen, and always at least one.
+    #[test]
+    fn a_report_row_holds_as_many_names_as_fit() {
+        assert_eq!(names_per_report_line(3), 20);
+        assert_eq!(names_per_report_line(62), 16);
+        assert_eq!(names_per_report_line(500), 2);
+        assert_eq!(names_per_report_line(2000), 1);
     }
 
     /// §14.13.5: a selection too long for one line continues on further
