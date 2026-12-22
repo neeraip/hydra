@@ -74,15 +74,19 @@ whose constants embed its stated units. A dry-only switch suppresses
 land-surface evaporation during rainfall, leaving channel, storage, and
 subsurface evaporation untouched. With the switch off, surface evaporation
 is a term of the §3.2 balance like any other and draws on the ponded depth
-as that depth evolves — including the rain arriving over the step.
+as that depth evolves — including the rain arriving over the step. It is
+the **first claim** on that water: over a step it takes
+$\min(e,\ d/\Delta t + i)$, with $i$ everything arriving on the plane,
+re-routed runoff included, and infiltration is limited to what it leaves
+(§3.3). The amount booked as evaporated is that same amount.
 
 > **CORRESPONDENCE:** the predecessor caps a sub-area's surface
 > evaporation at the depth ponded when the step *began*, computing the
 > limit before it adds the step's precipitation, so rain falling in a step
 > cannot evaporate within it however long the step is. That is a property
 > of its discretisation rather than of a wetted surface, and this engine
-> does not carry it: evaporation competes with infiltration and outflow
-> for the same evolving depth. Measured on the predecessor's `user3`, a
+> does not carry it: evaporation draws on the same evolving depth as
+> infiltration and outflow, and ahead of infiltration. Measured on the predecessor's `user3`, a
 > constant 3 mm/day with the dry-only switch off: 0.676 acre-feet here
 > against 0.570 there, 19 % more. With the switch on the two agree to 3 %,
 > which is where the difference lives entirely.
@@ -171,7 +175,11 @@ circulates.
 Computed on the pervious sub-area by one of five relations, selected per
 parcel. All share two conventions: the applied rate is
 $f = \min(f_p,\ i + d/\Delta t)$ — capacity or availability including ponded
-water, the Curve Number relation folding run-on into ponded depth only —
+water, less the evaporation of §3.1 where there is any, since one volume
+cannot leave twice, the Curve Number relation folding run-on into ponded
+depth only (the relation's own state advances under the undiminished
+supply: evaporation limits what is applied, not the wetting the capacity
+answers to) —
 and every relation carries a dry-weather **recovery** model, so continuous
 multi-storm simulation is meaningful. The monthly conductivity pattern
 scales $f_0$, $f_\infty$, $K_s$ (and the Green–Ampt upper-zone depth by its
@@ -307,7 +315,9 @@ $K_{2S}e^{-k_{slope}(\phi_2 - \theta_2)}$, zero below field capacity, on the
 layer's own conductivity slope; exfiltration is the native soil's saturated
 conductivity, capped by aquifer storability where §4.1 is modelled;
 evapotranspiration cascades top-down with the predecessor's suppression
-rules; the underdrain is the power relation $q_3 = C_{3D} h_3^{\eta_{3D}}$
+rules, and has the first claim in the surface and soil layers: intake is
+limited to the surface water it leaves, and percolation to the drainable
+water it leaves; the underdrain is the power relation $q_3 = C_{3D} h_3^{\eta_{3D}}$
 with its head regimes — the head is the storage layer's water depth, and
 only once storage is full does it stack upward: first the saturated-excess
 fraction of the soil layer, $(\theta_2 - \theta_{FC})/(\phi_2 -
@@ -336,7 +346,9 @@ against the offset-relative head in the file's rain-depth unit.
 **The limiter cascade is normative.** Each flux is clipped to what its
 source supplies before the layer beneath is asked what it accepts —
 percolation by drainable water, exfiltration by delivery plus store, drain
-by standing volume, percolation re-capped by storage freeboard plus
+by standing volume, then evaporation, exfiltration, and drain scaled down
+together, by one factor, where the three sum to more than the storage
+layer's store plus delivery, percolation re-capped by storage freeboard plus
 outflow, intake last by soil voids plus soil outflow — and the
 saturated-saturated case collapses to the equal-flux rule. This ordering is
 part of the model: it is what stops a saturated cell draining faster than

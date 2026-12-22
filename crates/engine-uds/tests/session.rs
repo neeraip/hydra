@@ -7036,3 +7036,115 @@ fn the_first_step_of_a_day_evaporates_at_that_days_rate() {
         "the surface lost {lost} m³, not 70"
     );
 }
+
+// ── §3.1 evaporation and infiltration share one supply ──────────────────
+
+/// §3.1/§3.3: evaporation takes the water on the plane first and
+/// infiltration is limited to what is left.
+///
+/// Under light rain on dry ground both used to be granted the whole
+/// supply: 2 mm fell, 2 mm infiltrated, and 1 mm evaporated as well.
+#[test]
+fn evaporation_and_infiltration_do_not_claim_the_same_rain() {
+    let run = |evaporation: &str| {
+        // 1 mm/h for two hours on 2 ha, far below the infiltration capacity.
+        let inp = format!("{}\n{evaporation}", runoff_model(0.0, 1.0, "HORTON"));
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        let surface = sim.report_inputs().surface.expect("surface ledger");
+        assert!(
+            surface[8].abs() < 1e-9,
+            "{evaporation:?} leaves {}% unaccounted",
+            surface[8]
+        );
+        (surface[2], surface[3])
+    };
+    // 12 mm/day is half the rain: 20 m³ evaporates and 20 m³ soaks in.
+    let (evaporated, infiltrated) = run("[EVAPORATION]\nCONSTANT 12\nDRY_ONLY NO");
+    assert!((evaporated - 20.0).abs() < 1e-9, "{evaporated}");
+    assert!((infiltrated - 20.0).abs() < 1e-9, "{infiltrated}");
+    // More evaporation than rain leaves infiltration nothing.
+    let (evaporated, infiltrated) = run("[EVAPORATION]\nCONSTANT 48\nDRY_ONLY NO");
+    assert!((evaporated - 40.0).abs() < 1e-9, "{evaporated}");
+    assert_eq!(infiltrated, 0.0);
+    // And with none, infiltration takes it all.
+    let (evaporated, infiltrated) = run("");
+    assert_eq!(evaporated, 0.0);
+    assert!((infiltrated - 40.0).abs() < 1e-9, "{infiltrated}");
+}
+
+/// §3.1: what evaporates from runoff re-routed onto the other plane is
+/// booked. The receiving plane evaporated it, and the ledger did not say so.
+#[test]
+fn evaporation_of_rerouted_runoff_is_booked() {
+    let mut errors = Vec::new();
+    // The source plane is the rough one, so it is still shedding when the
+    // receiving plane has run dry and has only that water to evaporate.
+    for (direction, roughness) in [("PERVIOUS", "0.1  0.012"), ("IMPERVIOUS", "0.012  0.1")] {
+        let inp = runoff_model(50.0, 25.0, "HORTON")
+            .replace("S1  0.012  0.1", &format!("S1  {roughness}"))
+            .replace("25  OUTLET", &format!("25  {direction}  100"))
+            .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0")
+            + "\n[EVAPORATION]\nCONSTANT 100\nDRY_ONLY NO\n";
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        let error = sim.report_inputs().surface.expect("surface ledger")[8];
+        errors.push((direction, error));
+    }
+    assert!(errors.iter().all(|(_, e)| e.abs() < 1e-6), "{errors:?}");
+}
+
+/// §3.4: a trench's evaporation, exfiltration and drain cannot take more
+/// than its storage holds, so the surface ledger closes over wet and dry
+/// spells alike.
+#[test]
+fn a_trench_drying_out_under_evaporation_closes_the_surface_ledger() {
+    let inp = runoff_model(100.0, 20.0, "HORTON")
+        .replace("END_DATE      06/01/2024", "END_DATE      06/15/2024")
+        + "
+[EVAPORATION]
+CONSTANT 6
+DRY_ONLY NO
+
+[LID_CONTROLS]
+T1  IT
+T1  SURFACE  50   0     0.1  1  5
+T1  STORAGE  500  0.75  2    0
+T1  DRAIN    0    0.5   0    6
+
+[LID_USAGE]
+S1  T1  1  2000  10  0  100  0
+";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    assert!(surface[2] > 0.0 && surface[3] > 0.0, "{surface:?}");
+    assert!(surface[8].abs() < 1e-6, "{}% unaccounted", surface[8]);
+}
+
+/// §3.4: a swale without Green–Ampt soil infiltrates at the parcel's native
+/// rate. What evaporation leaves on the pervious plane limits that plane,
+/// not the swale, which holds water of its own.
+#[test]
+fn evaporation_off_the_plane_does_not_limit_a_swale() {
+    // Evaporation of 2 mm/h takes all of a 1 mm/h rain off the plane, so
+    // whatever infiltrates did so under the swale.
+    let inp = runoff_model(0.0, 1.0, "HORTON")
+        + "
+[EVAPORATION]
+CONSTANT 48
+DRY_ONLY NO
+
+[LID_CONTROLS]
+V1  VS
+V1  SURFACE  300  0  0.1  1  3
+
+[LID_USAGE]
+S1  V1  1  2000  10  0  0  0
+";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    assert!(surface[3] > 0.0, "nothing infiltrated: {surface:?}");
+    assert!(surface[8].abs() < 1e-6, "{}% unaccounted", surface[8]);
+}
