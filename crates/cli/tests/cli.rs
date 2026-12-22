@@ -854,6 +854,37 @@ fn a_run_refuses_to_overwrite_the_files_its_model_declares() {
     assert_collision_refused(dir.path(), &["run", "u.inp"], ["SAVE RUNOFF", "the model"]);
 }
 
+/// No run reads a time series kept in its own file, but the file is still
+/// the user's data and an output would destroy it.
+#[test]
+fn a_run_refuses_to_overwrite_a_time_series_file() {
+    let dir = collision_dir("[TIMESERIES]\nEXT FILE \"series.dat\"\n");
+    std::fs::write(dir.path().join("series.dat"), "0:00 0.1\n1:00 0.1\n").expect("write");
+    // The declaration alone is no reason to stop.
+    hydra()
+        .args(["run", "u.inp", "--summary", "u.rpt"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    for flag in ["--results", "--summary", "--checkpoint"] {
+        assert_collision_refused(
+            dir.path(),
+            &["run", "u.inp", flag, "series.dat"],
+            [flag, "[TIMESERIES]"],
+        );
+    }
+}
+
+/// A model fetched over HTTP has no directory to look for the file in, and
+/// a run needs nothing from it, so the declaration must not stop the run.
+#[test]
+fn a_remote_model_may_declare_a_time_series_file() {
+    let model = uds_fixture("00:30:00") + "\n[TIMESERIES]\nEXT FILE \"series.dat\"\n";
+    let (url, server) = one_shot_http_server("200 OK", model.into_bytes());
+    hydra_run().arg(&url).assert().success();
+    server.join().expect("server thread");
+}
+
 /// Loading a hotstart and saving the end state over it is how a rolling
 /// series of runs is written. The predecessor runs it, and so does this.
 #[test]

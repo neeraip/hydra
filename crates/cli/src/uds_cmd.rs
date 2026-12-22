@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 use hydra::swmm::climate::parse_any_climate_file;
 use hydra::swmm::objects::parse_network;
-use hydra::uds::model::{FileMode, GageSource, InterfaceFiles, Network, TemperatureSource};
+use hydra::uds::model::{
+    FileMode, GageSource, InterfaceFiles, Network, TemperatureSource, TimeSeriesSource,
+};
 use hydra::uds::simulation::engine::{OpenError, Simulation};
 
 use crate::collisions::{self, NamedPath};
@@ -445,6 +447,17 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
             read
         });
     }
+    // No run reads these, so a model fetched over HTTP may declare one, and
+    // then there is no local file to protect.
+    if !is_remote(&args.model) {
+        for name in series_files(sim.network()) {
+            let path = match resolve_aux_path(&args.model, name) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            reads.push(NamedPath::new("a data file in [TIMESERIES]", path));
+        }
+    }
     let mut writes = saves.named();
     if let Some(results) = args.results.as_deref() {
         writes.extend(collisions::results_outputs(results));
@@ -694,6 +707,17 @@ fn declared_reads(net: &Network) -> Vec<(&'static str, String)> {
     reads
 }
 
+/// The files holding time series the model keeps outside itself.
+///
+/// Asked of the open session's model, because the survey behind
+/// [`declared_reads`] leaves `[TIMESERIES]` out for its size.
+fn series_files(net: &Network) -> impl Iterator<Item = &str> {
+    net.timeseries.iter().filter_map(|s| match &s.source {
+        TimeSeriesSource::External { file } => Some(file.as_str()),
+        TimeSeriesSource::Points(_) => None,
+    })
+}
+
 /// Where the files a model asks a run to save will go.
 ///
 /// Resolved once, before the run, so the paths that were checked for
@@ -786,11 +810,16 @@ fn survey_sections(text: &str) -> String {
     out
 }
 
+/// Whether the model is fetched over HTTP, and so has no directory.
+fn is_remote(model: &str) -> bool {
+    model.starts_with("http://") || model.starts_with("https://")
+}
+
 /// Resolve an auxiliary file named by the model, relative to the model
 /// file's directory. Needs a local model path: a model fetched over HTTP
 /// has no directory to resolve against.
 fn resolve_aux_path(model: &str, name: &str) -> Result<PathBuf, i32> {
-    if model.starts_with("http://") || model.starts_with("https://") {
+    if is_remote(model) {
         emit_error(
             "input/aux-file",
             &format!(
