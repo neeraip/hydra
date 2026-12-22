@@ -1755,7 +1755,7 @@ impl Router {
     }
 
     /// Model link `li`'s channel index, through the O(1) map.
-    fn chan_of(&self, li: usize) -> Option<usize> {
+    pub(crate) fn chan_of(&self, li: usize) -> Option<usize> {
         match self.link_map.get(li)? {
             LinkSlot::Chan(ci) => Some(*ci as usize),
             _ => None,
@@ -1930,6 +1930,15 @@ impl Router {
             .enumerate()
             .map(|(si, st)| (st.link, st.from, st.to, self.sq[si]))
             .collect()
+    }
+
+    /// The one entry of [`Router::structure_transport`] belonging to model
+    /// link `li`: (from-vertex, to-vertex, flow m³/s).
+    pub(crate) fn structure_ends(&self, li: usize) -> Option<(usize, usize, f64)> {
+        self.struct_of(li).map(|si| {
+            let st = &self.structs[si];
+            (st.from, st.to, self.sq[si])
+        })
     }
 
     /// Vertex `vi`'s flooding rate at the last accepted step (m³/s).
