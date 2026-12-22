@@ -91,6 +91,12 @@ impl GageRain {
     }
 }
 
+/// The evaporation (m/s) a plane exerts over a step (§3.1): the potential
+/// rate `e`, limited to the ponded `depth` and the `supply` arriving on it.
+fn exerted_evaporation(e: f64, depth: f64, supply: f64, dt: f64) -> f64 {
+    e.min(depth / dt + supply.max(0.0)).max(0.0)
+}
+
 /// The §3.2 internal re-routing a parcel can carry out: the declared one,
 /// or the outlet where the receiving plane has no area to receive on.
 fn effective_routing(declared: SubareaRouting, sub: &[Subarea; 3]) -> SubareaRouting {
@@ -741,7 +747,7 @@ impl Surface {
             // depth only (§3.3), so its event clock and P accumulator see
             // rain alone.
             let perv_depth = p.sub[2].depth;
-            let f_rate = match &mut p.infil {
+            let native_infil = match &mut p.infil {
                 Some(state) if p.sub[2].area > 0.0 => {
                     // §4.1: aquifer storability caps what the surface may
                     // infiltrate; the excess stays ponded.
@@ -756,25 +762,24 @@ impl Surface {
                 _ => 0.0,
             };
 
-            // §11.1: evaporation exerted, approximated per sub-area by
-            // availability before the reservoirs advance.
-            let mut evap_this = 0.0;
-            for (i, sub) in p.sub.iter().enumerate() {
-                if sub.area <= 0.0 || e <= 0.0 {
-                    continue;
-                }
-                let supply = if i < 2 { input } else { perv_input };
-                let used = e.min(sub.depth / dt + supply.max(0.0));
-                self.evap_vol += used.max(0.0) * dt * sub.area;
-                evap_this += used.max(0.0) * dt * sub.area;
-            }
-            p.totals.evap += evap_this;
+            // §3.1: evaporation has the first claim on the plane's water,
+            // and infiltration is limited to what it leaves (§3.3).
+            let perv_evap = exerted_evaporation(e, perv_depth, perv_input, dt);
+            let f_rate = if perv_evap > 0.0 {
+                native_infil.min((perv_depth / dt + perv_input - perv_evap).max(0.0))
+            } else {
+                native_infil
+            };
 
             // Sub-area order honours the internal re-routing direction:
             // the router computes the source first (§3.2).
             let mut degraded = false;
             let (imp_in, perv_in) = (input, perv_input);
             let mut runoff = [0.0_f64; 3];
+            // Re-routed runoff arriving on the impervious and pervious
+            // planes (m/s), and the depths evaporation drew on.
+            let (mut imp_extra, mut perv_extra) = (0.0, 0.0);
+            let start_depth = [p.sub[0].depth, p.sub[1].depth, p.sub[2].depth];
             match effective_routing(p.routing, &p.sub) {
                 SubareaRouting::Pervious => {
                     // Impervious first; a fraction of its runoff becomes
@@ -783,8 +788,9 @@ impl Surface {
                         runoff[i] = p.sub[i].advance(imp_in - e, dt, &mut degraded);
                     }
                     let routed = (runoff[0] + runoff[1]) * p.frac_routed;
-                    let extra = routed / dt / p.sub[2].area;
-                    runoff[2] = p.sub[2].advance(perv_in + extra - e - f_rate, dt, &mut degraded);
+                    perv_extra = routed / dt / p.sub[2].area;
+                    runoff[2] =
+                        p.sub[2].advance(perv_in + perv_extra - e - f_rate, dt, &mut degraded);
                     runoff[0] *= 1.0 - p.frac_routed;
                     runoff[1] *= 1.0 - p.frac_routed;
                 }
@@ -792,9 +798,9 @@ impl Surface {
                     runoff[2] = p.sub[2].advance(perv_in - e - f_rate, dt, &mut degraded);
                     let routed = runoff[2] * p.frac_routed;
                     let a_imp = p.sub[0].area + p.sub[1].area;
-                    let extra = routed / dt / a_imp;
+                    imp_extra = routed / dt / a_imp;
                     for i in 0..2 {
-                        runoff[i] = p.sub[i].advance(imp_in + extra - e, dt, &mut degraded);
+                        runoff[i] = p.sub[i].advance(imp_in + imp_extra - e, dt, &mut degraded);
                     }
                     runoff[2] *= 1.0 - p.frac_routed;
                 }
@@ -808,6 +814,23 @@ impl Surface {
             if degraded {
                 self.degraded = true;
             }
+            // §11.1: evaporation exerted, from everything that reached each
+            // plane, re-routed runoff included.
+            let mut evap_this = 0.0;
+            for (i, sub) in p.sub.iter().enumerate() {
+                if sub.area <= 0.0 || e <= 0.0 {
+                    continue;
+                }
+                let supply = if i < 2 {
+                    input + imp_extra
+                } else {
+                    perv_input + perv_extra
+                };
+                let used = exerted_evaporation(e, start_depth[i], supply, dt);
+                self.evap_vol += used * dt * sub.area;
+                evap_this += used * dt * sub.area;
+            }
+            p.totals.evap += evap_this;
             self.losses += f_rate * dt * p.sub[2].area;
             self.infil_vol += f_rate * dt * p.sub[2].area;
             p.qstep.v_infil = f_rate * dt * p.sub[2].area;
@@ -857,7 +880,9 @@ impl Surface {
                             inflow: unit_in,
                             rain: imp_precip,
                             evap: e,
-                            native_infil: f_rate,
+                            // The native soil's rate: the parcel plane's
+                            // evaporation does not dry the unit's water.
+                            native_infil,
                             fac: fac_p,
                             elapsed_days,
                         },
