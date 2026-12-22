@@ -286,7 +286,7 @@ Library, CLI and GUI stay on separate branches because of the release tracks.
 
 | # | Branch | Head | Items |
 |---|---|---|---|
-| 1 | `fix/uds-groundwater` | fa0eb578 | uds1, uds11 |
+| 1 | `fix/uds-groundwater` | ded20eab | uds1, uds11 |
 | 2 | `fix/uds-surface-balance` | b37f8d1d | uds2, uds4, uds3 |
 | 3 | `perf/uds-lookups` | d00bd48a | perf1, perf2, perf3, perf5 |
 | 4 | `fix/wds-rule-priority` | 9a167467 | wds4 |
@@ -297,10 +297,11 @@ Library, CLI and GUI stay on separate branches because of the release tracks.
 | 9 | `fix/mesh-auxiliaries` | ebe2aaa0 | surface3, library half |
 | 10 | `fix/cli-mesh-auxiliaries` | 8ddb9a7b | surface3, CLI half, built on 9 |
 | 11 | `fix/cli-output-collision` | 747ef3f8 | surface2 |
-| 12 | `fix/epanet-reliability-units` | a30294f8 | wds1 |
+| 12 | `fix/epanet-reliability-units` | 39ed1f3b | wds1 |
 | 13 | `fix/gui-aux-collision` | b0026d16 | gui1 |
 | 14 | `fix/gui-staleness` | 45cac20d | gui3, gui4 |
 | 15 | `fix/gui-silent-failures` | 9a6fbd2e | gui2, gui9 |
+| 16 | `fix/gui-aquifer-defaults` | 849cf172 | follow-up to 1, see below |
 
 Conflicts to expect, and how the test merge settled them:
 
@@ -338,6 +339,7 @@ within noise, and runs about 2% fewer instructions.
 
 `perf-check` finds no regression in either engine on any engine branch or the
 merged build. The water distribution byte gate is identical on all 11 models.
+
 ## Added during the pass
 
 - **Security advisories.** `just deny` failed on `main` for six new advisories.
@@ -349,21 +351,32 @@ merged build. The water distribution byte gate is identical on all 11 models.
   `hydra-interop-epanet`, the CLI and the GUI. The two library crates rely on
   its `wasmbind` feature for the browser clock, so run `just test-wasm`.
 
+- **Aquifers in the GUI** (owner's choice). A new aquifer now starts with SWMM's
+  own editor defaults instead of zeros: porosity 0.5, wilting point 0.15, field
+  capacity 0.30, conductivity 5 in/hr, conductivity slope 10, tension slope
+  15 ft, upper evaporation fraction 0.35, lower evaporation depth 14 ft, deep
+  percolation 0.002 in/hr, initial moisture 0.30. The two elevations stay at 0.
+  The same branch fixes conductivity and deep percolation, which were shown and
+  stored in m/s under a mm/hr label.
+
 ## What a reviewer should know
 
 Results or behaviour that change beyond the item's headline:
 
 - **wds-rule-priority:** a non-zero setting now reopens a closed pipe even when
   its stored setting already matches. Results can move in models with no
-  conflicting rules.
+  conflicting rules. The owner chose to keep this; say so in the release notes.
 - **epanet-reliability-units:** the reader now validates the whole results
-  header, so a damaged file is refused earlier.
+  header, so a damaged file is refused earlier. A shortfall within 32-bit
+  rounding of the required demand no longer counts as a deficit, and the
+  worst-junctions table lists only junctions with a deficit period.
 - **uds-surface-balance:** LID evaporation is now taken before infiltration.
   Storage nodes can show about 4% continuity error on their own while the run
   as a whole balances.
 - **uds-groundwater:** a new `ValidationKind` variant and a changed
-  `GwState::step` parameter were not marked as breaking. Aquifers created in the
-  GUI start with zero parameters and are now refused until filled in.
+  `GwState::step` parameter are marked as breaking, so the library gets a major
+  release. Merge `fix/gui-aquifer-defaults` too, or a new aquifer in the GUI is
+  refused until it is filled in.
 - **cli-output-collision:** `--resume` and `--checkpoint` on the same file is
   now refused.
 
@@ -374,10 +387,7 @@ they are outside the approved items.
 
 **Reports and CLI**
 
-1. Demand Reliability compares against a tolerance finer than the 32-bit values
-   in the results file. Suggested: the larger of the deficit tolerance and
-   2^-23 of the required rate, analysis spec §3.2 first. The worst-served table
-   needs the same choice.
+1. Settled: see epanet-reliability-units above.
 2. `hydra report -o` can still overwrite a series, rain or climate file the
    model names. `run` can overwrite a rain record under a misspelt section
    header such as `[RAINGAGE]` with `USE RAINFALL`, the first of two files for a
@@ -425,6 +435,15 @@ they are outside the approved items.
 22. A run whose 2D output cannot be opened still says Done.
 23. A failed load keeps the previous network in memory behind the error.
 24. The GUI and demo do not use the new `open_with_auxiliaries`.
+25. **Fix soon.** The drainage editor shows a storage unit's surface area, and a
+    storage curve's area column, in m² under a ha or ac label. It stores what is
+    typed without converting: 0.04 ha becomes 0.04 m², not 400
+    (`uds_attrs.rs:205`, `:645`, `:2145`, `collection_contents.rs:91`, and the
+    create form). An existing test asserts the wrong value.
+26. **Fix soon.** A tidal curve's "Hour of day" column holds seconds. Hour 6
+    shows as 21600, and typing 6 stores 6 seconds (`uds_attrs.rs:647`,
+    `collection_contents.rs:91`).
+
 ## Rejected
 
 Looked at and left alone. Listed so they are not found again.
