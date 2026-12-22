@@ -66,6 +66,21 @@ sections first appear, and by line within a section. A file that repeats no
 section is therefore numbered in file order. Every reference to an object
 resolves to that same number.
 
+> **CORRESPONDENCE:** the predecessor numbers every vertex and every link in
+> file order, whichever section its line is in. The two orders agree unless
+> a file reopens a vertex section after another vertex section, or a link
+> section after another link section: `[JUNCTIONS]` J1, `[STORAGE]` S1,
+> `[JUNCTIONS]` J2 is numbered J1, J2, S1 here and J1, S1, J2 there. The number
+> carries no physical meaning, but two things follow it. Results are listed
+> in that order, so elements may appear in a different order in the two tools'
+> output. And a file that identifies vertices or links by position alone, a
+> hotstart file (§14.8) or a binary RDII file (§14.8.1), assigns its values to
+> different elements when one tool wrote it and the other reads it.
+>
+> *Source: `input.c:300–361` (each such section registers its object at the
+> running `Nobjects[NODE]` or `Nobjects[LINK]`) and `:728–748` (the data pass
+> counts the same way).*
+
 A numeric token must parse to a **finite** value: the spellings `nan` and
 `inf` (any casing or sign) and magnitudes overflowing the double range are
 refused as bad values, never admitted. This is a deviation from the
@@ -352,6 +367,15 @@ emits the identical layout. Export writes version 4, complete but for the
 named control-measure omission; this engine's own checkpoints (§12.3) are
 the lossless form.
 
+The format names no object. State is written and restored by position, and
+the only check it allows is that the object counts and the flow units match
+the model's. A file is therefore meaningful only for a model whose objects
+are numbered as the writer's were. A file the predecessor wrote for a model
+that reopens a vertex or link section may not meet that condition (§14.2):
+the counts match, and the state is restored to the wrong elements. The same
+holds for a file this engine writes from such a model and the predecessor
+reads.
+
 > **CORRESPONDENCE:** the predecessor's hotstart writer emits
 > `Nobjects[POLLUT]` doubles per buildup slot while its reader consumes
 > one, so its own reader misreads every multi-pollutant file it writes —
@@ -397,9 +421,11 @@ text form declares its units, and flows convert from them.
 > can satisfy while every hydrograph lands on the wrong vertex. This engine
 > applies the same check and adds the one the format allows: a stored
 > position outside the model's range, or one naming a vertex without RDII,
-> is a refusal naming the file rather than a silent misassignment. The
-> ambiguity is inherent to the format; what is removed is answering it
-> silently.
+> is a refusal naming the file rather than a silent misassignment. What
+> remains is inherent to the format: a position that lands on a different
+> vertex which also has RDII cannot be told from a right one. A model that
+> reopens a vertex section is one way to arrive there, because the two tools
+> then number its vertices differently (§14.2).
 >
 > *Source: `rdii.c:1156` (writer stores `j`, the array index) against
 > `:583–587` (reader indexes `Node[j]` and tests `rdiiInflow` alone).*
