@@ -17,7 +17,10 @@
 
 use std::io::Read;
 
-use super::aux_files::{aux_basename, uds_sidecar_refs, SidecarRef};
+use super::aux_files::{
+    aux_basename, normal_path, shares_a_name, stored_name, uds_run_files, uds_sidecar_refs,
+    SidecarRef,
+};
 use super::projects::{
     app_data_dir, parse_model_bytes, persist_new_project, require_gui_openable_engine, validate_id,
     ParsedModel, Project,
@@ -450,9 +453,26 @@ struct AuxWant {
     model_dir: String,
     /// The name as the model wrote it, path and all.
     referenced: String,
+    /// Whether another reference in the same model ends in the same file
+    /// name. Then only the path the model wrote identifies the file: one
+    /// `rain.dat` beside the model cannot be two records.
+    shares_name: bool,
+    /// The name its bytes are stored under in the bundle.
+    stored: String,
 }
 
 impl AuxWant {
+    /// `run_files` is every file the same model's run reads.
+    fn new(project_id: &str, model_dir: &str, referenced: &str, run_files: &[String]) -> Self {
+        AuxWant {
+            project_id: project_id.to_string(),
+            model_dir: model_dir.to_string(),
+            referenced: referenced.to_string(),
+            shares_name: shares_a_name(referenced, run_files),
+            stored: stored_name(referenced, run_files),
+        }
+    }
+
     /// Whether `entry_path` sits where this want's model would look: the
     /// reference resolved against the model's own directory (the
     /// predecessor's convention), or the trailing name within that same
@@ -464,6 +484,9 @@ impl AuxWant {
         } else {
             format!("{}/{}", self.model_dir, self.referenced.replace('\\', "/"))
         };
+        if self.shares_name {
+            return normal_path(entry_path).eq_ignore_ascii_case(&normal_path(&joined));
+        }
         let entry = entry_path.replace('\\', "/");
         if entry.eq_ignore_ascii_case(&joined) {
             return true;
@@ -494,6 +517,9 @@ impl AuxWant {
     fn resolve<'a>(&self, entries: &'a [String]) -> Option<&'a String> {
         if let Some(strict) = entries.iter().find(|e| self.matches(e)) {
             return Some(strict);
+        }
+        if self.shares_name {
+            return None;
         }
         let base = self.basename();
         let mut same_name = entries
@@ -572,12 +598,14 @@ pub(crate) fn scan_archive_file(path: &std::path::Path) -> Result<ArchiveScan, S
     // model's own directory, never by bare name across the archive.
     for model in &mut models {
         let model_dir = entry_dir(&model.path);
+        let run_files: Vec<String> = model
+            .sidecars
+            .iter()
+            .filter(|s| s.supported)
+            .map(|s| s.file.clone())
+            .collect();
         for sidecar in &mut model.sidecars {
-            let want = AuxWant {
-                project_id: String::new(),
-                model_dir: model_dir.clone(),
-                referenced: sidecar.file.clone(),
-            };
+            let want = AuxWant::new("", &model_dir, &sidecar.file, &run_files);
             sidecar.carried = sidecar.supported && others.iter().any(|entry| want.matches(entry));
         }
     }
@@ -621,13 +649,7 @@ pub(crate) fn create_projects_from_archive_at(
         let outcome = bytes.and_then(|bytes| create_one(app_data, bytes, &selection));
         if let Ok((_, sidecars)) = &outcome {
             for file in sidecars {
-                aux_wanted.push(AuxWant {
-                    project_id: selection.id.clone(),
-                    model_dir: model_dir.clone(),
-                    // The name the model wrote — what the run path
-                    // derives its read from, so what the bundle stores.
-                    referenced: file.clone(),
-                });
+                aux_wanted.push(AuxWant::new(&selection.id, &model_dir, file, sidecars));
             }
         }
         outcomes.push(ArchiveImportOutcome {
@@ -692,10 +714,9 @@ pub(crate) fn create_projects_from_archive_at(
                         // A reference that cannot name a file inside `aux/`
                         // is reported like any other write failure — the
                         // model asked for it, so silence is not an option.
-                        let path = super::aux_files::aux_file_path(&dir, &want.referenced)
-                            .ok_or_else(|| {
-                                format!("{:?} is not a plain file name", want.referenced)
-                            })?;
+                        let path = super::aux_files::aux_file_path(&dir, &want.stored).ok_or_else(
+                            || format!("{:?} is not a plain file name", want.referenced),
+                        )?;
                         crate::meta::bundle::atomic_write(&path, &bytes).map_err(|e| e.to_string())
                     });
                 if let Err(e) = write {
@@ -733,11 +754,7 @@ fn create_one(
     // Only the references a run can consume travel into aux/ — bytes
     // nothing reads would dress an unsupported model as a complete one.
     let sidecars = match &parsed {
-        ParsedModel::Uds { network, .. } => uds_sidecar_refs(network)
-            .into_iter()
-            .filter(|source| source.supported)
-            .map(|source| source.file)
-            .collect(),
+        ParsedModel::Uds { network, .. } => uds_run_files(network),
         ParsedModel::Wds { .. } => Vec::new(),
     };
     let project = persist_new_project(
@@ -1166,6 +1183,106 @@ C1  CIRCULAR  1.0  0  0  0
             rain_of("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").contains("9.0"),
             "project Two got its own catchment's rain"
         );
+    }
+
+    /// One model naming two files that share a name gets both, wherever the
+    /// archive keeps them relative to the model.
+    #[test]
+    fn one_model_with_two_same_named_rain_files_gets_both() {
+        use super::super::aux_files::tests::{rain_ratio, two_gage_model, HEAVY, LIGHT};
+        for (model_path, first, second, first_entry, second_entry) in [
+            (
+                "net.inp",
+                "site1/rain.dat",
+                "site2/rain.dat",
+                "site1/rain.dat",
+                "site2/rain.dat",
+            ),
+            (
+                "nets/net.inp",
+                "rain.dat",
+                "site2/rain.dat",
+                "nets/rain.dat",
+                "nets/site2/rain.dat",
+            ),
+            (
+                "nets/net.inp",
+                "../site1/rain.dat",
+                "../site2/rain.dat",
+                "site1/rain.dat",
+                "site2/rain.dat",
+            ),
+            (
+                "nets/net.inp",
+                r"site1\rain.dat",
+                r".\site2\rain.dat",
+                "nets/site1/rain.dat",
+                "nets/site2/rain.dat",
+            ),
+        ] {
+            let model = two_gage_model(first, second);
+            let archive = zip_of(&[
+                (model_path, model.as_bytes()),
+                (first_entry, LIGHT),
+                (second_entry, HEAVY),
+            ]);
+
+            let scan = scan_archive_file(archive.path()).expect("scan");
+            assert!(
+                scan.models[0].sidecars.iter().all(|s| s.carried),
+                "{:?}",
+                scan.models[0].sidecars
+            );
+
+            let app_data = tempfile::tempdir().expect("app data");
+            let id = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+            let outcomes = create_projects_from_archive_at(
+                app_data.path(),
+                archive.path(),
+                vec![ArchiveSelection {
+                    path: model_path.into(),
+                    id: id.into(),
+                    name: "Two gages".into(),
+                    engine: "uds".into(),
+                }],
+            )
+            .expect("create");
+            assert_eq!(outcomes[0].error, None);
+            let aux = crate::meta::bundle::aux_dir(app_data.path(), id);
+            let ratio = rain_ratio(&model, &aux);
+            assert!((ratio - 20.0).abs() < 1e-6, "{first} and {second}: {ratio}");
+        }
+    }
+
+    /// One file in the archive cannot serve two references. The one it does
+    /// not belong to stays missing, and the review step says so.
+    #[test]
+    fn one_archived_file_is_not_given_to_two_references() {
+        use super::super::aux_files::tests::{two_gage_model, LIGHT};
+        let model = two_gage_model("site1/rain.dat", "site2/rain.dat");
+        for held in ["site1/rain.dat", "rain.dat", "elsewhere/rain.dat"] {
+            let archive = zip_of(&[("net.inp", model.as_bytes()), (held, LIGHT)]);
+            let scan = scan_archive_file(archive.path()).expect("scan");
+            let carried: Vec<bool> = scan.models[0].sidecars.iter().map(|s| s.carried).collect();
+            assert_eq!(carried, [held.starts_with("site1"), false], "{held}");
+
+            let app_data = tempfile::tempdir().expect("app data");
+            let id = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+            create_projects_from_archive_at(
+                app_data.path(),
+                archive.path(),
+                vec![ArchiveSelection {
+                    path: "net.inp".into(),
+                    id: id.into(),
+                    name: "Two gages".into(),
+                    engine: "uds".into(),
+                }],
+            )
+            .expect("create");
+            let aux = crate::meta::bundle::aux_dir(app_data.path(), id);
+            let stored = std::fs::read_dir(&aux).map_or(0, |entries| entries.count());
+            assert_eq!(stored, usize::from(held.starts_with("site1")), "{held}");
+        }
     }
 
     /// A reference resolves to a file elsewhere in the archive only when
