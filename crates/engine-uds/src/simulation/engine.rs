@@ -170,6 +170,14 @@ pub struct SubcatchRecord {
     pub washoff: Vec<f64>,
 }
 
+/// Where parcel `pi`'s row sits in `rows`, which hold ascending parcel
+/// indices and only the parcels that have one. The reports and the hotstart
+/// ask for every parcel in turn, so a search from the front costs
+/// O(parcels x rows) each time.
+fn parcel_row<T>(rows: &[(usize, T)], pi: usize) -> Option<usize> {
+    rows.binary_search_by_key(&pi, |(p, _)| *p).ok()
+}
+
 /// A reported parcel record as an interface-file row, still in engine
 /// units (§14.8.2). The file's field order is its own, so the mapping is
 /// written out rather than derived from either type's layout.
@@ -291,7 +299,8 @@ pub struct Simulation {
     router: Router,
     /// The §3 surface compartment, when the model has one.
     surface: Option<Surface>,
-    /// §4.1 aquifers by parcel index.
+    /// §4.1 aquifers by parcel index, ascending: built in one pass over the
+    /// parcels and never reordered. [`parcel_row`] bisects on that order.
     aquifers: Vec<(usize, GwState)>,
     /// §4.3 sewer-inflow convolutions.
     rdii: Vec<RdiiState>,
@@ -2341,7 +2350,7 @@ impl Simulation {
                 soil_moisture: 0.0,
                 washoff,
             };
-            if let Some((_, gw)) = self.aquifers.iter().find(|(p, _)| *p == pi) {
+            if let Some(gw) = parcel_row(&self.aquifers, pi).map(|i| &self.aquifers[i].1) {
                 rec.gw_flow = gw.flow * self.net.parcels[pi].area;
                 rec.gw_elev = gw.table_elevation();
                 rec.soil_moisture = gw.theta;
@@ -2717,7 +2726,7 @@ impl Simulation {
                 for (slot, v) in x.into_iter().enumerate() {
                     put_d(w, v / infil_slot_ft(self.net.options.infiltration, slot))?;
                 }
-                if let Some((_, gw)) = self.aquifers.iter().find(|(p, _)| *p == pi) {
+                if let Some(gw) = parcel_row(&self.aquifers, pi).map(|i| &self.aquifers[i].1) {
                     let (theta, elev, flow, accept) = gw.hotstart_get();
                     put_d(w, theta)?;
                     put_d(w, elev / FT)?;
@@ -2921,7 +2930,8 @@ impl Simulation {
                         *v = get_d(&mut pos)? * infil_slot_ft(self.net.options.infiltration, slot);
                     }
                     surface.set_infil_state(pi, x);
-                    if let Some((_, gw)) = self.aquifers.iter_mut().find(|(p, _)| *p == pi) {
+                    if let Some(i) = parcel_row(&self.aquifers, pi) {
+                        let gw = &mut self.aquifers[i].1;
                         let theta = get_d(&mut pos)?;
                         let elev = get_d(&mut pos)? * FT;
                         let flow = get_d(&mut pos)? * FT;
@@ -5494,5 +5504,22 @@ mod series_lookup_tests {
         }
         assert_eq!(0, bracket_start(&points(&[1.0]), 1.0, at));
         assert_eq!(0, bracket_start(&[], 1.0, at));
+    }
+}
+
+#[cfg(test)]
+mod parcel_row_tests {
+    use super::parcel_row;
+
+    /// A parcel without a row has none, wherever it falls among those that
+    /// do, and one with a row finds its own.
+    #[test]
+    fn a_parcel_finds_its_own_row_or_none() {
+        let rows = [(1, ()), (3, ()), (4, ()), (7, ())];
+        for pi in 0..9 {
+            let searched = rows.iter().position(|(p, _)| *p == pi);
+            assert_eq!(searched, parcel_row(&rows, pi), "parcel {pi}");
+        }
+        assert_eq!(None, parcel_row::<()>(&[], 0));
     }
 }

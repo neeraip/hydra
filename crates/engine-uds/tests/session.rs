@@ -2640,6 +2640,62 @@ fn a_hotstart_carries_the_water_table() {
     );
 }
 
+/// Only some parcels have groundwater. Those that do report and carry their
+/// own water table, and those that do not report none, in a run and across a
+/// hotstart alike.
+#[test]
+fn each_parcel_reports_and_restores_only_its_own_groundwater() {
+    // S1 and S3 have none. S2 and S4 stand on aquifers of different depth.
+    let inp = gw_model(0.0, 1.0, 98.5)
+        .replace(
+            "S1  G1  J1  2  0  100  0.5  0",
+            "S1  G1  J1  2  0  100  0.5  0\nS2  G1  J1  2  0  100  0.5  0\n\
+             S3  G1  J1  2  0  100  0.5  0\nS4  G1  J1  2  0  100  0.5  0",
+        )
+        .replace(
+            "S1  0.012  0.1  0.05  0.05  25  OUTLET",
+            "S1  0.012  0.1  0.05  0.05  25  OUTLET\nS2  0.012  0.1  0.05  0.05  25  OUTLET\n\
+             S3  0.012  0.1  0.05  0.05  25  OUTLET\nS4  0.012  0.1  0.05  0.05  25  OUTLET",
+        )
+        .replace(
+            "S1  90  20  0.3",
+            "S1  90  20  0.3\nS2  90  20  0.3\nS3  90  20  0.3\nS4  90  20  0.3",
+        )
+        .replace(
+            "[GROUNDWATER]\nS1  AQ1",
+            "AQ2  0.45  0.10  0.20  20  10  1.0  0.35  1.0  0  95  99.25  0.30\n\n\
+             [GROUNDWATER]\nS4  AQ2  J1  100  0  1  0  0  0  0  *\nS2  AQ1",
+        );
+    let tables = |sim: &mut Simulation| -> Vec<f64> {
+        let seen = sim.snapshots.len();
+        while sim.snapshots.len() == seen {
+            sim.step();
+        }
+        let last = sim.snapshots.last().expect("a reporting boundary");
+        last.subcatch.iter().map(|s| s.gw_elev).collect()
+    };
+    let holds = |got: Vec<f64>, want: [f64; 4]| {
+        assert_eq!(4, got.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 0.05, "tables {got:?}, expected {want:?}");
+        }
+    };
+    let (mut a, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    holds(tables(&mut a), [0.0, 98.5, 0.0, 99.25]);
+    let mut saved = Vec::new();
+    a.save_hotstart(&mut saved).expect("save");
+
+    // The same parcels on other water tables, which the hotstart replaces.
+    let other = inp
+        .replace("  95  98.5  ", "  95  96  ")
+        .replace("  95  99.25  ", "  95  97  ");
+    let (mut fresh, _, _) = hydra_interop_swmm::session::open(&other).expect("open");
+    holds(tables(&mut fresh), [0.0, 96.0, 0.0, 97.0]);
+    let (mut b, _, _) = hydra_interop_swmm::session::open(&other).expect("open");
+    b.load_hotstart(&saved).expect("load");
+    holds(tables(&mut b), [0.0, 98.5, 0.0, 99.25]);
+}
+
 /// A hotstart carries the snow pack, for the same reason and with the
 /// same consequence: a resumed winter run would otherwise start bare.
 #[test]
