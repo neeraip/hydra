@@ -1,24 +1,24 @@
 /**
  * @vitest-environment jsdom
  *
- * The "network changed since the last run" issue after a restart, when the
+ * The "results are out of date" issue after a restart, when the
  * session has marked no edit and only the saved record knows.
  */
-import { renderHook, waitFor } from "@testing-library/react";
+import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const world = vi.hoisted(() => ({
   scenarioId: null as string | null,
   base: "simulated",
   scenario: "simulated",
+  refetches: [] as string[],
 }));
 
 vi.mock("./AppContext", () => {
-  const noop = () => {};
   return {
     useAppState: () => ({
-      bumpProjects: noop,
-      bumpScenarios: noop,
+      bumpProjects: () => world.refetches.push("projects"),
+      bumpScenarios: () => world.refetches.push("scenarios"),
       projectsVersion: 0,
       scenariosVersion: 0,
       activeProjectId: "p1",
@@ -79,5 +79,17 @@ describe("the stale-results issue", () => {
     world.scenarioId = "s1";
     world.base = "stale";
     expect(await issueCodes()).not.toContain("RESULTS-STALE");
+  });
+
+  // A rain file is edited in another program, and nothing inside the app
+  // happens when it is saved.
+  it("is looked for again when the window is returned to", async () => {
+    await issueCodes();
+    world.refetches = [];
+    window.dispatchEvent(new Event("focus"));
+    expect(world.refetches).toEqual(["projects", "scenarios"]);
+    cleanup();
+    window.dispatchEvent(new Event("focus"));
+    expect(world.refetches).toHaveLength(2);
   });
 });

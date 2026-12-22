@@ -62,7 +62,7 @@ const STATE_LABELS: Record<ProjectState, string> = {
   simulated: "Simulated",
   running: "Running",
   failed: "Failed",
-  stale: "Edited",
+  stale: "Out of date",
 };
 
 const STATE_COLORS: Record<ProjectState, string> = {

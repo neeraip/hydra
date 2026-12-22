@@ -48,7 +48,7 @@ import {
 } from "../../hooks/NetworkVersionContext";
 import { ProjectToolbar } from "./ProjectToolbar";
 
-const STALE_HINT = "Edited since last run. Rerun simulation.";
+const STALE_HINT = "Results are out of date. Rerun simulation.";
 
 let session: ReturnType<typeof useNetworkVersion>;
 function Probe() {

@@ -46,6 +46,7 @@ import {
 import { fetchInto } from "./hooks/fetchInto";
 import { useNetworkVersion } from "./hooks/NetworkVersionContext";
 import { backfillTask, taskNeedsBackfill } from "./hooks/taskBackfill";
+import { useWindowFocus } from "./hooks/useWindowFocus";
 
 /** "HH:MM" label used for task and issue timestamps. */
 /** History label for a progress event's phase code. Data-driven: the
@@ -176,6 +177,14 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
 
   const projects = useProjects(projectsVersion);
   const scenarios = useScenarios(activeProjectId, scenariosVersion);
+  // The files a model reads are changed in other programs, so coming back to
+  // the window is when results can have gone out of date.
+  useWindowFocus(
+    useCallback(() => {
+      bumpProjects();
+      bumpScenarios();
+    }, [bumpProjects, bumpScenarios]),
+  );
   const activeResultsOutOfDate = resultsOutOfDate(
     isEdited(activeProjectId, activeScenarioId),
     targetState(
@@ -416,9 +425,9 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
         severity: "warn",
         source: "preflight",
         code: "RESULTS-STALE",
-        title: "Network changed since the last run",
+        title: "Results are out of date",
         detail:
-          "Simulation results may be stale for the active scenario because the network was edited after the last successful run.",
+          "The model, or a file it reads, has changed since the last run. Run the simulation again to update the results.",
       });
     }
 

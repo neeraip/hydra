@@ -77,7 +77,7 @@ describe("a row whose results are out of date", () => {
   it("says a scenario was edited and still lets its results be cleared", () => {
     const onClearResults = vi.fn();
     renderRow({ state: "stale", onClearResults });
-    expect(screen.getByText("Edited")).toBeTruthy();
+    expect(screen.getByText("Out of date")).toBeTruthy();
     fireEvent.click(screen.getByText("Clear results"));
     expect(onClearResults).toHaveBeenCalledTimes(1);
   });
@@ -102,14 +102,14 @@ describe("a row whose results are out of date", () => {
 
   it("says the base model was edited and still lets it be cleared", () => {
     const onClearResults = renderBase("stale");
-    expect(screen.getByText("Edited")).toBeTruthy();
+    expect(screen.getByText("Out of date")).toBeTruthy();
     fireEvent.click(screen.getByText("Clear results"));
     expect(onClearResults).toHaveBeenCalledTimes(1);
   });
 
   it("offers nothing to clear on a base model that was never run", () => {
     const onClearResults = renderBase("ready");
-    expect(screen.queryByText("Edited")).toBeNull();
+    expect(screen.queryByText("Out of date")).toBeNull();
     fireEvent.click(screen.getByText("Clear results"));
     expect(onClearResults).not.toHaveBeenCalled();
   });

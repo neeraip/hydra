@@ -35,7 +35,7 @@ const BY_STATE: Record<ProjectState, ProjectStatus> = {
   draft: { label: "Never run", tone: "quiet" },
   ready: { label: "Never run", tone: "quiet" },
   // The case this whole function exists for.
-  stale: { label: "Edited since last run", tone: "attention" },
+  stale: { label: "Results out of date", tone: "attention" },
   running: { label: "Running now", tone: "busy" },
   failed: { label: "Last run failed", tone: "alarm" },
   simulated: { label: "Results ready", tone: "quiet" },

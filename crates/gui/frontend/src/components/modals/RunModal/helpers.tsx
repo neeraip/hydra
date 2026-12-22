@@ -113,7 +113,7 @@ const SIM_STATE_META: Record<string, { label: string; color: string }> = {
   simulated: { label: "Simulated", color: "var(--status-success, #22c55e)" },
   running: { label: "Running…", color: "var(--accent, #4a90d9)" },
   queued: { label: "Queued", color: "var(--text-tertiary)" },
-  stale: { label: "Edited", color: "#f59e0b" },
+  stale: { label: "Out of date", color: "#f59e0b" },
   failed: { label: "Failed", color: "var(--status-error, #ef4444)" },
   "not-run": { label: "Not run", color: "var(--text-tertiary)" },
 };

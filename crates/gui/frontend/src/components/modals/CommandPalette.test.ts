@@ -143,7 +143,7 @@ describe("searchElements", () => {
 
 describe("recentProjectDescription", () => {
   it("does not call a project with out-of-date results a draft", () => {
-    expect(recentProjectDescription("stale")).toBe("Edited");
+    expect(recentProjectDescription("stale")).toBe("Out of date");
   });
 
   it("names the other states as it did", () => {

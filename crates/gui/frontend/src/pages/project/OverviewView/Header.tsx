@@ -39,7 +39,7 @@ export function Header({
           : project.state === "ready"
             ? "Ready"
             : project.state === "stale"
-              ? "Edited"
+              ? "Out of date"
               : "Draft";
 
   return (

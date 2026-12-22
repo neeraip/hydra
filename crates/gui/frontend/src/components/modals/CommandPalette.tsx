@@ -63,7 +63,7 @@ export function recentProjectDescription(state: ProjectState): string {
     case "simulated":
       return "Simulated";
     case "stale":
-      return "Edited";
+      return "Out of date";
     case "running":
       return "Running";
     default:

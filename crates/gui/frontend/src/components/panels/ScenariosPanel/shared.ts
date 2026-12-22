@@ -215,7 +215,7 @@ export const STATE_LABEL: Record<string, string> = {
   "not-run": "Not run",
   running: "Running…",
   simulated: "Simulated",
-  stale: "Edited",
+  stale: "Out of date",
   failed: "Failed",
 };
 

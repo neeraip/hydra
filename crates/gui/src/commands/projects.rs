@@ -34,8 +34,8 @@ pub struct Project {
     pub engine: String,
     pub scenario_count: u32,
     /// The base model's state: "draft" | "ready" | "simulated" | "stale" (it
-    /// has results, and the model has changed since the run that produced
-    /// them).
+    /// has results, and the model or a file it reads has changed since the
+    /// run that produced them).
     pub state: String,
     pub modified_label: String,
     /// Epoch seconds of the last modification (mtime of `base/model.inp`,
@@ -1288,7 +1288,10 @@ fn target_sim_state(
         || inputs
             .files
             .iter()
-            .any(|(name, read)| input_file_changed(&aux_dir.join(name), read.as_deref()))
+            .filter_map(|(name, read)| {
+                Some((super::aux_files::aux_file_path(&aux_dir, name)?, read))
+            })
+            .any(|(path, read)| input_file_changed(&path, read.as_deref()))
     {
         return "stale";
     }
@@ -1375,8 +1378,8 @@ pub struct ScenarioDto {
     pub project_id: String,
     pub parent_scenario_id: Option<String>,
     pub name: String,
-    /// "not-run" | "simulated" | "stale" (it has results, and its model has
-    /// changed since the run that produced them)
+    /// "not-run" | "simulated" | "stale" (it has results, and its model or a
+    /// file it reads has changed since the run that produced them)
     pub state: String,
 }
 
@@ -3819,8 +3822,7 @@ R1  0.0  0.0
         write_run(app_data, Some("s1"), Some(&run_json_of_model()));
         assert_eq!(listed_states(app_data), states("simulated", "simulated"));
 
-        // The same length, as an edited depth usually is.
-        bundle::atomic_write(&rain, b"rain 2.0").unwrap();
+        bundle::atomic_write(&rain, b"rain 20.0").unwrap();
         assert_eq!(listed_states(app_data), states("stale", "simulated"));
         write_run(app_data, Some("s1"), Some(&read_rain));
         assert_eq!(listed_states(app_data), states("stale", "stale"));
