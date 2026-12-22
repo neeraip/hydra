@@ -606,6 +606,18 @@ pub fn get_collection_detail(
     }
 }
 
+/// How much of the model's unit one unit of a curve's first column is.
+///
+/// Every curve column is served as the model holds it, bar one: a tidal
+/// curve's hour of day, which the model holds in seconds. The read, the
+/// write, the create and the change of role all ask this one function.
+pub(crate) fn curve_x_unit(kind: hydra::uds::model::CurveKind) -> f64 {
+    match kind {
+        hydra::uds::model::CurveKind::Tidal => 3600.0,
+        _ => 1.0,
+    }
+}
+
 /// Pure form of [`get_collection_detail`].
 pub fn collection_detail(net: &Network, kind: &str, id: &str) -> CollectionDetailDto {
     // `advances` names the column the write requires to increase, if any
@@ -638,7 +650,10 @@ pub fn collection_detail(net: &Network, kind: &str, id: &str) -> CollectionDetai
     ) -> ([&'static str; 2], [Option<&'static str>; 2]) {
         use hydra::uds::model::CurveKind::*;
         match kind {
-            Storage => (["Depth", "Surface area"], [Some("depth"), Some("area")]),
+            Storage => (
+                ["Depth", "Surface area"],
+                [Some("depth"), Some("surfaceArea")],
+            ),
             Diversion => (["Inflow", "Diverted flow"], [Some("flow"), Some("flow")]),
             Tidal => (["Hour of day", "Stage"], [None, Some("elevation")]),
             Rating => (["Head", "Discharge"], [Some("depth"), Some("flow")]),
@@ -659,10 +674,14 @@ pub fn collection_detail(net: &Network, kind: &str, id: &str) -> CollectionDetai
             .find(|c| c.id == id)
             .map(|c| {
                 let (columns, quantities) = curve_axes(c.kind);
+                let per_unit = curve_x_unit(c.kind);
                 pair(
                     columns,
                     quantities,
-                    c.points.iter().map(|(x, y)| vec![*x, *y]).collect(),
+                    c.points
+                        .iter()
+                        .map(|(x, y)| vec![*x / per_unit, *y])
+                        .collect(),
                     Some(0),
                 )
             })
@@ -1486,9 +1505,14 @@ mod tests {
                 .iter()
                 .map(|q| q.map(|q| q.key))
                 .collect::<Vec<_>>(),
-            vec![Some("depth"), Some("area")]
+            vec![Some("depth"), Some("surfaceArea")]
         );
         assert_eq!(curve.rows.len(), 2);
+        assert!(
+            (curve.rows[0][1] - 100.0 * 0.3048 * 0.3048).abs() < 1e-6,
+            "100 ft² should arrive in m², got {}",
+            curve.rows[0][1]
+        );
         assert!(
             (curve.rows[1][0] - 0.3048).abs() < 1e-6,
             "1 ft should arrive as 0.3048 m, got {}",
@@ -1997,9 +2021,8 @@ pub(crate) fn set_attribute(
     // A grate's family is a keyword rather than a number, so it is
     // matched here with the other textual writes.
     // A curve's role, which is a keyword and not a number. Writable so a
-    // curve created under the wrong one can be corrected — the points
-    // stay as written, because the role says how to *read* them and
-    // reinterpreting them silently would be a second, hidden edit.
+    // curve created under the wrong one can be corrected. The points keep
+    // the numbers they are served with (see `set_curve_role`).
     // An outlet's rating curve, which swaps a power relation for a
     // tabulated one. Emptying it is refused rather than clearing the
     // rating: an outlet with no rating passes no flow and is not a
@@ -2247,6 +2270,9 @@ fn set_outlet_curve(net: &mut Network, id: &str, curve_id: &str) -> Result<(), S
 }
 
 /// Set a curve's role, by the predecessor's own keyword.
+///
+/// The numbers served for its points stay put: 6 is still 6 once the curve
+/// is called tidal, though the model then holds that hour in seconds.
 fn set_curve_role(net: &mut Network, id: &str, name: &str) -> Result<(), String> {
     let kind = super::uds_create::curve_kind(name)
         .ok_or_else(|| format!("'{name}' is not a curve role"))?;
@@ -2255,6 +2281,12 @@ fn set_curve_role(net: &mut Network, id: &str, name: &str) -> Result<(), String>
         .iter_mut()
         .find(|c| c.id.eq_ignore_ascii_case(id))
         .ok_or_else(|| format!("element '{id}' not found"))?;
+    let (from, to) = (curve_x_unit(curve.kind), curve_x_unit(kind));
+    if from != to {
+        for (x, _) in &mut curve.points {
+            *x = *x / from * to;
+        }
+    }
     curve.kind = kind;
     Ok(())
 }
@@ -3232,6 +3264,14 @@ mod write_tests {
         assert_eq!(read(&net, "ST1", "surfaceArea"), Some(400.0));
         set_attribute(&mut net, "ST1", "surfaceArea", &serde_json::json!(500.0)).expect("set");
         assert_eq!(read(&net, "ST1", "surfaceArea"), Some(500.0));
+        // The number is m², so the unit beside it has to say so.
+        let area = element_attributes(&net, "ST1")
+            .expect("attributes")
+            .into_iter()
+            .find(|r| r.key == "surfaceArea")
+            .and_then(|r| r.quantity)
+            .expect("a quantity");
+        assert_eq!((area.si_label, area.us_label), ("m²", "ft²"));
     }
 
     /// A storage unit whose area varies with depth has no single surface
