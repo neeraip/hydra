@@ -1278,7 +1278,8 @@ put them there gets them back.
 (§14.9) and rewriting `ALL` as an enumeration would silently freeze a
 selection that was meant to follow the model. A list too long for §14.2's
 line limits continues on further lines under the same directive, which the
-reader accumulates.
+reader accumulates. The limit applies to the line as written, padding
+included, so a wide name in one list shortens the rows of the others.
 
 Auxiliary files are written **by name only**: the declarations naming
 climate records, rain records, hotstart state, and interface files are

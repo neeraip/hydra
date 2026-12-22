@@ -1933,49 +1933,49 @@ fn write_admin(network: &Network, out: &mut String) {
             report.push([word.to_string(), yes_no(flag)]);
         }
     }
-    let mut selection = |word: &str, sel: &Sel, names: Vec<String>| match sel {
-        Sel::None => {}
-        Sel::All => report.push([word.to_string(), "ALL".into()]),
-        Sel::Ids(ids) => {
-            let names: Vec<&String> = ids.iter().filter_map(|i| names.get(*i)).collect();
-            for line in report_lines(&names) {
-                let mut row = vec![word.to_string()];
-                row.extend(line.iter().map(|n| n.to_string()));
-                report.rows.push(row);
-            }
+    let parcels = network.parcels.iter().map(|p| id(&p.id)).collect();
+    let vertices = network.vertices.iter().map(|v| id(&v.id)).collect();
+    let links = network.links.iter().map(|l| id(&l.id)).collect();
+    let selections = [
+        ("SUBCATCHMENTS", &r.parcels, parcels),
+        ("NODES", &r.vertices, vertices),
+        ("LINKS", &r.links, links),
+    ]
+    .map(|(word, sel, names): (_, _, Vec<String>)| {
+        let listed: Vec<String> = match sel {
+            Sel::None => Vec::new(),
+            Sel::All => vec!["ALL".into()],
+            Sel::Ids(ids) => ids.iter().filter_map(|i| names.get(*i).cloned()).collect(),
+        };
+        (word, listed)
+    });
+    // The lists share the section's columns, so the widest name in any of
+    // them sets how many each of them fits on a line.
+    let listed = selections.iter().flat_map(|(_, listed)| listed);
+    let per_line = names_per_report_line(listed.map(String::len).max().unwrap_or(0));
+    for (word, listed) in &selections {
+        for line in listed.chunks(per_line) {
+            let mut row = vec![word.to_string()];
+            row.extend_from_slice(line);
+            report.rows.push(row);
         }
-    };
-    selection(
-        "SUBCATCHMENTS",
-        &r.parcels,
-        network.parcels.iter().map(|p| id(&p.id)).collect(),
-    );
-    selection(
-        "NODES",
-        &r.vertices,
-        network.vertices.iter().map(|v| id(&v.id)).collect(),
-    );
-    selection(
-        "LINKS",
-        &r.links,
-        network.links.iter().map(|l| id(&l.id)).collect(),
-    );
+    }
     report.write(out);
 }
 
-/// A report selection cut into rows §14.2's reader takes whole.
+/// How many names one `[REPORT]` line takes when the widest name listed
+/// anywhere in the section is `widest` long.
 ///
-/// A line past its token or length limit loses its tail, and the reader
-/// accumulates the lines of one directive, so a long list continues on
-/// further ones. Every row's columns are padded to the section's widest
-/// name, so the length allowed for is that of the widest.
-fn report_lines<'a>(names: &'a [&'a String]) -> impl Iterator<Item = &'a [&'a String]> {
+/// A line past §14.2's token or length limit is not read whole, and the
+/// reader accumulates the lines of one directive, so a long list continues
+/// on further ones. Every column is padded to the section's widest entry,
+/// so the length allowed for is that of the widest.
+fn names_per_report_line(widest: usize) -> usize {
     const PER_LINE: usize = 20;
     // The directive's own column, wider than the longest directive.
     const DIRECTIVE: usize = 16;
-    let widest = names.iter().map(|n| n.len() + 1).max().unwrap_or(1);
-    let fit = (crate::dialect::lex::MAX_LINE - DIRECTIVE) / widest;
-    names.chunks(fit.clamp(1, PER_LINE))
+    let fit = (crate::dialect::lex::MAX_LINE - DIRECTIVE) / (widest + 1);
+    fit.clamp(1, PER_LINE)
 }
 
 /// `[INFLOWS]` and `[DWF]`: what enters the network at its boundaries.
@@ -3413,5 +3413,152 @@ O1  9  FREE  NO
         assert!((pa - 30.0).abs() < 1e-9, "major {pa}");
         assert!((pb - 12.0).abs() < 1e-9, "minor {pb}");
         assert!((pc - 2.5).abs() < 1e-9, "slope {pc}");
+    }
+
+    /// §14.13.3: every inverse lands on a number that re-reads as exactly
+    /// the value held, whatever number the file stated.
+    ///
+    /// The forward column restates the reader's own arithmetic in
+    /// literals, factor by factor and in its order, so an inverse is
+    /// tested against the reader rather than against itself. The sweep is
+    /// long because a plain division is right for most numbers: a single
+    /// value per quantity says nothing about the ones it misses.
+    #[test]
+    fn every_unit_inverse_re_reads_as_the_value_held() {
+        type Map<'a> = Box<dyn Fn(f64) -> f64 + 'a>;
+        for flow_units in [
+            FlowUnits::Cfs,
+            FlowUnits::Gpm,
+            FlowUnits::Mgd,
+            FlowUnits::Cms,
+            FlowUnits::Lps,
+            FlowUnits::Mld,
+        ] {
+            let u = Units::of(&AnalysisOptions {
+                flow_units,
+                ..AnalysisOptions::default()
+            });
+            let us = flow_units.is_us();
+            let pick = |a: f64, b: f64| if us { a } else { b };
+            let len = pick(0.3048, 1.0);
+            let depth = pick(0.0254, 0.001);
+            let rate = pick(0.0254 / 3600.0, 0.001 / 3600.0);
+            let flow = match flow_units {
+                FlowUnits::Cfs => 0.028_316_846_592,
+                FlowUnits::Gpm => 6.309_019_64e-5,
+                FlowUnits::Mgd => 0.043_812_636_4,
+                FlowUnits::Cms => 1.0,
+                FlowUnits::Lps => 0.001,
+                FlowUnits::Mld => 1.0 / 86.4,
+            };
+            let gw = pick(0.028_316_846_592 / 4_046.856_422_4, 1.0e-4);
+            let evap = pick(0.0254, 0.001) / 86_400.0;
+            let land = pick(4_046.856_422_4, 10_000.0);
+            let weir = pick(0.3048_f64.sqrt(), 1.0);
+            let wind = pick(0.447_04, 1.0 / 3.6);
+            let melt = rate * pick(9.0 / 5.0, 1.0);
+            let relation = pick(0.3048_f64.powf(2.0 - 0.7), 1.0);
+            let table: Vec<(&str, Map, Map)> = vec![
+                ("len", Box::new(|v| u.len(v)), Box::new(|x| x * len)),
+                ("area", Box::new(|v| u.area(v)), Box::new(|x| x * len * len)),
+                ("vol", Box::new(|v| u.vol(v)), Box::new(|x| x * len.powi(3))),
+                ("flow", Box::new(|v| u.flow(v)), Box::new(|x| x * flow)),
+                ("depth", Box::new(|v| u.depth(v)), Box::new(|x| x * depth)),
+                (
+                    "suction",
+                    Box::new(|v| u.suction(v)),
+                    Box::new(|x| x * depth),
+                ),
+                ("rate", Box::new(|v| u.rate(v)), Box::new(|x| x * rate)),
+                ("land", Box::new(|v| u.land(v)), Box::new(|x| x * land)),
+                (
+                    "gw_coeff",
+                    Box::new(|v| u.gw_coeff(v, 1.7)),
+                    Box::new(|x| x * gw / len.powf(1.7)),
+                ),
+                ("melt", Box::new(|v| u.melt(v)), Box::new(|x| x * melt)),
+                (
+                    "temperature",
+                    Box::new(|v| u.temperature(v)),
+                    Box::new(|x| if us { (x - 32.0) * 5.0 / 9.0 } else { x }),
+                ),
+                ("evap", Box::new(|v| u.evap(v)), Box::new(|x| x * evap)),
+                ("wind", Box::new(|v| u.wind(v)), Box::new(|x| x * wind)),
+                ("weir", Box::new(|v| u.weir(v)), Box::new(|x| x * weir)),
+                (
+                    "functional area",
+                    Box::new(|v| functional_area_coeff(v, 0.7, &u)),
+                    Box::new(|x| x * relation),
+                ),
+                ("percent", Box::new(pct), Box::new(|x| x / 100.0)),
+                (
+                    "per day",
+                    Box::new(|v| times(v, 86_400.0)),
+                    Box::new(|x| x / 86_400.0),
+                ),
+                (
+                    "hours",
+                    Box::new(|v| per(v, 3600.0)),
+                    Box::new(|x| x * 3600.0),
+                ),
+            ];
+            for (what, inverse, forward) in &table {
+                for i in 0..=5000_i32 {
+                    let stated = f64::from(i) / 100.0;
+                    let held = forward(stated);
+                    let written = inverse(held);
+                    assert_eq!(
+                        forward(written),
+                        held,
+                        "{what} of {stated} in {flow_units:?}, written {written}"
+                    );
+                    assert!(
+                        (written - stated).abs() <= 1e-12 * stated.max(1.0),
+                        "{what} of {stated} in {flow_units:?} moved to {written}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// §14.13.5: a selection too long for one line continues on further
+    /// ones, and none of them is past §14.2's limits. The two selections
+    /// share the section's columns, so long names in one list widen the
+    /// rows of the other.
+    #[test]
+    fn long_report_selections_come_back_whole_whatever_their_neighbours() {
+        use crate::dialect::objects::parse_network;
+        use crate::engine_api::model::ReportSelection as Sel;
+        for width in [3, 40, 62, 63, 64, 200, 500] {
+            let mut inp = String::from("[OPTIONS]\nFLOW_UNITS LPS\n\n[JUNCTIONS]\n");
+            for i in 0..45 {
+                let _ = writeln!(inp, "J{i} {i}");
+            }
+            inp.push_str("\n[CONDUITS]\n");
+            let link = |i: usize| format!("C{i:0>w$}", w = width - 1);
+            for i in 0..44 {
+                let _ = writeln!(inp, "{} J{i} J{} 100 0.013", link(i), i + 1);
+            }
+            inp.push_str("\n[REPORT]\n");
+            for i in 0..45 {
+                let _ = writeln!(inp, "NODES J{i}");
+            }
+            for i in 0..44 {
+                let _ = writeln!(inp, "LINKS {}", link(i));
+            }
+            let (a, _) = parse_network(&inp);
+            assert!(matches!(&a.report.vertices, Sel::Ids(v) if v.len() == 45));
+            assert!(matches!(&a.report.links, Sel::Ids(v) if v.len() == 44));
+            let text = write_inp(&a).expect("export");
+            for line in text.lines() {
+                assert!(
+                    crate::dialect::lex::check_line_length(line).is_ok(),
+                    "names of {width}: a line of {} characters",
+                    line.len()
+                );
+            }
+            let (b, _) = parse_network(&text);
+            assert_eq!(a.report, b.report, "names of {width}");
+        }
     }
 }
