@@ -222,6 +222,8 @@ impl GwState {
     /// `stage_elev` the receiving vertex's water-surface elevation (m), and
     /// `vertex_supply` the most that vertex can give up over the step
     /// (m³/s): its inflow rate plus its stored volume over `dt`.
+    /// `f64::INFINITY` leaves the withdrawal bounded by the unsaturated
+    /// zone's acceptance alone.
     /// Returns the lateral discharge (m/s over the parcel area, positive
     /// toward the vertex).
     #[allow(clippy::too_many_arguments)] // the §4.1 forcing set
