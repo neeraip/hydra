@@ -8,12 +8,12 @@ use crate::meta::{self, bundle};
 
 use super::network_dto::{format_inp_parse_error, format_read_error};
 use super::projects::{
-    app_data_dir, checkpoint_model_hash_path_for, checkpoint_path_for, project_engine_key,
+    app_data_dir, checkpoint_inputs_path_for, checkpoint_path_for, project_engine_key,
     read_model_bytes, results_path_for, validate_id,
 };
 use super::simulation::{
     emit_or_warn, progress_percent, run_loop_outcome, run_sim_loops, try_acquire_run_target,
-    RunContext, RunLoopError, SimulationProgressDto, SIMULATION_PROGRESS_EVENT,
+    RunContext, RunInputs, RunLoopError, SimulationProgressDto, SIMULATION_PROGRESS_EVENT,
 };
 
 const RUN_QUEUE_UPDATE_EVENT: &str = "run_queue_update";
@@ -595,6 +595,11 @@ async fn process_queue(app: tauri::AppHandle) {
 /// A file the model names and `aux/` does not hold is an error rather
 /// than a silent omission: running without a record the model asked for
 /// answers a different question without saying so.
+///
+/// Returned last are the files it looked for, by their name in `aux/`, each
+/// with the hash of the bytes this run read, or `None` when the file was
+/// not there.
+#[allow(clippy::type_complexity)]
 pub(crate) fn open_uds_with_aux(
     text: &str,
     aux_dir: &std::path::Path,
@@ -602,6 +607,7 @@ pub(crate) fn open_uds_with_aux(
     (
         hydra::uds::simulation::Simulation,
         Vec<super::simulation::RunWarningDto>,
+        std::collections::BTreeMap<String, Option<String>>,
     ),
     String,
 > {
@@ -610,10 +616,19 @@ pub(crate) fn open_uds_with_aux(
     // Survey the declarations; parse problems are ignored here — the open
     // below re-parses and reports them properly.
     let (net, _) = hydra::swmm::objects::parse_network(text);
-    let aux_text = |name: &str| {
+    let looked_for = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let aux_bytes = |name: &str| {
         let path = super::aux_files::aux_file_path(aux_dir, name)?;
-        std::fs::read_to_string(path).ok()
+        let bytes = std::fs::read(&path).ok();
+        if let Some(stored) = path.file_name() {
+            looked_for.borrow_mut().insert(
+                stored.to_string_lossy().into_owned(),
+                bytes.as_deref().map(super::simulation::model_content_hash),
+            );
+        }
+        bytes
     };
+    let aux_text = |name: &str| String::from_utf8(aux_bytes(name)?).ok();
 
     let climate_records = match &net.climate.temperature {
         Some(TemperatureSource::File { name, units, .. }) => match aux_text(name) {
@@ -631,10 +646,6 @@ pub(crate) fn open_uds_with_aux(
         _ => Vec::new(),
     };
 
-    let aux_bytes = |name: &str| {
-        let path = super::aux_files::aux_file_path(aux_dir, name)?;
-        std::fs::read(path).ok()
-    };
     let mut warnings: Vec<super::simulation::RunWarningDto> = Vec::new();
     let missing = |kind: &str, name: &String| {
         format!(
@@ -726,7 +737,7 @@ pub(crate) fn open_uds_with_aux(
         hydra::swmm::session::supply_rdii(&mut sim, &bytes)
             .map_err(|e| format!("RDII interface file {name:?}: {e}"))?;
     }
-    Ok((sim, warnings))
+    Ok((sim, warnings, looked_for.into_inner()))
 }
 
 /// A queued run ready to start: its session, and what is recorded about it.
@@ -765,7 +776,10 @@ fn open_run(
     // Taken from the bytes this run parses, so an edit saved while it is
     // running shows up as a difference. A scenario is a whole model of its
     // own, so its file is the only one that counts for it.
-    let mut model_hash = Some(super::simulation::model_content_hash(&raw_bytes));
+    let mut inputs = RunInputs {
+        model_hash: Some(super::simulation::model_content_hash(&raw_bytes)),
+        ..RunInputs::default()
+    };
 
     // Per-engine session construction; everything after this point drives
     // the run through the engine-neutral session.
@@ -792,7 +806,8 @@ fn open_run(
         "uds" => {
             let text = String::from_utf8_lossy(&raw_bytes).into_owned();
             let aux_dir = bundle::aux_dir(app_data, project_id);
-            let (sim, opening_warnings) = open_uds_with_aux(&text, &aux_dir)?;
+            let (sim, opening_warnings, files) = open_uds_with_aux(&text, &aux_dir)?;
+            inputs.files = files;
             pre_run_warnings = opening_warnings;
             let duration_seconds = sim.duration();
             (
@@ -821,9 +836,11 @@ fn open_run(
         let bytes = std::fs::read(&path).map_err(|e| format!("This run cannot be resumed: {e}"))?;
         es.load_checkpoint(&bytes)
             .map_err(|e| format!("This run cannot be resumed: {e}"))?;
-        let hash_path = checkpoint_model_hash_path_for(app_data, project_id, scenario_id);
-        let interrupted = std::fs::read_to_string(hash_path).ok();
-        model_hash = resumed_model_hash(interrupted, model_hash);
+        let inputs_path = checkpoint_inputs_path_for(app_data, project_id, scenario_id);
+        let interrupted = std::fs::read(inputs_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        inputs = resumed_inputs(interrupted, inputs);
     }
 
     Ok(OpenedRun {
@@ -832,27 +849,48 @@ fn open_run(
         context: RunContext {
             duration_seconds,
             network_digest,
-            model_hash,
+            inputs,
             pre_run_warnings,
         },
     })
 }
 
-/// The model hash a resumed run records: `interrupted` is the one kept with
-/// the checkpoint, `current` the model file's now.
+/// What a resumed run records as read: `interrupted` is what was kept with
+/// the checkpoint, `current` what is there now.
 ///
-/// The same model on both sides is that model. An edit in between makes the
-/// results part one model and part the other, so the answer is a value that
-/// is neither's hash. Keeping the older hash would mark them out of date
-/// only until the edit was undone. Unknown on either side stays unknown.
-fn resumed_model_hash(interrupted: Option<String>, current: Option<String>) -> Option<String> {
-    let (interrupted, current) = (interrupted?, current?);
-    if interrupted == current {
-        return Some(current);
+/// The same content on both sides is that content. An edit in between makes
+/// the results part one and part the other, so the answer is a value that is
+/// neither's hash. Keeping the older hash would mark them out of date only
+/// until the edit was undone. With nothing kept, nobody can say what the
+/// first part read, so all of it is unknown.
+fn resumed_inputs(interrupted: Option<RunInputs>, current: RunInputs) -> RunInputs {
+    let Some(interrupted) = interrupted else {
+        return RunInputs::default();
+    };
+    let mixed = |before: &str, after: &str| {
+        super::simulation::model_content_hash(format!("{before} then {after}").as_bytes())
+    };
+    let model_hash = match (interrupted.model_hash, current.model_hash) {
+        (Some(before), Some(after)) if before != after => Some(mixed(&before, &after)),
+        (Some(_), after) => after,
+        (None, _) => None,
+    };
+    // A file only one side has is one only part of the run read, which is
+    // the same as reading it changed.
+    let mut files = current.files;
+    for name in interrupted.files.keys() {
+        files.entry(name.clone()).or_default();
     }
-    Some(super::simulation::model_content_hash(
-        format!("{interrupted} then {current}").as_bytes(),
-    ))
+    for (name, after) in &mut files {
+        let before = interrupted.files.get(name).cloned().flatten();
+        if before != *after {
+            *after = Some(mixed(
+                before.as_deref().unwrap_or("absent"),
+                after.as_deref().unwrap_or("absent"),
+            ));
+        }
+    }
+    RunInputs { model_hash, files }
 }
 
 /// Run a single simulation on behalf of the queue processor.
@@ -875,7 +913,7 @@ async fn run_sim_for_queue(
     } = open_run(&app_data, project_id, scenario_id, resume)?;
     let duration_seconds = context.duration_seconds;
     // The run takes the context with it, and a cancellation needs this after.
-    let model_hash = context.model_hash.clone();
+    let inputs = context.inputs.clone();
 
     let out_path = results_path_for(&app_data, project_id, scenario_id);
 
@@ -939,13 +977,7 @@ async fn run_sim_for_queue(
             // file and discards it on cancellation, so `results.out` still
             // holds the previous successful run (if any).
             RunLoopError::Cancelled => {
-                write_interrupted_checkpoint(
-                    &app_data,
-                    &es,
-                    project_id,
-                    scenario_id,
-                    model_hash.as_deref(),
-                );
+                write_interrupted_checkpoint(&app_data, &es, project_id, scenario_id, &inputs);
                 Ok(QueueRunResult::Cancelled)
             }
         };
@@ -964,24 +996,24 @@ async fn run_sim_for_queue(
 /// cost them the cancellation as well. It is logged and the run is still
 /// cancelled.
 ///
-/// `model_hash` is what the interrupted run would have recorded, kept beside
-/// the checkpoint so a resume can tell whether the model was edited since.
+/// `inputs` is what the interrupted run would have recorded, kept beside the
+/// checkpoint so a resume can tell whether any of it was edited since.
 fn write_interrupted_checkpoint(
     app_data: &std::path::Path,
     es: &hydra::engines::EngineSession,
     project_id: &str,
     scenario_id: Option<&str>,
-    model_hash: Option<&str>,
+    inputs: &RunInputs,
 ) {
     if !es.checkpoints() {
         return;
     }
     let path = checkpoint_path_for(app_data, project_id, scenario_id);
     // Gone before the checkpoint it describes is replaced, and written after
-    // it: stopping in between leaves a checkpoint whose model is unknown,
-    // never one paired with another run's hash.
-    let hash_path = checkpoint_model_hash_path_for(app_data, project_id, scenario_id);
-    let _ = std::fs::remove_file(&hash_path);
+    // it: stopping in between leaves a checkpoint whose inputs are unknown,
+    // never one paired with another run's.
+    let inputs_path = checkpoint_inputs_path_for(app_data, project_id, scenario_id);
+    let _ = std::fs::remove_file(&inputs_path);
     let written = std::fs::File::create(&path)
         .map_err(|e| e.to_string())
         .and_then(|f| {
@@ -998,14 +1030,15 @@ fn write_interrupted_checkpoint(
         let _ = std::fs::remove_file(&path);
         return;
     }
-    if let Some(hash) = model_hash {
-        if let Err(e) = bundle::atomic_write(&hash_path, hash.as_bytes()) {
-            tracing::warn!(
-                path = %hash_path.display(),
-                error = %e,
-                "could not record the cancelled run's model; a resume cannot tell if it was edited"
-            );
-        }
+    let kept = serde_json::to_vec(inputs)
+        .map_err(|e| e.to_string())
+        .and_then(|b| bundle::atomic_write(&inputs_path, &b).map_err(|e| e.to_string()));
+    if let Err(e) = kept {
+        tracing::warn!(
+            path = %inputs_path.display(),
+            error = %e,
+            "could not record what the cancelled run read; a resume cannot tell if it was edited"
+        );
     }
 }
 
@@ -1017,7 +1050,7 @@ fn clear_interrupted_checkpoint(
     scenario_id: Option<&str>,
 ) {
     let _ = std::fs::remove_file(checkpoint_path_for(app_data, project_id, scenario_id));
-    let _ = std::fs::remove_file(checkpoint_model_hash_path_for(
+    let _ = std::fs::remove_file(checkpoint_inputs_path_for(
         app_data,
         project_id,
         scenario_id,
@@ -1092,7 +1125,7 @@ C1  CIRCULAR  1.0  0  0  0
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("nws_space.dat"), &text).expect("write");
 
-        let (sim, _) = open_uds_with_aux(&gage_file_model("nws_space.dat"), dir.path())
+        let (sim, ..) = open_uds_with_aux(&gage_file_model("nws_space.dat"), dir.path())
             .expect("an archival record should open here as it does at the command line");
         assert!(sim.duration() > 0.0);
     }
@@ -1110,7 +1143,7 @@ C1  CIRCULAR  1.0  0  0  0
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("nws_accum.dat"), &text).expect("write");
 
-        let (_sim, warnings) =
+        let (_sim, warnings, _) =
             open_uds_with_aux(&gage_file_model("nws_accum.dat"), dir.path()).expect("open");
         assert_eq!(1, warnings.len(), "{warnings:?}");
         assert_eq!("rain-record", warnings[0].code);
@@ -1130,7 +1163,7 @@ C1  CIRCULAR  1.0  0  0  0
             .join("../../tests/fixtures/uds/archive/nws_space.dat");
         let text = std::fs::read_to_string(&plain).expect("fixture readable");
         std::fs::write(dir.path().join("nws_space.dat"), &text).expect("write");
-        let (_sim, quiet) =
+        let (_sim, quiet, _) =
             open_uds_with_aux(&gage_file_model("nws_space.dat"), dir.path()).expect("open");
         assert!(quiet.is_empty(), "{quiet:?}");
     }
@@ -1248,7 +1281,7 @@ C1  CIRCULAR  1.0  0  0  0
     /// checkpoint, as the queue does.
     fn run_and_cancel(app_data: &std::path::Path, scenario_id: Option<&str>, resume: bool) {
         let opened = open_run(app_data, RUN_PROJECT, scenario_id, resume).expect("opens");
-        let model_hash = opened.context.model_hash.clone();
+        let inputs = opened.context.inputs.clone();
         let polls = std::cell::Cell::new(0);
         let (es, err, _, _) = run_sim_loops(
             opened.es,
@@ -1258,13 +1291,7 @@ C1  CIRCULAR  1.0  0  0  0
             || polls.replace(polls.get() + 1) == 5,
         );
         assert!(matches!(err, Some(RunLoopError::Cancelled)), "{err:?}");
-        write_interrupted_checkpoint(
-            app_data,
-            &es,
-            RUN_PROJECT,
-            scenario_id,
-            model_hash.as_deref(),
-        );
+        write_interrupted_checkpoint(app_data, &es, RUN_PROJECT, scenario_id, &inputs);
         assert!(checkpoint_path_for(app_data, RUN_PROJECT, scenario_id).is_file());
     }
 
@@ -1277,6 +1304,7 @@ C1  CIRCULAR  1.0  0  0  0
         open_run(app_data, RUN_PROJECT, scenario_id, resume)
             .expect("opens")
             .context
+            .inputs
             .model_hash
     }
 
@@ -1344,13 +1372,111 @@ C1  CIRCULAR  1.0  0  0  0
         let dir = tempfile::tempdir().unwrap();
         drainage_project(dir.path(), None, &drainage_model("0.013"));
         run_and_cancel(dir.path(), None, false);
-        std::fs::remove_file(checkpoint_model_hash_path_for(
-            dir.path(),
-            RUN_PROJECT,
-            None,
-        ))
-        .unwrap();
-        assert_eq!(recorded_hash(dir.path(), None, true), None);
+        std::fs::remove_file(checkpoint_inputs_path_for(dir.path(), RUN_PROJECT, None)).unwrap();
+        assert_eq!(
+            open_run(dir.path(), RUN_PROJECT, None, true)
+                .expect("opens")
+                .context
+                .inputs,
+            RunInputs::default()
+        );
+    }
+
+    /// [`gage_file_model`] with a climate file the project may not hold.
+    fn model_with_files() -> Vec<u8> {
+        (gage_file_model("C:\\data\\nws_space.dat") + "\n[TEMPERATURE]\nFILE \"climate.dat\"\n")
+            .into_bytes()
+    }
+
+    /// Put `text` in the project's `aux/` under `name`.
+    fn write_aux(app_data: &std::path::Path, name: &str, bytes: &[u8]) {
+        bundle::atomic_write(&bundle::aux_dir(app_data, RUN_PROJECT).join(name), bytes).unwrap();
+    }
+
+    fn rain_record() -> Vec<u8> {
+        std::fs::read(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/uds/archive/nws_space.dat"),
+        )
+        .expect("fixture readable")
+    }
+
+    fn recorded_files(
+        app_data: &std::path::Path,
+        resume: bool,
+    ) -> std::collections::BTreeMap<String, Option<String>> {
+        open_run(app_data, RUN_PROJECT, None, resume)
+            .expect("opens")
+            .context
+            .inputs
+            .files
+    }
+
+    /// Under the names the files have in `aux/`, which is where a listing
+    /// looks for them again.
+    #[test]
+    fn a_run_records_the_files_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        drainage_project(dir.path(), None, &model_with_files());
+        write_aux(dir.path(), "nws_space.dat", &rain_record());
+        write_aux(dir.path(), "unrelated.dat", b"not read");
+        assert_eq!(
+            recorded_files(dir.path(), false),
+            std::collections::BTreeMap::from([
+                (
+                    "nws_space.dat".to_string(),
+                    Some(model_content_hash(&rain_record()))
+                ),
+                ("climate.dat".to_string(), None),
+            ])
+        );
+    }
+
+    /// As with the model: part of the run read each version, so the results
+    /// match neither.
+    #[test]
+    fn a_run_resumed_over_a_changed_file_matches_neither_version() {
+        let dir = tempfile::tempdir().unwrap();
+        drainage_project(dir.path(), None, &model_with_files());
+        write_aux(dir.path(), "nws_space.dat", &rain_record());
+        run_and_cancel(dir.path(), None, false);
+        let unchanged = recorded_files(dir.path(), true);
+        assert_eq!(unchanged, recorded_files(dir.path(), false));
+
+        let mut edited = rain_record();
+        edited.push(b'\n');
+        write_aux(dir.path(), "nws_space.dat", &edited);
+        let mixed = recorded_files(dir.path(), true);
+        let rain = mixed["nws_space.dat"].clone();
+        assert!(rain.is_some());
+        assert_ne!(rain, Some(model_content_hash(&rain_record())));
+        assert_ne!(rain, Some(model_content_hash(&edited)));
+        assert_eq!(mixed["climate.dat"], None, "still not there");
+    }
+
+    #[test]
+    fn a_file_only_part_of_a_resumed_run_read_matches_nothing() {
+        let inputs = |files: &[(&str, Option<&str>)]| RunInputs {
+            model_hash: Some("m".into()),
+            files: files
+                .iter()
+                .map(|(n, h)| (n.to_string(), h.map(str::to_string)))
+                .collect(),
+        };
+        let resumed = resumed_inputs(
+            Some(inputs(&[
+                ("gone", Some("1")),
+                ("came", None),
+                ("same", Some("3")),
+            ])),
+            inputs(&[("came", Some("2")), ("same", Some("3")), ("new", Some("4"))]),
+        );
+        assert_eq!(resumed.model_hash.as_deref(), Some("m"));
+        assert_eq!(resumed.files["same"].as_deref(), Some("3"));
+        for (name, either) in [("gone", "1"), ("came", "2"), ("new", "4")] {
+            let hash = resumed.files[name].as_deref();
+            assert!(hash.is_some_and(|h| h != either), "{name}: {hash:?}");
+        }
     }
 
     #[test]
@@ -1369,7 +1495,7 @@ C1  CIRCULAR  1.0  0  0  0
             .filter(|e| e.file_name().to_string_lossy().starts_with("interrupted"))
             .count()
         };
-        assert_eq!(kept(), 2, "the checkpoint and its model hash");
+        assert_eq!(kept(), 2, "the checkpoint and what its run read");
         clear_interrupted_checkpoint(dir.path(), RUN_PROJECT, None);
         assert_eq!(kept(), 0);
     }

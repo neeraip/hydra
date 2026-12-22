@@ -48,8 +48,8 @@ export function useModelUnitSystem(
   return system;
 }
 
-/** `"stale"` has results, and its model has changed since the run that
- * produced them. */
+/** `"stale"` has results, and its model, or a file the model reads, has
+ * changed since the run that produced them. */
 export type ProjectState =
   | "draft"
   | "ready"
@@ -61,8 +61,8 @@ export type ProjectState =
 /**
  * Whether a target in this state has results on disk.
  *
- * `"stale"` counts: it means the model has changed since the run, not that
- * the results went away. They can still be opened, reported on and cleared.
+ * `"stale"` counts: it means the model or a file it reads has changed since
+ * the run, not that the results went away. They can still be opened, reported on and cleared.
  *
  * Takes a string because scenarios carry the same words without the union.
  */

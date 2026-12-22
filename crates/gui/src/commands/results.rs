@@ -1509,7 +1509,7 @@ Duration  0
             crate::commands::simulation::RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(digest),
-                model_hash: None,
+                inputs: Default::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1725,7 +1725,7 @@ Duration  0
             crate::commands::simulation::RunContext {
                 duration_seconds: 0.0,
                 network_digest: None,
-                model_hash: None,
+                inputs: Default::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1834,7 +1834,7 @@ Duration  0
             crate::commands::simulation::RunContext {
                 duration_seconds: 0.0,
                 network_digest: None,
-                model_hash: None,
+                inputs: Default::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},

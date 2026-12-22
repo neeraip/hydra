@@ -140,7 +140,7 @@ const STATE_LABEL: Record<ScenarioState, string> = {
   ready: "not run",
   running: "running…",
   simulated: "simulated",
-  // Reached only by the tooltips, which add "network edited since last run"
+  // Reached only by the tooltips, which add "edited since last run"
   // themselves. Same words whether the edit was in this session or before.
   stale: "simulated",
   calibrated: "calibrated",
@@ -373,7 +373,7 @@ export function ProjectToolbar() {
     ? STALE_COLOR
     : (STATE_COLOR[baseState] ?? STATE_COLOR["not-run"]);
   const baseRunning = baseState === "running";
-  const baseTitle = `Base model · ${STATE_LABEL[baseState] ?? baseState}${baseStale ? " · network edited since last run" : ""}`;
+  const baseTitle = `Base model · ${STATE_LABEL[baseState] ?? baseState}${baseStale ? " · edited since last run" : ""}`;
 
   // Active-scenario-scoped flags that drive the Run button appearance.
   const activeIsStale =
@@ -396,7 +396,7 @@ export function ProjectToolbar() {
   const runBtnLabel = "Simulate";
   const runShortcut = formatPrimaryShortcut("R");
   const runBtnTitle = activeIsStale
-    ? "Network edited since last run. Rerun simulation."
+    ? "Edited since last run. Rerun simulation."
     : `Run simulation (${runShortcut})`;
 
   const togglePicker = (
@@ -995,7 +995,7 @@ export function ScenarioChip({
     ? STALE_COLOR
     : (STATE_COLOR[state] ?? STATE_COLOR["not-run"]);
   const isRunning = state === "running";
-  const titleSuffix = isStale ? " · network edited since last run" : "";
+  const titleSuffix = isStale ? " · edited since last run" : "";
   // Selection is the app's own colour, not the engine's. Which engine a
   // project uses is an identity, and identity belongs on identity marks —
   // spending it on "this one is selected" says the wrong thing twice, and

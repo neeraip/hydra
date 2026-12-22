@@ -1010,16 +1010,16 @@ pub(crate) fn checkpoint_path_for(
     results_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.hcp")
 }
 
-/// The model hash of the run a checkpoint came from, beside the checkpoint.
+/// What the run a checkpoint came from had read, beside the checkpoint.
 ///
 /// A file of its own because the checkpoint's format is the engine's, and
 /// its check of the model covers ids and counts but not values.
-pub(crate) fn checkpoint_model_hash_path_for(
+pub(crate) fn checkpoint_inputs_path_for(
     app_data: &std::path::Path,
     project_id: &str,
     scenario_id: Option<&str>,
 ) -> std::path::PathBuf {
-    checkpoint_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.hash")
+    checkpoint_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.json")
 }
 
 /// Delete a target's simulation results, returning it to its unsimulated
@@ -1253,12 +1253,14 @@ pub(crate) fn model_path_for(
 }
 
 /// A target's simulation state as its files give it: `"not-run"`, `"done"`,
-/// or `"stale"` when the model has changed since the run that produced its
-/// results.
+/// or `"stale"` when the model, or a file it reads, has changed since the
+/// run that produced its results.
 ///
 /// Each target is compared with its own model file. A scenario is a full copy
 /// of the model rather than a set of differences, and a run reads only that
-/// copy, so editing the base model leaves a scenario's results correct.
+/// copy, so editing the base model leaves a scenario's results correct. The
+/// files a model names are the project's, shared by all its targets, and
+/// each run recorded the ones it read.
 ///
 /// Results whose run did not record a hash are `"done"`: nobody can say
 /// whether they match, and calling them out of date would flag every project
@@ -1274,12 +1276,33 @@ fn target_sim_state(
     if state != "done" {
         return state;
     }
-    let Some(run_hash) = read_run_meta(&results_path).and_then(|m| m.model_hash) else {
+    let Some(inputs) = read_run_meta(&results_path).map(|m| m.inputs) else {
         return state;
     };
-    match model_file_hash(&model_path_for(app_data, project_id, scenario_id)) {
-        Some(model_hash) if model_hash != run_hash => "stale",
-        _ => state,
+    let model_changed = inputs.model_hash.is_some_and(|run_hash| {
+        model_file_hash(&model_path_for(app_data, project_id, scenario_id))
+            .is_some_and(|model_hash| model_hash != run_hash)
+    });
+    let aux_dir = bundle::aux_dir(app_data, project_id);
+    if model_changed
+        || inputs
+            .files
+            .iter()
+            .any(|(name, read)| input_file_changed(&aux_dir.join(name), read.as_deref()))
+    {
+        return "stale";
+    }
+    state
+}
+
+/// Whether the file at `path` no longer holds what a run read there, which
+/// was `None` when it was not there to read.
+///
+/// A file that is there and cannot be read has not been seen to change.
+fn input_file_changed(path: &std::path::Path, read: Option<&str>) -> bool {
+    match model_file_hash(path) {
+        Some(now) => read != Some(now.as_str()),
+        None => read.is_some() && !path.is_file(),
     }
 }
 
@@ -3769,6 +3792,62 @@ R1  0.0  0.0
             remove_results_file(&results_path_for(app_data, "p1", scenario_id)).unwrap();
         }
         assert_eq!(listed_states(app_data), states("ready", "not-run"));
+    }
+
+    /// The `run.json` of a run that read [`MODEL`] and, for the rest of what
+    /// it read, `input_files`.
+    fn run_json_with_files(input_files: &str) -> String {
+        format!(
+            r#"{{"modelHash":"{}","inputFiles":{input_files}}}"#,
+            crate::commands::simulation::model_content_hash(MODEL)
+        )
+    }
+
+    /// `aux/` belongs to the project, so one edited file touches the base
+    /// model and every scenario whose run read it.
+    #[test]
+    fn a_changed_input_file_makes_results_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        let rain = bundle::aux_dir(app_data, "p1").join("rain.dat");
+        let read_rain = run_json_with_files(&format!(
+            r#"{{"rain.dat":"{}"}}"#,
+            crate::commands::simulation::model_content_hash(b"rain 1.0")
+        ));
+        bundle::atomic_write(&rain, b"rain 1.0").unwrap();
+        write_run(app_data, None, Some(&read_rain));
+        write_run(app_data, Some("s1"), Some(&run_json_of_model()));
+        assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+
+        // The same length, as an edited depth usually is.
+        bundle::atomic_write(&rain, b"rain 2.0").unwrap();
+        assert_eq!(listed_states(app_data), states("stale", "simulated"));
+        write_run(app_data, Some("s1"), Some(&read_rain));
+        assert_eq!(listed_states(app_data), states("stale", "stale"));
+
+        std::fs::remove_file(&rain).unwrap();
+        assert_eq!(listed_states(app_data), states("stale", "stale"));
+
+        // Put back, the results are right again.
+        bundle::atomic_write(&rain, b"rain 1.0").unwrap();
+        assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+    }
+
+    /// A run goes ahead without a climate file it cannot find, so the file
+    /// turning up later changes the answer.
+    #[test]
+    fn an_input_file_that_was_missing_makes_results_stale_when_it_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(
+            app_data,
+            None,
+            Some(&run_json_with_files(r#"{"climate.dat":null}"#)),
+        );
+        assert_eq!(target_sim_state(app_data, "p1", None), "done");
+        let climate = bundle::aux_dir(app_data, "p1").join("climate.dat");
+        bundle::atomic_write(&climate, b"temperatures").unwrap();
+        assert_eq!(target_sim_state(app_data, "p1", None), "stale");
     }
 
     #[test]
