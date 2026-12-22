@@ -6743,3 +6743,296 @@ fn runoff_rerouted_to_a_plane_with_area_still_crosses_it() {
         );
     }
 }
+
+// ── §10.1 evaporation change dates ──────────────────────────────────────
+
+/// Three rainless days over a tank of constant 10 000 m² surface, so the
+/// evaporated volume is the evaporated depth times ten thousand and
+/// nothing else moves the water.
+fn evaporating_tank(evaporation: &str, parcel: bool, files: &str) -> String {
+    let parcel = if parcel {
+        "
+[RAINGAGES]
+G1  INTENSITY  1:00  1.0  TIMESERIES  NORAIN
+
+[SUBCATCHMENTS]
+S1  G1  O1  1  0  50  0.5  0
+
+[SUBAREAS]
+S1  0.01  0.1  0.05  0.05  25  OUTLET
+
+[INFILTRATION]
+S1  3  0.5  4  7  0
+
+[TIMESERIES]
+NORAIN  0:00  0
+"
+    } else {
+        ""
+    };
+    format!(
+        "\
+[OPTIONS]
+FLOW_UNITS    CMS
+INFILTRATION  HORTON
+START_DATE    06/01/2024
+START_TIME    00:00
+END_DATE      06/04/2024
+END_TIME      00:00
+WET_STEP      07:00:00
+DRY_STEP      07:00:00
+ROUTING_STEP  300
+REPORT_STEP   06:00:00
+
+{files}
+{evaporation}
+
+[STORAGE]
+P1  0  10  5  FUNCTIONAL  0  0  10000  0  1
+
+[OUTFALLS]
+O1  9  FREE
+
+[WEIRS]
+W1  P1  O1  TRANSVERSE  9  3.3
+
+[XSECTIONS]
+W1  RECT_OPEN  1  1  0  0
+{parcel}"
+    )
+}
+
+/// Daily records whose evaporation is 2, 5 and 3 mm on the three days.
+fn three_unequal_days() -> Vec<hydra_engine_uds::model::DailyClimate> {
+    hydra_interop_swmm::climate::parse_climate_file(
+        "\
+STA  2024  6  1  30  20  2
+STA  2024  6  2  34  20  5
+STA  2024  6  3  26  20  3
+",
+    )
+    .expect("parse")
+}
+
+const FILE_EVAPORATION: &str = "\
+[EVAPORATION]
+FILE  1 1 1 1 1 1 1 1 1 1 1 1
+
+[TEMPERATURE]
+FILE  climate.txt";
+
+const HARGREAVES_EVAPORATION: &str = "\
+[EVAPORATION]
+TEMPERATURE
+
+[TEMPERATURE]
+FILE  climate.txt";
+
+/// The volume (m³) the network's water surfaces evaporated.
+fn network_evaporation(sim: &hydra_engine_uds::simulation::engine::Simulation) -> f64 {
+    sim.report_inputs().flow[7]
+}
+
+/// §10.1: with no surface compartment the climate state still advances.
+///
+/// It did not: the day was only ever turned by a parcel's own step, so a
+/// tank in a model with no parcels lost nothing to a climate file or to a
+/// temperature record, however long the run.
+#[test]
+fn a_model_with_no_parcels_still_evaporates_its_storage() {
+    let run = |evaporation: &str, parcel: bool| {
+        let inp = evaporating_tank(evaporation, parcel, "");
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&inp, three_unequal_days())
+                .expect("open");
+        sim.run();
+        network_evaporation(&sim)
+    };
+
+    // 2 + 5 + 3 mm over 10 000 m².
+    let from_file = run(FILE_EVAPORATION, false);
+    assert!(
+        (from_file - 100.0).abs() < 1e-6,
+        "the climate file evaporates 100 m³ and the tank lost {from_file}"
+    );
+    // A parcel that sheds nothing must not change what the tank loses.
+    assert!((run(FILE_EVAPORATION, true) - from_file).abs() < 1e-6);
+
+    let hargreaves = run(HARGREAVES_EVAPORATION, false);
+    assert!(hargreaves > 50.0, "Hargreaves took {hargreaves} m³");
+    assert!((run(HARGREAVES_EVAPORATION, true) - hargreaves).abs() < 1e-6);
+}
+
+/// A supplied series moves on in a model with no parcels too, and its new
+/// rate applies from its own timestamp. The first entry used to hold for
+/// the whole run.
+#[test]
+fn a_model_with_no_parcels_follows_its_evaporation_series() {
+    let inp = evaporating_tank(
+        "[EVAPORATION]
+TIMESERIES  EVP
+
+[TIMESERIES]
+EVP  0:00   1
+EVP  24:00  5",
+        false,
+        "",
+    );
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    // 1 + 5 + 5 mm over 10 000 m².
+    let lost = network_evaporation(&sim);
+    assert!((lost - 110.0).abs() < 1e-6, "lost {lost} m³, not 110");
+}
+
+/// A run replaying its hydrology from a file has no parcel step either,
+/// and evaporates its storage the same as the run that wrote the file.
+/// Past the file's end the clock is the model's own, and must still turn
+/// the day at midnight.
+#[test]
+fn a_replayed_run_still_evaporates_its_storage() {
+    let save = evaporating_tank(FILE_EVAPORATION, true, "[FILES]\nSAVE RUNOFF runoff.bin\n");
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open_with_climate(&save, three_unequal_days()).expect("open");
+    sim.run();
+    let mut whole = Vec::new();
+    assert!(hydra_interop_swmm::session::write_runoff(&sim, &mut whole).expect("write"));
+
+    // One record of 300 s, against a run of three days.
+    let mut short = b"SWMM5-RUNOFF".to_vec();
+    for v in [1i32, 0, 3, 1] {
+        short.extend_from_slice(&v.to_le_bytes());
+    }
+    for x in [300.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        short.extend_from_slice(&x.to_le_bytes());
+    }
+
+    let replay = evaporating_tank(FILE_EVAPORATION, true, "[FILES]\nUSE RUNOFF runoff.bin\n");
+    for (what, bytes) in [("whole", whole), ("short", short)] {
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&replay, three_unequal_days())
+                .expect("open");
+        hydra_interop_swmm::session::supply_runoff(&mut sim, &bytes).expect("supply");
+        sim.run();
+        let lost = network_evaporation(&sim);
+        assert!(
+            (lost - 100.0).abs() < 1e-6,
+            "replaying the {what} file lost {lost} m³, not 100"
+        );
+    }
+}
+
+/// §10.1: a hydrology step ends exactly at an evaporation-change date.
+///
+/// Seven-hour steps, after the first hour the gage's one record closes,
+/// land on none of the instants below by themselves. The saved runoff file
+/// carries each step's length, so it is where the boundaries can be read.
+#[test]
+fn hydrology_steps_end_at_evaporation_change_dates() {
+    // The instants, in hours, at which each hydrology step ended.
+    let step_ends = |evaporation: &str, edit: &dyn Fn(String) -> String| -> Vec<f64> {
+        let inp = edit(evaporating_tank(
+            evaporation,
+            true,
+            "[FILES]\nSAVE RUNOFF runoff.bin\n",
+        ));
+        let records = if evaporation.contains("climate.txt") {
+            three_unequal_days()
+        } else {
+            Vec::new()
+        };
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&inp, records).expect("open");
+        sim.run();
+        let mut bytes = Vec::new();
+        hydra_interop_swmm::session::write_runoff(&sim, &mut bytes).expect("write");
+        let mut t = 0.0;
+        // Twelve bytes of stamp, four counts, then nine floats a step.
+        bytes[28..]
+            .chunks_exact(36)
+            .map(|r| {
+                t += f64::from(f32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+                t / 3600.0
+            })
+            .collect()
+    };
+    let same = |inp: String| inp;
+
+    // Daily sources change at midnight.
+    let daily = [
+        1., 8., 15., 22., 24., 31., 38., 45., 48., 55., 62., 69., 72.,
+    ];
+    assert_eq!(step_ends(FILE_EVAPORATION, &same), daily);
+    assert_eq!(step_ends(HARGREAVES_EVAPORATION, &same), daily);
+
+    // A series changes where its value does: not at the entry that
+    // repeats the rate in force.
+    let series = "[EVAPORATION]
+TIMESERIES  EVP
+
+[TIMESERIES]
+EVP  0:00   1
+EVP  5:00   1
+EVP  10:00  4
+EVP  60:00  2";
+    assert_eq!(
+        step_ends(series, &same),
+        [1., 8., 10., 17., 24., 31., 38., 45., 52., 59., 60., 67., 74.]
+    );
+
+    // Monthly averages change at the month boundary, here twelve hours
+    // in, and only where the two months differ.
+    let from_may = |inp: String| {
+        inp.replace("START_DATE    06/01/2024", "START_DATE    05/31/2024")
+            .replace("START_TIME    00:00", "START_TIME    12:00")
+            .replace("END_DATE      06/04/2024", "END_DATE      06/01/2024")
+    };
+    let untouched = [1., 8., 15.];
+    assert_eq!(
+        step_ends("[EVAPORATION]\nMONTHLY 1 1 1 1 1 2 1 1 1 1 1 1", &from_may),
+        [1., 8., 12.]
+    );
+    assert_eq!(
+        step_ends("[EVAPORATION]\nMONTHLY 1 1 1 1 1 1 2 1 1 1 1 1", &from_may),
+        untouched
+    );
+    // A monthly adjustment moves a constant rate the same way.
+    assert_eq!(
+        step_ends(
+            "[EVAPORATION]
+CONSTANT 1
+
+[ADJUSTMENTS]
+EVAPORATION 0 0 0 0 0 1 0 0 0 0 0 0",
+            &from_may
+        ),
+        [1., 8., 12.]
+    );
+    // And a constant one changes nowhere.
+    assert_eq!(step_ends("[EVAPORATION]\nCONSTANT 1", &from_may), untouched);
+}
+
+/// The rate a step applies is the rate of the day it starts in.
+///
+/// The surface used to read the rate before turning the day, so the first
+/// step of every day evaporated at the day before's.
+#[test]
+fn the_first_step_of_a_day_evaporates_at_that_days_rate() {
+    // A closed depression 50 mm deep under 20 mm of water: nothing runs
+    // off and nothing infiltrates, so the surface loses what evaporates.
+    let inp = evaporating_tank(FILE_EVAPORATION, true, "")
+        .replace("END_DATE      06/04/2024", "END_DATE      06/03/2024")
+        .replace("0.05  0.05  25  OUTLET", "50  50  25  OUTLET")
+        .replace("S1  3  0.5  4  7  0", "S1  0  0  4  7  0")
+        .replace("NORAIN  0:00  0", "NORAIN  0:00  20\nNORAIN  1:00  0");
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open_with_climate(&inp, three_unequal_days()).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    // 2 mm then 5 mm, over one hectare.
+    let lost = surface[2];
+    assert!(
+        (lost - 70.0).abs() < 1e-6,
+        "the surface lost {lost} m³, not 70"
+    );
+}

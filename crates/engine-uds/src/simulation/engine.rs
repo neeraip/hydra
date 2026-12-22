@@ -1209,6 +1209,8 @@ impl Simulation {
             return;
         };
         while self.hydro_t < period_end - 1e-9 {
+            // §10.1: the file stands in for the surface, not the climate.
+            self.update_climate_day(self.hydro_t);
             let step = self.runoff_in.as_mut().and_then(|(ifc, cursor)| {
                 let s = ifc.steps.get(*cursor).cloned();
                 if s.is_some() {
@@ -1220,8 +1222,11 @@ impl Simulation {
             // not the end of the run: the surface stops contributing and
             // the clock falls back to the model's own step, because RDII
             // is a separate computation and goes on either way.
-            let (dt, parcels) = match step {
-                Some((dt, parcels)) => (dt.max(1e-9), Some(parcels)),
+            let ((dt, step_end), parcels) = match step {
+                Some((dt, parcels)) => {
+                    let dt = dt.max(1e-9);
+                    ((dt, self.hydro_t + dt), Some(parcels))
+                }
                 None => {
                     if !self.runoff_exhausted {
                         self.runoff_exhausted = true;
@@ -1234,7 +1239,8 @@ impl Simulation {
                             .to_string(),
                         });
                     }
-                    (self.net.options.wet_step.max(1e-9), None)
+                    let dt = self.net.options.wet_step.max(1e-9);
+                    (self.to_evaporation_change(dt), None)
                 }
             };
             let mut lats = vec![0.0; nv];
@@ -1317,7 +1323,7 @@ impl Simulation {
                     mass[2][ci][vertex] += q * c.c_rdii;
                 }
             }
-            self.hydro_t += dt;
+            self.hydro_t = step_end;
             self.hydro_prev = std::mem::replace(&mut self.hydro_now, (self.hydro_t, lats));
             self.hydro_mass_prev = std::mem::replace(&mut self.hydro_mass_now, mass);
         }
@@ -1329,10 +1335,16 @@ impl Simulation {
     /// or ponded water exists, the dry step otherwise, truncated at gage
     /// recording boundaries.
     fn advance_hydrology(&mut self, period_end: f64, routing_active: bool) {
-        if self.runoff_in.is_some() {
+        if self.runoff_in.is_some() && self.surface.is_some() {
             return self.replay_hydrology(period_end, routing_active);
         }
         let Some(mut surface) = self.surface.take() else {
+            // §10.1: with no surface to compute, the climate still turns.
+            // There is no hydrology step to run ahead of the routing, so
+            // the clock is the routing period's own start, and evaporation
+            // is read at the instant it applies from.
+            self.hydro_t = self.router.time();
+            self.update_climate_day(self.hydro_t);
             return;
         };
         let nv = self.net.vertices.len();
@@ -1359,7 +1371,10 @@ impl Simulation {
             }
             // §14.4 refuses zero steps, so dt is positive; this floor is a
             // backstop so no future dt source can stall the clock.
-            let dt = dt.max(1e-9);
+            let (dt, step_end) = self.to_evaporation_change(dt.max(1e-9));
+            // The day turns before anything reads its rates, so a step
+            // applies the evaporation of the day it starts in.
+            self.update_climate_day(self.hydro_t);
             let month = {
                 let epoch_days = ((self.start_epoch + self.hydro_t) / 86_400.0).floor() as i64;
                 civil_from_days(epoch_days).month
@@ -1367,7 +1382,6 @@ impl Simulation {
             let m = (month - 1) as usize;
             let evap = self.evaporation_rate(month);
             let rain_factor = self.net.climate.adjust_rainfall[m];
-            self.update_climate_day(self.hydro_t);
             // §3.1/§3.3: the monthly conductivity adjustment and the
             // recovery pattern both ride the infiltration factors.
             let fac = InfilFactors {
@@ -1566,7 +1580,7 @@ impl Simulation {
                     out.push((dt, rows));
                 }
             }
-            self.hydro_t += dt;
+            self.hydro_t = step_end;
             self.hydro_prev = std::mem::replace(&mut self.hydro_now, (self.hydro_t, lats));
             self.hydro_mass_prev = std::mem::replace(&mut self.hydro_mass_now, mass);
             if surface.degraded && !self.hydro_degraded_warned {
@@ -1810,6 +1824,58 @@ impl Simulation {
             EvaporationSource::File { .. } => self.climate_state.file_evap,
         };
         (base + self.net.climate.adjust_evaporation[m]).max(0.0)
+    }
+
+    /// A hydrology step of `dt` from the clock's position, cut to end at
+    /// the next evaporation change when it would reach one (§10.1): the
+    /// step's length and the instant it ends.
+    ///
+    /// The instant is returned, rather than left to be summed, so that the
+    /// clock lands on the change itself: a sum falling a rounding short of
+    /// a series entry would hold the old rate for the whole step after it.
+    fn to_evaporation_change(&self, dt: f64) -> (f64, f64) {
+        let t = self.hydro_t;
+        match self.next_evaporation_change(t) {
+            Some(change) if change <= t + dt + 1e-9 => {
+                let dt = (change - t).max(1e-9);
+                (dt, change.max(t + dt))
+            }
+            _ => (dt, t + dt),
+        }
+    }
+
+    /// The run time after `t` at which potential evaporation next changes
+    /// (§10.1): midnight for the daily sources, the next entry of a series
+    /// holding a different rate, and a month boundary where the month's
+    /// average or adjustment moves the rate. `None` where nothing ahead
+    /// changes it.
+    fn next_evaporation_change(&self, t: f64) -> Option<f64> {
+        use crate::model::EvaporationSource;
+        let day = ((self.start_epoch + t) / 86_400.0).floor() as i64;
+        let at_midnight = |day: i64| day as f64 * 86_400.0 - self.start_epoch;
+        let entry = match &self.net.climate.evaporation {
+            EvaporationSource::Temperature | EvaporationSource::File { .. } => {
+                return Some(at_midnight(day + 1));
+            }
+            EvaporationSource::Series(si) => {
+                next_series_change(&self.net, self.start_epoch, *si, t)
+            }
+            EvaporationSource::Constant(_) | EvaporationSource::Monthly(_) => None,
+        };
+        let date = civil_from_days(day);
+        let next_month = date.month % 12 + 1;
+        let month_start = crate::model::options::Date {
+            year: date.year + i32::from(next_month == 1),
+            month: next_month,
+            day: 1,
+        };
+        let month_change = (self.evaporation_rate_at(date.month, t)
+            != self.evaporation_rate_at(next_month, t))
+        .then(|| at_midnight(days_from_civil(month_start)));
+        match (entry, month_change) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether run time `t` lies inside an event window; with no events
@@ -4973,22 +5039,38 @@ fn series_step_value(net: &Network, start_epoch: f64, si: usize, t: f64) -> f64 
     let TimeSeriesSource::Points(points) = &net.timeseries[si].source else {
         return 0.0;
     };
-    let at = |st: &SeriesTime| -> f64 {
-        match st {
-            SeriesTime::Elapsed(s) => *s,
-            SeriesTime::Absolute { date, seconds } => {
-                days_from_civil(*date) as f64 * 86_400.0 + seconds - start_epoch
-            }
-        }
-    };
     let mut v = 0.0;
     for pt in points {
-        if at(&pt.time) > t {
+        if series_instant(&pt.time, start_epoch) > t {
             break;
         }
         v = pt.value;
     }
     v
+}
+
+/// The first entry after run time `t` whose value differs from the one
+/// [`series_step_value`] holds at `t`.
+fn next_series_change(net: &Network, start_epoch: f64, si: usize, t: f64) -> Option<f64> {
+    let TimeSeriesSource::Points(points) = &net.timeseries[si].source else {
+        return None;
+    };
+    let held = series_step_value(net, start_epoch, si, t);
+    points
+        .iter()
+        .map(|pt| (series_instant(&pt.time, start_epoch), pt.value))
+        .find(|&(at, value)| at > t && value != held)
+        .map(|(at, _)| at)
+}
+
+/// The run time of a series entry.
+fn series_instant(time: &SeriesTime, start_epoch: f64) -> f64 {
+    match time {
+        SeriesTime::Elapsed(s) => *s,
+        SeriesTime::Absolute { date, seconds } => {
+            days_from_civil(*date) as f64 * 86_400.0 + seconds - start_epoch
+        }
+    }
 }
 
 /// A raw series value at run time `t`, warning-free: ends held for the
