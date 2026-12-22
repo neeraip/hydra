@@ -476,8 +476,11 @@ mod tests {
     }
 
     fn results_of(input: &str, auxiliaries: Auxiliaries<'_>) -> (Simulation, Vec<u8>) {
-        let (mut sim, _, _) =
-            open_with_auxiliaries(input, auxiliaries).unwrap_or_else(|e| panic!("opens: {e}"));
+        run_to_results(open_with_auxiliaries(input, auxiliaries))
+    }
+
+    fn run_to_results(opened: Result<Opened, OpenError>) -> (Simulation, Vec<u8>) {
+        let (mut sim, _, _) = opened.unwrap_or_else(|e| panic!("opens: {e}"));
         sim.run();
         let mut out = Vec::new();
         write_out(&sim, &mut out).expect("writes");
@@ -562,5 +565,57 @@ mod tests {
         );
         assert!(it_rained(&inline));
         assert!(want == got, "the external mesh changed the results");
+    }
+
+    /// The older openers are shorthands: each passes on every record it is
+    /// given, so it gives the results of the opener they all share.
+    #[test]
+    fn the_shorthand_openers_pass_on_what_they_are_given() {
+        let model = meshed_model(MESH);
+        let (sim, want) = results_of(
+            &model,
+            Auxiliaries {
+                climate_records: climate(),
+                rain_files: rain(),
+                ..Auxiliaries::default()
+            },
+        );
+        assert!(it_rained(&sim));
+        let (_, got) = run_to_results(open_with_rain_records(&model, climate(), rain()));
+        assert!(want == got, "open_with_rain_records dropped a record");
+
+        let saving = format!("{model}[FILES]\nSAVE RAINFALL rain.rff\n");
+        let (saved, _) = run_to_results(open_with_rain_records(&saving, climate(), rain()));
+        let mut cache = Vec::new();
+        assert!(write_rain(&saved, &mut cache).expect("writes"));
+        let using = format!("{model}[FILES]\nUSE RAINFALL rain.rff\n");
+        let (sim, want) = results_of(
+            &using,
+            Auxiliaries {
+                climate_records: climate(),
+                rain_interface: Some(&cache),
+                ..Auxiliaries::default()
+            },
+        );
+        assert!(it_rained(&sim));
+        let (_, got) = run_to_results(open_with_rain_interface(&using, climate(), &cache));
+        assert!(want == got, "open_with_rain_interface dropped a record");
+
+        // The mesh opener supplies nothing else, so its model declares no
+        // other file.
+        let mesh_only = |rest: &str| {
+            meshed_model(rest)
+                .replace("FILE rain.dat STA1 MM", "TIMESERIES T")
+                .replace("[TEMPERATURE]\nFILE clim.dat\n", "")
+                .replace(
+                    "[EVAPORATION]\nTEMPERATURE\n",
+                    "[TIMESERIES]\nT 0:00 20\nT 5:00 0\n",
+                )
+        };
+        let (_, want) = results_of(&mesh_only(MESH), Auxiliaries::default());
+        let (sim, got) = run_to_results(open_with_overland_mesh(&mesh_only(MESH_ELSEWHERE), MESH));
+        assert!(it_rained(&sim));
+        assert!(sim.network().overland.is_some(), "the mesh is in the run");
+        assert!(want == got, "open_with_overland_mesh changed the results");
     }
 }
