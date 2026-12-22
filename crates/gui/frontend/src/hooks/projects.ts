@@ -48,6 +48,8 @@ export function useModelUnitSystem(
   return system;
 }
 
+/** `"stale"` has results, and its model has changed since the run that
+ * produced them. */
 export type ProjectState =
   | "draft"
   | "ready"
@@ -55,6 +57,48 @@ export type ProjectState =
   | "running"
   | "failed"
   | "stale";
+
+/**
+ * Whether a target in this state has results on disk.
+ *
+ * `"stale"` counts: it means the model has changed since the run, not that
+ * the results went away. They can still be opened, reported on and cleared.
+ *
+ * Takes a string because scenarios carry the same words without the union.
+ */
+export function hasResults(state: string | null | undefined): boolean {
+  return state === "simulated" || state === "stale";
+}
+
+/**
+ * Whether a target's results describe an older version of its model.
+ *
+ * Two sources, because neither covers the other. The record says `"stale"`
+ * when the saved model differs from the one that was run, which survives a
+ * restart but is only as fresh as the last listing. The session's own marker
+ * is immediate, and forgotten on exit.
+ */
+export function resultsOutOfDate(
+  editedThisSession: boolean,
+  state: string | null | undefined,
+): boolean {
+  return editedThisSession || state === "stale";
+}
+
+/**
+ * The recorded state of the open target: the scenario's, or the project's
+ * own when the base model is open (`scenarioId === null`).
+ *
+ * `null` while the record has not loaded.
+ */
+export function targetState(
+  project: Pick<Project, "state"> | null | undefined,
+  scenarios: readonly { id: string; state: string }[],
+  scenarioId: string | null,
+): string | null {
+  if (scenarioId === null) return project?.state ?? null;
+  return scenarios.find((s) => s.id === scenarioId)?.state ?? null;
+}
 
 export type ProjectInsights = {
   minPressure: number;
