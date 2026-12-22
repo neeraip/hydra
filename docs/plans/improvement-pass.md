@@ -1,7 +1,8 @@
 # Improvement pass: ranked backlog
 
-**State (2026-12-22):** the survey is done and nothing has been changed yet.
-Every item below waits for the owner's approval.
+**State (2026-12-22):** the owner approved the top 15, decisions D1 and D2 as
+recommended, and the fixture correction in item 8. Implementation has started on
+the branches listed under "Planned branches". Items 16 to 39 are not approved.
 
 **Surveyed at:** `c2de029d` (library 17.0.2, GUI 4.0.1).
 
@@ -38,21 +39,21 @@ on them.
 
 | # | Items | What is wrong | Size | Evidence | Changes | State |
 |---|---|---|---|---|---|---|
-| 1 | wds1 | Demand Reliability reports the wrong delivered volume in every unit except CFS | S | R | report | proposed |
-| 2 | surface2 | An output path that names the input overwrites the model, and exits 0 | S | R | refuses | proposed |
-| 3 | interop2, interop3 | Saving a SWMM model drops settings and corrupts others, more on each save | S | R | export | proposed |
-| 4 | interop4, interop5 | Saving an EPANET model rounds to four decimals, and can write a file Hydra cannot open | M | R | export | proposed |
-| 5 | gui1 | Two rain gages with same-named files in different folders share one record | M | R | bundle | proposed |
-| 6 | gui3, gui4 | Out-of-date results are shown as current | M | R, C | bundle | proposed |
-| 7 | wds4 | A lower-priority rule can override a higher-priority one | S | R | numbers | proposed |
-| 8 | uds1, uds11 | Groundwater creates water from bad parameters, and takes more from a node than it holds | M | R | numbers, SDK, refuses | proposed |
-| 9 | uds2, uds4 | Runoff is lost at 0% or 100% impervious; storage does not evaporate without subcatchments | S | R | numbers | proposed |
-| 10 | wds2, wds3 | Two-compartment tanks create mass; tracing from a junction or tank fades to zero | S | R | numbers | proposed |
-| 11 | surface3 | An external 2D mesh makes the model lose its climate and rain files | S | R | SDK (added) | proposed |
-| 12 | perf1, perf2, perf3, perf5 | Four linear scans dominate long or large drainage runs | S | R | - | proposed |
-| 13 | interop1, interop8, interop10 | Repeated sections miswire the network; stray characters panic the readers | S | R | numbers (affected files) | proposed |
-| 14 | gui2, gui9 | A model that fails to load looks empty; a run that saved nothing says "done" | S | R, C | - | proposed |
-| 15 | uds3 | Evaporation and infiltration both take the same water | M | R | numbers | needs decision D1 |
+| 1 | wds1 | Demand Reliability reports the wrong delivered volume in every unit except CFS | S | R | report | in progress |
+| 2 | surface2 | An output path that names the input overwrites the model, and exits 0 | S | R | refuses | in progress |
+| 3 | interop2, interop3 | Saving a SWMM model drops settings and corrupts others, more on each save | S | R | export | in progress |
+| 4 | interop4, interop5 | Saving an EPANET model rounds to four decimals, and can write a file Hydra cannot open | M | R | export | in progress |
+| 5 | gui1 | Two rain gages with same-named files in different folders share one record | M | R | bundle | in progress |
+| 6 | gui3, gui4 | Out-of-date results are shown as current | M | R, C | bundle | in progress |
+| 7 | wds4 | A lower-priority rule can override a higher-priority one | S | R | numbers | in progress |
+| 8 | uds1, uds11 | Groundwater creates water from bad parameters, and takes more from a node than it holds | M | R | numbers, SDK, refuses | in progress |
+| 9 | uds2, uds4 | Runoff is lost at 0% or 100% impervious; storage does not evaporate without subcatchments | S | R | numbers | in progress |
+| 10 | wds2, wds3 | Two-compartment tanks create mass; tracing from a junction or tank fades to zero | S | R | numbers | in progress |
+| 11 | surface3 | An external 2D mesh makes the model lose its climate and rain files | S | R | SDK (added) | in progress |
+| 12 | perf1, perf2, perf3, perf5 | Four linear scans dominate long or large drainage runs | S | R | - | in progress |
+| 13 | interop1, interop8, interop10 | Repeated sections miswire the network; stray characters panic the readers | S | R | numbers (affected files) | in progress |
+| 14 | gui2, gui9 | A model that fails to load looks empty; a run that saved nothing says "done" | S | R, C | - | in progress |
+| 15 | uds3 | Evaporation and infiltration both take the same water | M | R | numbers | in progress |
 
 ### 1. wds1: Demand Reliability
 
@@ -230,7 +231,7 @@ water on its own, so together they can take it twice. The test model received
 12.0 mm, infiltrated 12.0 and evaporated 2.5, for a -20.8% continuity error. LID
 storage does the same (`hydrology/lid.rs:777`, about -1.5%). This affects any
 model with evaporation. The spec says the two compete but not how they share, so
-it is blocked on D1.
+it waited for D1, now decided.
 
 ## Next in line
 
