@@ -302,6 +302,19 @@ Items that touch the same files share a branch or run one after the other.
 | `fix/reader-robustness` | interop1, interop8, interop10 | |
 | `fix/gui-silent-failures` | gui2, gui9 | |
 
+## Added during the pass
+
+- **Security advisories.** `just deny` failed on `main` for six new advisories.
+  Fixed on `fix/security-advisories` (PR #186), approved by the owner. Merge it
+  before the other branches, which fail `deny` until they have it.
+- **Later, not in this pass: replace chrono with jiff** (owner's choice). chrono
+  is unmaintained (RUSTSEC-2026-0543, ignored in `deny.toml` and
+  `.cargo/audit.toml` until then). It is used by the wds engine,
+  `hydra-interop-epanet`, the CLI and the GUI. The two library crates rely on
+  its `wasmbind` feature for the browser clock, so run `just test-wasm`.
+- `fix/uds-surface-balance` is on `origin` as `fix/uds-surface-balance-v2`,
+  because a pushed commit was amended. Ignore the older remote copy.
+
 ## Rejected
 
 Looked at and left alone. Listed so they are not found again.
