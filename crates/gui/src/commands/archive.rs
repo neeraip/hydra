@@ -473,17 +473,23 @@ impl AuxWant {
         }
     }
 
+    /// The reference resolved against the model's own directory.
+    fn written_path(&self) -> String {
+        let referenced = self.referenced.replace('\\', "/");
+        if self.model_dir.is_empty() {
+            referenced
+        } else {
+            format!("{}/{referenced}", self.model_dir)
+        }
+    }
+
     /// Whether `entry_path` sits where this want's model would look: the
     /// reference resolved against the model's own directory (the
     /// predecessor's convention), or the trailing name within that same
     /// directory. Never a bare name from elsewhere in the archive — see
     /// [`AuxWant::basename`] for the case where elsewhere is allowed.
     fn matches(&self, entry_path: &str) -> bool {
-        let joined = if self.model_dir.is_empty() {
-            self.referenced.replace('\\', "/")
-        } else {
-            format!("{}/{}", self.model_dir, self.referenced.replace('\\', "/"))
-        };
+        let joined = self.written_path();
         if self.shares_name {
             return normal_path(entry_path).eq_ignore_ascii_case(&normal_path(&joined));
         }
@@ -515,6 +521,12 @@ impl AuxWant {
     /// catchment's storm to the other. Ambiguity resolves to the model's
     /// own directory or to nothing at all.
     fn resolve<'a>(&self, entries: &'a [String]) -> Option<&'a String> {
+        // An archive can hold `Site/rain.dat` and `site/rain.dat`, so the
+        // path exactly as written wins over one that differs only in case.
+        let written = normal_path(&self.written_path());
+        if let Some(exact) = entries.iter().find(|e| normal_path(e) == written) {
+            return Some(exact);
+        }
         if let Some(strict) = entries.iter().find(|e| self.matches(e)) {
             return Some(strict);
         }
@@ -1218,6 +1230,15 @@ C1  CIRCULAR  1.0  0  0  0
                 r".\site2\rain.dat",
                 "nets/site1/rain.dat",
                 "nets/site2/rain.dat",
+            ),
+            // The archive holds both, so each reference has a file that
+            // matches it exactly.
+            (
+                "net.inp",
+                "Site/rain.dat",
+                "site/rain.dat",
+                "Site/rain.dat",
+                "site/rain.dat",
             ),
         ] {
             let model = two_gage_model(first, second);
