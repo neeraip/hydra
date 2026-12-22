@@ -122,7 +122,9 @@ contiguous**.
 ### 3.2 Demand Reliability Module
 
 **Inputs.** The persisted results file, the corresponding loaded network, and an
-optional deficit tolerance. Delivered demand is read per period from the results file;
+optional deficit tolerance. Delivered demand is read per period from the results file
+and converted from the flow unit the file itself declares (its flow-unit code, model
+spec §4.4.2);
 **required** demand is recomputed from the network's demand categories and their
 patterns at each reporting time, since the results file records what was delivered
 rather than what was asked for. Periods are read in a single streaming pass.

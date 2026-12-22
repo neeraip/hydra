@@ -664,6 +664,8 @@ Hydra briefly wrote `20013`, which inserted a network digest (§4.4.7) between t
 
 Prolog size: $884 + 36 N_n + 52 N_l + 8 N_t$ bytes.
 
+The fifteen INT4 header fields are contiguous from the start of the file, so field $k$ (0-based, in table order) occupies bytes $4k$ to $4k + 3$: the flow-unit code starts at byte 36 and the pressure-unit code at byte 40. The two codes are independent fields. The flow-unit code alone says what units the file's flows and demands are in.
+
 The two 32-byte chemical fields hold quality-mode-dependent strings. Byte-level compatibility follows EPANET's **file-driven** writer — the strings EPANET produces when running an INP model. (EPANET's toolkit API assigns a different name string for a trace analysis, `TRACE`; the file-driven strings are the compatibility target.)
 
 | `quality_mode` | Chemical-name field | Quality-units field |
@@ -737,7 +739,7 @@ $$D + p \cdot B_{\text{per}} + 4 (4 N_n + v_l N_l + j).$$
 
 Consequently a reader extracting the full time series of a **single** element must read $N_{\text{per}}$ values of 4 bytes each — one strided read per period — and must never read whole period blocks to do so. Reading the entire block per period is $O(N_{\text{per}} (N_n + N_l))$ where $O(N_{\text{per}})$ suffices, and on large networks that difference is four orders of magnitude.
 
-Metadata readers expose the prolog's scalar header fields — including the simulation duration at the fixed offset given in §4.4.2 — so that consumers never re-derive them by seeking into the header themselves.
+Metadata readers expose the prolog's scalar header fields — including the simulation duration and the flow-unit code, at the fixed offsets given in §4.4.2 — so that consumers never re-derive them by seeking into the header themselves.
 
 ## 5. Runtime Estimation Types
 
