@@ -281,7 +281,9 @@ Let $v_{\text{in}}$ = inflow volume during the sub-step, $w_{\text{in}}$ = inflo
 2. Mix inflow and transferred water into the mixing zone:
 
    $$c_m \leftarrow \frac{c_m \cdot V_m + w_{\text{in}} + c_s \cdot v_t}{V_m + v_{\text{in}} + v_t}$$
-3. Update volumes: $V_s \leftarrow \max(0,\; V_s - v_t)$, $V_m \leftarrow V_{\text{mz}} + v_t + v_{\text{net}}$.
+3. Update volumes: $V_s \leftarrow \max(0,\; V_s - v_t)$, $V_m \leftarrow \min\!\left(V_{\text{mz}},\; \max(0,\; V_m + (v_t + v_{\text{net}}))\right)$.
+
+The volume update starts from the zone's **current** volume, not from its capacity. The mixed water occupies $V_m + v_{\text{in}} + v_t$ and the outflow removes $v_{\text{out}} = v_{\text{in}} - v_{\text{net}}$ of it at $c_m$, which leaves $V_m + v_t + v_{\text{net}}$ and conserves mass. While the stagnant zone can cover the whole deficit, $v_t = -v_{\text{net}}$ and the mixing zone stays exactly full. Once the stagnant zone is empty, $v_t = 0$ and the mixing zone itself drains.
 
 **No net flow** ($v_{\text{net}} = 0$): inflow mass still mixes into the mixing zone (step 1 of filling); no volume transfer occurs.
 
