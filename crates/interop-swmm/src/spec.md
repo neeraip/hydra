@@ -1130,6 +1130,16 @@ Three properties define correctness, in ascending strength:
    reversal of an adverse-slope channel is the one that recurs, because
    §14.13.1 undoes it in the file.
 
+> **OPEN DEFECT:** a sediment-filled circular conduit breaks the first
+> property once validated. §14.7's pass raises both of its offsets by the
+> depth of the fill, raises no warning, and leaves nothing in the model to
+> say that it has. A validated model is therefore exported with the raised
+> offsets, and validating it again after re-import raises them by the fill
+> a second time, once more on every such cycle. Export cannot correct this,
+> because it cannot tell a raised offset from an authored one. A model
+> exported as parsed, before that pass, is not affected. Whether the fill
+> belongs in the stored offset at all is undecided.
+
 These are properties of the writer, so they are established against
 models rather than argued: a fixture exercising one feature at a time
 proves each in isolation, and a body of real models proves that nothing
@@ -1287,6 +1297,15 @@ all of them stated here so no consumer discovers them by comparison:
   column layout replace whatever the source used.
 - **Unrecognised sections.** §14.2 discards them at import for forward
   compatibility, so there is nothing left to write.
+
+> **OPEN DEFECT:** one piece of the model is lost as well, at import rather
+> than export. Horton and Green-Ampt each have a plain and a modified form,
+> and a parcel's `[INFILTRATION]` row may name either. The model keeps the
+> relation's family and parameters but not which form the row named, so the
+> parcel runs the modified form exactly when the `INFILTRATION` option names
+> it, and the plain form otherwise. A row that asked for the other form has
+> lost its word before export begins. Whether the model should keep it is
+> undecided.
 
 > **CORRESPONDENCE:** the predecessor's interface preserves a file's
 > comments and its own object-description comments across a save. It can,

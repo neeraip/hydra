@@ -322,7 +322,8 @@ fn is_undone_reversal(f: &ValidationDiagnostic, saved: &Network) -> bool {
         })
 }
 
-/// **Exemption 4, open defect: the fill of a sediment-filled conduit.**
+/// **Exemption 4, §14.13.2's open defect: the fill of a sediment-filled
+/// conduit.**
 /// Validation raises both offsets of a filled circular conduit by the fill
 /// depth and the model keeps no mark that it has, so saving a validated
 /// model and validating it again raises them twice. The writer cannot tell
