@@ -753,13 +753,9 @@ fn read_custom_crs_defs(app_data: &std::path::Path) -> Result<Vec<CustomCrsDef>,
 
 fn write_custom_crs_defs(app_data: &std::path::Path, defs: &[CustomCrsDef]) -> Result<(), String> {
     let path = custom_crs_path(app_data);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create dir {}: {}", parent.display(), e))?;
-    }
     let json = serde_json::to_string_pretty(defs)
         .map_err(|e| format!("cannot serialise custom CRS: {e}"))?;
-    std::fs::write(&path, json.as_bytes())
+    bundle::atomic_write(&path, json.as_bytes())
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
@@ -2908,6 +2904,30 @@ mod tests {
         assert_eq!(sm.name, "S1");
     }
     use super::*;
+
+    /// Saving replaces the file in one step instead of emptying it first, so
+    /// a crash part way through cannot lose the user's definitions. A second
+    /// link to the old file still holds the old content only if the save put
+    /// a new file in its place.
+    #[test]
+    fn saving_custom_crs_replaces_the_file_whole() {
+        let def = |epsg: &str| CustomCrsDef {
+            epsg: epsg.into(),
+            label: "Site grid".into(),
+            proj4: "+proj=longlat".into(),
+        };
+        let dir = tempfile::tempdir().expect("app data");
+        write_custom_crs_defs(dir.path(), &[def("EPSG:990001")]).expect("first save");
+        let old = dir.path().join("old.json");
+        std::fs::hard_link(custom_crs_path(dir.path()), &old).expect("link");
+
+        write_custom_crs_defs(dir.path(), &[def("EPSG:990002")]).expect("second save");
+        let now = read_custom_crs_defs(dir.path()).expect("readable");
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].epsg, "EPSG:990002");
+        let kept = std::fs::read_to_string(&old).expect("old content");
+        assert!(kept.contains("EPSG:990001"), "written in place: {kept}");
+    }
 
     // ── format_modified ───────────────────────────────────────────────────
 
