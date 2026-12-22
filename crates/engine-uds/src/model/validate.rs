@@ -639,7 +639,7 @@ fn validate_parcels(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
         }
         if let Some(gw) = &p.groundwater {
             let aq = &net.aquifers[gw.aquifer];
-            if gw.surface_elev < aq.water_table_elev {
+            if gw.surface_elev < gw.water_table_elev.unwrap_or(aq.water_table_elev) {
                 push(d, &p.id, ValidationKind::GroundBelowWaterTable);
             }
             validate_groundwater_overrides(&p.id, gw, aq, d);
@@ -2001,6 +2001,26 @@ TS1  0:10  0.0
         let found = aquifer_findings(&aquifer_model(drowned, "*  *  *  0.3"));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, "AQ1");
+    }
+
+    /// The ground is compared with the water table the parcel starts from:
+    /// its own where given, the aquifer's otherwise.
+    #[test]
+    fn ground_is_checked_against_the_water_table_the_parcel_ends_up_with() {
+        // The parcel's ground is at 95; the aquifer's bottom is at 80.
+        let refused = |aquifer_table: &'static str, overrides: &str| {
+            let mut aquifer = AQUIFER;
+            aquifer[10] = aquifer_table;
+            let (_, v) = validated(&aquifer_model(aquifer, overrides));
+            has(&v, "S1", |k| {
+                matches!(k, ValidationKind::GroundBelowWaterTable)
+            })
+        };
+        assert!(!refused("85", "*"));
+        assert!(refused("96", "*"));
+        assert!(!refused("96", "*  *  85  *"), "the override lowers it");
+        assert!(refused("85", "*  *  97  *"), "the override raises it");
+        assert!(!refused("85", "*  *  95  *"), "level with the ground");
     }
 
     #[test]

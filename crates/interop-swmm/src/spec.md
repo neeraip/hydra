@@ -241,7 +241,9 @@ parcel subscribes to it:
 A parcel's groundwater line may override the bottom elevation, the initial
 water table and the initial moisture. The last two rules then apply again to
 the values the parcel ends up with, its own where given and the aquifer's
-otherwise, and a failure is reported against the parcel.
+otherwise, and a failure is reported against the parcel. The ground-elevation
+rule reads the water table the same way: a parcel's ground is compared with
+its own water table where it gives one.
 
 > **CORRESPONDENCE:** the aquifer rules are the predecessor's own, with the
 > same strictness at each limit. Two things differ. The predecessor never
