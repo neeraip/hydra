@@ -460,6 +460,20 @@ fn open_results_stream(
     .inspect_err(|_| remove_tmp_or_warn(tmp))
 }
 
+/// What a finished run says when its 2D surface results were lost.
+fn surface_lost_warning(e: &std::io::Error) -> RunWarningDto {
+    RunWarningDto {
+        code: "surface-results".to_string(),
+        message: format!(
+            "The 2D surface results could not be saved, so this run has none to \
+             show: {e}. Its network results are complete"
+        ),
+        element_id: None,
+        // About the file, not about a moment of the simulation.
+        time: None,
+    }
+}
+
 pub(crate) fn progress_percent(simulated_seconds: f64, duration_seconds: f64) -> f64 {
     if duration_seconds > 0.0 {
         (100.0 * simulated_seconds / duration_seconds).clamp(0.0, 100.0)
@@ -577,6 +591,9 @@ where
         p.with_file_name(name)
     });
     let mut surface_streamed = false;
+    // Why this run has no surface results though its mesh asked for them.
+    // Reported as a warning: the network results are whole without them.
+    let mut surface_failure: Option<std::io::Error> = None;
     if streamed {
         if let (Some(tmp), Some(sim)) = (surface_tmp.as_ref(), es.as_uds_mut()) {
             if sim.has_overland() {
@@ -591,18 +608,13 @@ where
                             Box::new(std::io::BufWriter::new(file)),
                         ) {
                             Ok(()) => surface_streamed = true,
-                            Err(e) => tracing::warn!(
-                                path = %tmp.display(),
-                                error = %e,
-                                "could not start surface results stream"
-                            ),
+                            Err(e) => {
+                                remove_tmp_or_warn(tmp);
+                                surface_failure = Some(e);
+                            }
                         }
                     }
-                    Err(e) => tracing::warn!(
-                        path = %tmp.display(),
-                        error = %e,
-                        "could not create surface results stream"
-                    ),
+                    Err(e) => surface_failure = Some(e),
                 }
             }
         }
@@ -739,15 +751,11 @@ where
             if surface_streamed {
                 if let Err(e) = std::fs::rename(tmp, final_path) {
                     // The primary artifact is published and stands; the
-                    // surface alone is lost, loudly, with no stale file
-                    // left masquerading as this run's.
+                    // surface alone is lost, and said to be, with no stale
+                    // file left masquerading as this run's.
                     remove_tmp_or_warn(tmp);
                     let _ = std::fs::remove_file(final_path);
-                    tracing::warn!(
-                        path = %final_path.display(),
-                        error = %e,
-                        "surface results could not be published"
-                    );
+                    surface_failure = Some(e);
                 }
             } else {
                 let _ = std::fs::remove_file(final_path);
@@ -764,6 +772,10 @@ where
             WarningsSync::Write => {
                 let mut warnings = pre_run_warnings;
                 warnings.extend(collect_run_warnings(&es));
+                if let Some(e) = &surface_failure {
+                    tracing::warn!(error = %e, "surface results lost");
+                    warnings.push(surface_lost_warning(e));
+                }
                 sync_run_warnings_file(final_path, Some(&warnings));
                 // Same lifecycle as the warnings: this describes the results
                 // just published, so it is written and cleared with them.
@@ -937,29 +949,24 @@ mod tests {
         assert_eq!(p, std::path::Path::new("/a/b/results.2d.out"));
     }
 
-    /// A mesh model run through the queue's loop publishes the §14.16
-    /// sidecar beside results.out, complete and readable, with no tmp
-    /// left behind.
-    #[test]
-    fn run_sim_loops_publishes_the_surface_sidecar_for_a_mesh_model() {
-        let model = "[OPTIONS]\nFLOW_UNITS CMS\nFLOW_ROUTING DYNWAVE\n\
-                     START_DATE 01/01/2024\nSTART_TIME 00:00:00\n\
-                     END_DATE 01/01/2024\nEND_TIME 00:10:00\nREPORT_STEP 00:05:00\n\
-                     [2D_VERTICES]\n0 0 10.0\n1 0 10.2\n1 1 10.4\n0 1 10.6\n\
-                     [2D_TRIANGLES]\n0 1 2 0.02 0.05\n0 2 3 0.03 0.05\n\
-                     [2D_VERTEX_NODE_MAP]\n0 J1\n\
-                     [JUNCTIONS]\nJ1 9 4 0 0 0\n[OUTFALLS]\nO1 8 FREE\n\
-                     [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n\
-                     [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n\
-                     [REPORT]\nNODES ALL\nLINKS ALL\n";
-        let (sim, _diags, _findings) = hydra::swmm::session::open(model).expect("open mesh model");
-        assert!(sim.has_overland(), "the model must carry a mesh");
+    const MESH_MODEL: &str = "[OPTIONS]\nFLOW_UNITS CMS\nFLOW_ROUTING DYNWAVE\n\
+        START_DATE 01/01/2024\nSTART_TIME 00:00:00\n\
+        END_DATE 01/01/2024\nEND_TIME 00:10:00\nREPORT_STEP 00:05:00\n\
+        [2D_VERTICES]\n0 0 10.0\n1 0 10.2\n1 1 10.4\n0 1 10.6\n\
+        [2D_TRIANGLES]\n0 1 2 0.02 0.05\n0 2 3 0.03 0.05\n\
+        [2D_VERTEX_NODE_MAP]\n0 J1\n\
+        [JUNCTIONS]\nJ1 9 4 0 0 0\n[OUTFALLS]\nO1 8 FREE\n\
+        [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n\
+        [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n\
+        [REPORT]\nNODES ALL\nLINKS ALL\n";
 
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("results.out");
+    fn run_mesh_model(out: &std::path::Path) -> Option<RunLoopError> {
+        let (sim, _diags, _findings) =
+            hydra::swmm::session::open(MESH_MODEL).expect("open mesh model");
+        assert!(sim.has_overland(), "the model must carry a mesh");
         let (_es, err, _wall, _steps) = run_sim_loops(
             hydra::engines::EngineSession::from_uds(sim),
-            Some(out.clone()),
+            Some(out.to_path_buf()),
             RunContext {
                 duration_seconds: 600.0,
                 network_digest: None,
@@ -968,6 +975,17 @@ mod tests {
             |_, _, _, _, _| {},
             || false,
         );
+        err
+    }
+
+    /// A mesh model run through the queue's loop publishes the §14.16
+    /// sidecar beside results.out, complete and readable, with no tmp
+    /// left behind.
+    #[test]
+    fn run_sim_loops_publishes_the_surface_sidecar_for_a_mesh_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        let err = run_mesh_model(&out);
         assert!(err.is_none(), "mesh run must succeed: {err:?}");
         assert!(out.exists(), "results.out published");
         let sidecar = surface_results_path(&out);
@@ -984,6 +1002,42 @@ mod tests {
         assert_eq!(r.cells.len(), 2);
         assert_eq!(r.verts.len(), 4);
         assert!(r.periods > 0, "records written");
+        let warnings = read_run_warnings_file(&out).unwrap();
+        assert!(
+            warnings.iter().all(|w| w.code != "surface-results"),
+            "{warnings:?}"
+        );
+    }
+
+    /// The network results stand when the 2D file alone is lost, and the
+    /// run says so. In silence, the canvas looks as if the model had no
+    /// water on its surface.
+    #[test]
+    fn a_run_that_cannot_save_its_surface_finishes_with_a_warning() {
+        // A directory where the file belongs: once where it is written,
+        // once where it is published.
+        for blocked in ["results.2d.out.tmp", "results.2d.out"] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("results.out");
+            std::fs::create_dir(dir.path().join(blocked)).unwrap();
+
+            let err = run_mesh_model(&out);
+            assert!(err.is_none(), "{blocked}: the run is done: {err:?}");
+            assert!(out.is_file(), "{blocked}: results.out published");
+            let warnings = read_run_warnings_file(&out).unwrap();
+            let lost: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.code == "surface-results")
+                .collect();
+            assert_eq!(lost.len(), 1, "{blocked}: {warnings:?}");
+            assert!(
+                lost[0]
+                    .message
+                    .starts_with("The 2D surface results could not be saved"),
+                "{}",
+                lost[0].message
+            );
+        }
     }
 
     /// A published run that wrote no surface clears a stale sidecar: a
