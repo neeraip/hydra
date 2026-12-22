@@ -434,6 +434,32 @@ fn remove_tmp_or_warn(tmp: &std::path::Path) {
     }
 }
 
+/// Create the stream a run's results are written to, with its directory,
+/// and attach it to the session. A stream the engine could not start is
+/// removed again.
+fn open_results_stream(
+    es: &mut hydra::engines::EngineSession,
+    tmp: &std::path::Path,
+) -> std::io::Result<()> {
+    if let Some(parent) = tmp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(tmp)?;
+    // The queue checkpoints a run it may pause, so the engine keeps what
+    // one carries (§12.3).
+    //
+    // Buffered, as every CLI sink is: the results stream writes one scalar
+    // at a time, so an unbuffered file costs a syscall per value. Both
+    // streams are flushed by `finish_results` before the file is promoted.
+    es.begin_results(
+        Box::new(std::io::BufWriter::new(file)),
+        hydra::engines::MayCheckpoint::Yes,
+        "",
+        "",
+    )
+    .inspect_err(|_| remove_tmp_or_warn(tmp))
+}
+
 pub(crate) fn progress_percent(simulated_seconds: f64, duration_seconds: f64) -> f64 {
     if duration_seconds > 0.0 {
         (100.0 * simulated_seconds / duration_seconds).clamp(0.0, 100.0)
@@ -452,6 +478,11 @@ pub(crate) fn progress_percent(simulated_seconds: f64, duration_seconds: f64) ->
 /// `load_result_meta`, the period/analytics commands) can never observe a
 /// truncated in-progress or failed file, and a previous successful
 /// `results.out` survives a failed or cancelled re-run.
+///
+/// When `out_path` is `Some` and the stream cannot be opened, the run fails
+/// with the reason before simulating anything. `None` asks for no results,
+/// and runs without them.
+///
 /// Returns `(sim, Some(error))` on failure and `(sim, None)` on success.
 ///
 /// Designed to be called inside `tauri::async_runtime::spawn_blocking`.
@@ -513,48 +544,24 @@ where
         name.push(".tmp");
         p.with_file_name(name)
     });
+    // A caller that named an output path asked for results. When they
+    // cannot be saved the run fails here, before simulating: carried on, it
+    // would finish as done while the previous run's results were served as
+    // if they were this one's.
+    let mut open_failure: Option<String> = None;
     let mut streamed = false;
     if let Some(p) = tmp_path.as_ref() {
-        if let Some(parent) = p.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                tracing::warn!(
-                    path = %parent.display(),
-                    error = %e,
-                    "could not create results directory; run will not be persisted"
-                );
-            }
-        }
-        match std::fs::File::create(p) {
-            // The queue checkpoints a run it may pause, so the engine
-            // keeps what one carries (§12.3).
-            //
-            // Buffered, as every CLI sink is: the results stream writes
-            // one scalar at a time, so an unbuffered file costs a
-            // syscall per value. Both streams are flushed by
-            // `finish_results` before the file is promoted.
-            Ok(file) => {
-                match es.begin_results(
-                    Box::new(std::io::BufWriter::new(file)),
-                    hydra::engines::MayCheckpoint::Yes,
-                    "",
-                    "",
-                ) {
-                    Ok(()) => streamed = true,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %p.display(),
-                            error = %e,
-                            "could not start results stream; run will not be persisted"
-                        );
-                    }
-                }
-            }
+        match open_results_stream(&mut es, p) {
+            Ok(()) => streamed = true,
             Err(e) => {
                 tracing::warn!(
                     path = %p.display(),
                     error = %e,
-                    "could not create results stream; run will not be persisted"
+                    "could not open results stream; run not started"
                 );
+                open_failure = Some(format!(
+                    "The simulation did not start because its results cannot be saved: {e}"
+                ));
             }
         }
     }
@@ -621,7 +628,13 @@ where
     };
 
     let mut phase = to_code(es.phase());
-    emit(phase, 0.0, false, false, None);
+    match open_failure {
+        Some(msg) => {
+            emit(phase, 0.0, false, true, Some(msg.clone()));
+            run_err = Some(RunLoopError::Failed(msg));
+        }
+        None => emit(phase, 0.0, false, false, None),
+    }
 
     while run_err.is_none() {
         if should_cancel() {
@@ -1073,6 +1086,130 @@ mod tests {
         assert!(!dir.path().join("results.out.tmp").exists());
     }
 
+    // ── a run whose results cannot be opened ──────────────────────────────
+
+    /// What a refused run left behind: its failure, the emitted events as
+    /// `(done, failed, message)`, and the number of steps simulated.
+    struct Refused {
+        err: Option<RunLoopError>,
+        events: Vec<(bool, bool, Option<String>)>,
+        steps: u32,
+    }
+
+    fn run_refused(es: hydra::engines::EngineSession, out: &std::path::Path) -> Refused {
+        let events = std::sync::Mutex::new(Vec::new());
+        let (_es, err, _wall, steps) = run_sim_loops(
+            es,
+            Some(out.to_path_buf()),
+            RunContext {
+                duration_seconds: 0.0,
+                network_digest: Some(0),
+                pre_run_warnings: Vec::new(),
+            },
+            |_, _, done, failed, msg| events.lock().unwrap().push((done, failed, msg)),
+            || false,
+        );
+        Refused {
+            err,
+            events: events.into_inner().unwrap(),
+            steps,
+        }
+    }
+
+    /// The run is failed, once, with the reason, before a step is taken.
+    fn assert_refused(run: Refused) {
+        let Some(RunLoopError::Failed(msg)) = run.err else {
+            panic!(
+                "a run that cannot save its results must fail, got {:?}",
+                run.err
+            );
+        };
+        let reason = msg
+            .strip_prefix("The simulation did not start because its results cannot be saved: ")
+            .unwrap_or_else(|| panic!("unexpected message: {msg}"));
+        assert!(!reason.is_empty(), "the reason must be given: {msg}");
+        assert_eq!(run.steps, 0, "nothing is simulated");
+        assert_eq!(run.events, vec![(false, true, Some(msg))]);
+    }
+
+    /// The defect: the run went on to the end, reported done, and the
+    /// previous run's results were served as if they were this one's.
+    #[test]
+    fn run_sim_loops_fails_when_the_results_file_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        std::fs::write(&out, b"previous successful run").unwrap();
+        sync_run_warnings_file(&out, Some(&[]));
+        // A directory in the stream's place makes the create fail anywhere.
+        std::fs::create_dir(dir.path().join("results.out.tmp")).unwrap();
+
+        assert_refused(run_refused(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            &out,
+        ));
+        // The previous run still stands, with the warnings that describe it.
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous successful run");
+        assert_eq!(Some(vec![]), read_run_diagnostics(&out).unwrap());
+    }
+
+    #[test]
+    fn run_sim_loops_fails_when_the_results_directory_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("results"), b"a file, not a directory").unwrap();
+        let out = dir.path().join("results").join("results.out");
+        assert_refused(run_refused(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            &out,
+        ));
+    }
+
+    /// The file opens but the engine cannot start writing to it. A pipe in
+    /// the stream's place does that: it opens for writing, and the engine's
+    /// first question, where it is in the file, is refused.
+    #[cfg(unix)]
+    #[test]
+    fn run_sim_loops_fails_when_the_results_stream_cannot_start() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        let tmp = dir.path().join("results.out.tmp");
+        std::fs::write(&out, b"previous successful run").unwrap();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        std::os::unix::fs::symlink(format!("/dev/fd/{}", writer.as_raw_fd()), &tmp).unwrap();
+        assert!(
+            std::fs::File::create(&tmp).is_ok(),
+            "the fixture must open, or this tests the case above again"
+        );
+
+        assert_refused(run_refused(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            &out,
+        ));
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous successful run");
+        assert!(
+            std::fs::symlink_metadata(&tmp).is_err(),
+            "the stream that never started is removed"
+        );
+    }
+
+    /// Asking for no results is not a failure to save them.
+    #[test]
+    fn run_sim_loops_without_an_output_path_still_succeeds() {
+        let (_es, err, _wall, steps) = run_sim_loops(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            None,
+            RunContext {
+                duration_seconds: 0.0,
+                network_digest: None,
+                pre_run_warnings: Vec::new(),
+            },
+            |_, _, _, _, _| {},
+            || false,
+        );
+        assert!(err.is_none(), "{err:?}");
+        assert!(steps > 0);
+    }
+
     // ── progress_percent ──────────────────────────────────────────────────
 
     #[test]
@@ -1353,8 +1490,8 @@ Duration  0
             warnings_sync_after_run(None, true, false),
             WarningsSync::Write
         );
-        // Success without a stream (results dir unavailable): nothing was
-        // published, so the previous pairing is left alone.
+        // Success without a stream: nothing was published, so the previous
+        // pairing is left alone.
         assert_eq!(
             warnings_sync_after_run(None, false, true),
             WarningsSync::Keep
