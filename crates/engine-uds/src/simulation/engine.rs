@@ -20,7 +20,8 @@ use crate::hydrology::runoff::{Surface, SurfaceRefusal};
 use crate::hydrology::snow::SnowClimate;
 use crate::model::validate::{validate, ValidationDiagnostic};
 use crate::model::{
-    InflowKind, Network, OutfallStage, PatternKind, SeriesTime, TimeSeriesSource, VertexKind,
+    InflowKind, Network, OutfallStage, PatternKind, SeriesTime, TimeSeriesPoint, TimeSeriesSource,
+    VertexKind,
 };
 
 /// Truncation threshold for assembled lateral inflows (m³/s) — the
@@ -4465,7 +4466,7 @@ impl Simulation {
             return 0.0;
         }
         // Linear interpolation between bracketing points.
-        for w in points.windows(2) {
+        for w in points[bracket_start(points, x, at)..].windows(2) {
             let (t0, t1) = (at(&w[0].time), at(&w[1].time));
             if x <= t1 {
                 if t1 <= t0 {
@@ -4991,6 +4992,29 @@ fn series_step_value(net: &Network, start_epoch: f64, si: usize, t: f64) -> f64 
     v
 }
 
+/// Where the search for the segment holding `x` may start: the index of the
+/// point before the first one at or after `x`, zero when there is none.
+///
+/// Both series lookups scan forward from here and stop at the first segment
+/// ending at or after `x`. Starting at the first point instead costs one
+/// step per elapsed point on every call, which makes a run quadratic in its
+/// own length.
+///
+/// Bisection needs the instants in order. Validation refuses a series whose
+/// declared times do not increase, but it compares an elapsed time and a
+/// date as written, not on one clock. A series that opens with elapsed times
+/// and goes on with dates may therefore step backwards here, so it keeps the
+/// full scan.
+fn bracket_start(points: &[TimeSeriesPoint], x: f64, at: impl Fn(&SeriesTime) -> f64) -> usize {
+    let dated = |p: &TimeSeriesPoint| matches!(p.time, SeriesTime::Absolute { .. });
+    if points.first().map(dated) != points.last().map(dated) {
+        return 0;
+    }
+    points
+        .partition_point(|p| at(&p.time) < x)
+        .saturating_sub(1)
+}
+
 /// A raw series value at run time `t`, warning-free: ends held for the
 /// §9.1 rule-driven contract, zero beyond the range for §8.2 external
 /// accumulation (§10.1).
@@ -5020,7 +5044,7 @@ fn series_value_pure(net: &Network, start_epoch: f64, si: usize, t: f64, hold_en
             0.0
         };
     }
-    for w in points.windows(2) {
+    for w in points[bracket_start(points, x, at)..].windows(2) {
         let (t0, t1) = (at(&w[0].time), at(&w[1].time));
         if x <= t1 {
             if t1 <= t0 {
@@ -5344,5 +5368,131 @@ mod adopted_constant_tests {
     fn the_default_air_temperature_is_seventy_fahrenheit() {
         let back_to_f = DEFAULT_AIR_TEMPERATURE_C * 9.0 / 5.0 + 32.0;
         assert!((back_to_f - 70.0).abs() < 1e-12, "{back_to_f} °F");
+    }
+}
+
+#[cfg(test)]
+mod series_lookup_tests {
+    use super::{bracket_start, series_value_pure, Simulation};
+    use crate::model::{SeriesTime, TimeSeriesPoint};
+
+    /// A one-pipe model starting 06/01/2024 whose series `S` holds `rows`.
+    fn sim(rows: &[&str]) -> Simulation {
+        let series: String = rows.iter().map(|r| format!("S  {r}\n")).collect();
+        let inp = format!(
+            "[OPTIONS]\nFLOW_UNITS CMS\nSTART_DATE 06/01/2024\nSTART_TIME 00:00\n\
+             END_DATE 06/02/2024\nEND_TIME 00:00\n\
+             [JUNCTIONS]\nJ1 100 3\n[OUTFALLS]\nO1 99 FREE\n\
+             [CONDUITS]\nC1 J1 O1 200 0.013 0 0\n\
+             [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n\
+             [INFLOWS]\nJ1 FLOW S FLOW 1 1 0\n[TIMESERIES]\n{series}"
+        );
+        crate::dialect::session::open(&inp).expect("open").0
+    }
+
+    /// Both lookups at `hours`: the session's own falling to zero and then
+    /// holding its ends, followed by the same pair for the rules' one.
+    fn both(sim: &mut Simulation, hours: f64) -> [f64; 4] {
+        let t = hours * 3600.0;
+        [
+            sim.series_value(0, t, false),
+            sim.series_value(0, t, true),
+            series_value_pure(&sim.net, sim.start_epoch, 0, t, false),
+            series_value_pure(&sim.net, sim.start_epoch, 0, t, true),
+        ]
+    }
+
+    /// Every bracket, every exact point time, and both ends, for elapsed
+    /// and for dated times. The two lookups differ at the ends on purpose:
+    /// the first includes its end instants, the second does not.
+    #[test]
+    fn a_series_reads_the_same_at_between_and_beyond_its_points() {
+        let elapsed = ["1:00 10", "2:00 20", "4:00 80", "5:00 40"];
+        let dated = [
+            "06/01/2024 1:00 10",
+            "06/01/2024 2:00 20",
+            "06/01/2024 4:00 80",
+            "06/01/2024 5:00 40",
+        ];
+        for rows in [elapsed, dated] {
+            let mut s = sim(&rows);
+            for (hours, want) in [
+                (0.5, [0.0, 10.0, 0.0, 10.0]),
+                (1.0, [10.0, 10.0, 0.0, 10.0]),
+                (1.5, [15.0; 4]),
+                (2.0, [20.0; 4]),
+                (2.5, [35.0; 4]),
+                (3.0, [50.0; 4]),
+                (4.0, [80.0; 4]),
+                (4.5, [60.0; 4]),
+                (5.0, [40.0, 40.0, 0.0, 40.0]),
+                (5.5, [0.0, 40.0, 0.0, 40.0]),
+            ] {
+                assert_eq!(want, both(&mut s, hours), "{rows:?} at {hours} h");
+            }
+        }
+    }
+
+    /// A series of one point has no segment to search. Its own instant is
+    /// inside the span, so the lookup does reach the search.
+    #[test]
+    fn a_single_point_answers_at_its_own_instant() {
+        let mut s = sim(&["1:00 7"]);
+        assert_eq!([0.0, 7.0, 0.0, 7.0], both(&mut s, 0.5));
+        assert_eq!([7.0, 7.0, 0.0, 7.0], both(&mut s, 1.0));
+        assert_eq!([0.0, 7.0, 0.0, 7.0], both(&mut s, 1.5));
+    }
+
+    /// Elapsed times followed by dates pass validation even when the dates
+    /// fall before the elapsed ones, because the two are compared as
+    /// written. The first segment ending at or after the instant answers,
+    /// wherever it sits, as it did when every lookup scanned.
+    #[test]
+    fn a_series_that_steps_backwards_still_uses_its_first_segment() {
+        // On the run's clock: 0 h, 4 h, -24 h, 1 h, 2 h, 24 h.
+        let mut s = sim(&[
+            "0:00 0",
+            "4:00 40",
+            "05/31/2024 0:00 500",
+            "06/01/2024 1:00 600",
+            "06/01/2024 2:00 700",
+            "06/02/2024 0:00 800",
+        ]);
+        assert_eq!([30.0; 4], both(&mut s, 3.0));
+        assert_eq!([15.0; 4], both(&mut s, 1.5));
+    }
+
+    /// The start index is the point before the first one at or after the
+    /// instant. Of equal instants the first counts, so the segment that
+    /// reaches them is the one that answers.
+    #[test]
+    fn the_search_starts_one_point_before_the_first_at_or_after() {
+        let at = |t: &SeriesTime| match t {
+            SeriesTime::Elapsed(s) => *s,
+            SeriesTime::Absolute { seconds, .. } => *seconds,
+        };
+        let points = |times: &[f64]| -> Vec<TimeSeriesPoint> {
+            times
+                .iter()
+                .map(|&s| TimeSeriesPoint {
+                    time: SeriesTime::Elapsed(s),
+                    value: 0.0,
+                })
+                .collect()
+        };
+        let p = points(&[1.0, 2.0, 2.0, 2.0, 3.0]);
+        for (x, want) in [
+            (0.5, 0),
+            (1.0, 0),
+            (1.5, 0),
+            (2.0, 0),
+            (2.5, 3),
+            (3.0, 3),
+            (3.5, 4),
+        ] {
+            assert_eq!(want, bracket_start(&p, x, at), "x = {x}");
+        }
+        assert_eq!(0, bracket_start(&points(&[1.0]), 1.0, at));
+        assert_eq!(0, bracket_start(&[], 1.0, at));
     }
 }
