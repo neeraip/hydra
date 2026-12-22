@@ -86,7 +86,10 @@ pub(crate) fn normal_path(path: &str) -> String {
 /// one but mean a different file.
 ///
 /// The names are compared without case, because a bundle is portable and
-/// `Rain.dat` and `rain.dat` are one file on Windows and macOS.
+/// `Rain.dat` and `rain.dat` are one file on Windows and macOS. The paths are
+/// compared with case. `Data/rain.dat` and `data/rain.dat` may be one file or
+/// two, depending on the disk the model came from, and calling them one could
+/// run a gage on the wrong record.
 fn sharing_a_name<'a>(referenced: &str, run_files: &'a [String]) -> Vec<&'a str> {
     let base = aux_basename(referenced).to_lowercase();
     let path = normal_path(referenced);
@@ -172,9 +175,9 @@ pub(crate) fn stored_file(
     }
     let base = aux_basename(referenced);
     Err(format!(
-        "this project's model reads different files that are all called \
-         {base:?}: {}. The project was made by an older version of Hydra, \
-         which kept only one of them, so the run could use the wrong data. \
+        "this project's model names more than one file called {base:?}: {}. \
+         The project was made by an older version of Hydra, which may have \
+         kept only one of them, so the run could use the wrong data. \
          Import the model again as a new project to keep them all",
         quoted_list(std::iter::once(referenced).chain(others))
     ))
@@ -192,74 +195,40 @@ fn quoted_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     quoted.join(", ")
 }
 
-/// Which reference a file the user picked belongs to. `gathered_names` are
-/// the stored names of the files already in hand.
+/// Whether a file the user picked for `reference` can be attached to it.
 ///
-/// The file name settles it unless several references share that name. Then
-/// the folders do: the reference agreeing with the most of the picked path,
-/// counted back from the file name. When that is a tie, a bare name still
-/// waiting for its file takes it, since the model says nothing about its
-/// folder. Otherwise nothing says which one was meant, and storing a record
-/// under the wrong gage is worse than asking.
-pub(crate) fn reference_for_picked(
+/// The model must name the reference and a run must read it. The picked file
+/// must have the same file name, compared without case: any other is
+/// probably the wrong file. Its folder is not checked, because the user has
+/// already said which reference it is for.
+pub(crate) fn check_attachable(
+    reference: &str,
     picked: &str,
     network: &hydra::uds::model::Network,
-    gathered_names: &[String],
-) -> Result<String, String> {
-    let base = aux_basename(picked);
-    let mut named = uds_sidecar_refs(network);
-    named.retain(|s| aux_basename(&s.file).eq_ignore_ascii_case(base));
-    let Some(first) = named.iter().find(|s| s.supported) else {
-        return Err(match named.first() {
-            Some(unsupported) => format!(
-                "{} is declared by the model, but this format is not served yet, so \
-                 attaching it would change nothing",
-                unsupported.label
-            ),
-            None => format!(
-                "the model does not reference a file named {base:?}. Check the \
-                 model's [RAINGAGES] and climate declarations for the expected name"
-            ),
-        });
+) -> Result<(), String> {
+    let Some(source) = uds_sidecar_refs(network)
+        .into_iter()
+        .find(|s| s.file == reference)
+    else {
+        return Err(format!(
+            "the model does not reference a file named {reference:?}"
+        ));
     };
-    let run_files = uds_run_files(network);
-    if !shares_a_name(&first.file, &run_files) {
-        return Ok(first.file.clone());
+    if !source.supported {
+        return Err(format!(
+            "{} is declared by the model, but this format is not served yet, so \
+             attaching it would change nothing",
+            source.label
+        ));
     }
-
-    let picked_path = normal_path(picked);
-    let agreement = |file: &str| {
-        normal_path(file)
-            .rsplit('/')
-            .zip(picked_path.rsplit('/'))
-            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-            .count()
-    };
-    let mut candidates: Vec<&str> = Vec::new();
-    for source in named.iter().filter(|s| s.supported) {
-        let path = normal_path(&source.file);
-        if !candidates.iter().any(|c| normal_path(c) == path) {
-            candidates.push(&source.file);
-        }
+    let (wanted, base) = (aux_basename(reference), aux_basename(picked));
+    if !wanted.eq_ignore_ascii_case(base) {
+        return Err(format!(
+            "the model reads {wanted:?} here, and the file you picked is named \
+             {base:?}. Pick the file named {wanted:?}"
+        ));
     }
-    let best = candidates.iter().map(|f| agreement(f)).max().unwrap_or(0);
-    let mut closest = candidates.clone();
-    closest.retain(|f| agreement(f) == best);
-    if closest.len() > 1 {
-        closest.retain(|f| {
-            !normal_path(f).contains('/') && !gathered_names.contains(&stored_name(f, &run_files))
-        });
-    }
-    match closest[..] {
-        [only] => Ok(only.to_string()),
-        _ => Err(format!(
-            "the model reads several files called {base:?}: {}. Hydra tells \
-             them apart by folder, and this file's folder does not match just \
-             one of them. Put the file in a folder named as in the model, then \
-             locate it again",
-            quoted_list(candidates)
-        )),
-    }
+    Ok(())
 }
 
 /// External files a drainage model references, deduplicated in reference
@@ -527,6 +496,19 @@ O2  97  FREE
         assert!(err.contains("site1/rain.dat"), "{err}");
     }
 
+    /// Paths that differ only in case may be one file or two, so an older
+    /// bundle may have lost nothing. The refusal must not claim it did.
+    #[test]
+    fn a_refused_bundle_is_not_told_it_lost_a_file_for_certain() {
+        let aux = folder_of(&[("rain.dat", HEAVY)]);
+        let model = two_gage_model("Data/rain.dat", "data/rain.dat");
+        let Err(err) = super::super::run_queue::open_uds_with_aux(&model, None, aux.path()) else {
+            panic!("ran two gages on a record that may not be theirs");
+        };
+        assert!(err.contains("may have kept only one"), "{err}");
+        assert!(!err.contains("different files"), "{err}");
+    }
+
     /// Removing one of two gages must not change where the other's file is
     /// looked for.
     #[test]
@@ -713,15 +695,20 @@ C1  CIRCULAR  1.0  0  0  0
         };
 
         // A file the model never mentions is refused, not silently held.
-        let err =
-            super::super::projects::attach_aux_bytes(&mut inner, "unrelated.dat", b"x".to_vec())
-                .unwrap_err();
+        let err = super::super::projects::attach_aux_bytes(
+            &mut inner,
+            "forcing/rain.dat",
+            "unrelated.dat",
+            b"x".to_vec(),
+        )
+        .unwrap_err();
         assert!(err.contains("unrelated.dat"), "{err}");
 
         // The referenced name attaches (matched by trailing name, case
         // apart) and the status flips to carried.
         let status = super::super::projects::attach_aux_bytes(
             &mut inner,
+            "forcing/rain.dat",
             "RAIN.DAT",
             b"sta1 2020 1 1 0 0 1.0\n".to_vec(),
         )
