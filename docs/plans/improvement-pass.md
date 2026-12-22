@@ -3,6 +3,8 @@
 **State (2026-12-22):** the owner approved the top 15, decisions D1 and D2 as
 recommended, and the fixture correction in item 8. Implementation has started on
 the branches listed under "Planned branches". Items 16 to 39 are not approved.
+The owner also allowed pushing these branches to `origin` as a backup. No pull
+requests, merges, tags or force-pushes.
 
 **Surveyed at:** `c2de029d` (library 17.0.2, GUI 4.0.1).
 
