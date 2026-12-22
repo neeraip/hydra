@@ -570,6 +570,16 @@ mod supply_bound_tests {
         let q = withdrawn(&mut aquifer("0.01", 0.0), 0.0);
         assert!(close(q, 1.0e-6), "discharge {q}");
     }
+
+    /// The other limit: a discharge past what the saturated zone holds is
+    /// cut to that store over the step.
+    #[test]
+    fn a_discharge_is_limited_to_the_saturated_store() {
+        let q = withdrawn(&mut aquifer("100", 0.0), 0.0);
+        // 98 − 95 m of saturated depth at a porosity of 0.45.
+        let store = 3.0 * 0.45 / DT;
+        assert!((q - store).abs() < 1e-9 * store, "{q} against {store}");
+    }
 }
 
 // ── Checkpointing (§12.3) ────────────────────────────────────────────────────

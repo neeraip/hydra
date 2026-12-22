@@ -796,6 +796,71 @@ fn a_withdrawal_is_limited_to_the_flow_that_arrives() {
     );
 }
 
+/// §4.1: every link flow arriving at the vertex is supply, whether a
+/// channel or a structure carries it and whichever way the link is drawn.
+#[test]
+fn flow_arriving_by_any_link_is_supply() {
+    const LINK: &str = "C0  J0  J1  200  0.013  0  0";
+    const SECTION: &str = "C0  RECT_OPEN  2  2  0  0";
+    let base = gw_withdrawal_model(0.02, 0.02);
+    // Drawn from the aquifer's vertex to one below it, so the inflow there
+    // has to run backwards up the channel to leave.
+    let channel_backwards = base
+        .replace(LINK, "C0  J1  J0  200  0.013  0  0")
+        .replace("J0  98.2  3", "J0  97.9  3");
+    let orifice = |from: &str, to: &str| {
+        let section = format!("[ORIFICES]\nC0  {from}  {to}  SIDE  0  0.65  NO\n\n[XSECTIONS]");
+        base.replace(&format!("\n{LINK}"), "")
+            .replace("[XSECTIONS]", &section)
+            .replace(SECTION, "C0  CIRCULAR  0.5  0  0  0")
+    };
+    for (name, inp, forward) in [
+        ("channel backwards", channel_backwards, false),
+        ("orifice forwards", orifice("J0", "J1"), true),
+        ("orifice backwards", orifice("J1", "J0"), false),
+    ] {
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        let last = sim.snapshots.last().expect("snapshots");
+        // The case is what it says: the link runs the way it is named for.
+        let q = last.flows[1];
+        let along = if forward { q } else { -q };
+        assert!((along - 0.02).abs() < 0.001, "{name}: link flow {q}");
+        let gw = last.subcatch[0].gw_flow;
+        assert!((gw + 0.02).abs() < 0.001, "{name}: groundwater flow {gw}");
+    }
+}
+
+/// §4.1: with no fixed depth given, the surface-water height is the
+/// vertex's live water surface above the aquifer bottom.
+#[test]
+fn the_surface_water_height_is_the_vertex_s_live_stage() {
+    // Storage at invert 98 m holding 1 m, its links joining 2 m up so it
+    // stays there, over an aquifer bottom at 95 m: HSW is 4 m. The relation
+    // is small enough that what it adds does not move the stage.
+    let inp = gw_withdrawal_model(0.0, 0.0)
+        .replace("J1  98.0  3\n", "")
+        .replace(
+            "[OUTFALLS]",
+            "[STORAGE]\nJ1  98.0  3  1  FUNCTIONAL  0  0  500\n\n[OUTFALLS]",
+        )
+        .replace(
+            "C1  J1  O1  200  0.013  0  0",
+            "C1  J1  O1  200  0.013  2  0",
+        )
+        .replace(
+            "C0  J0  J1  200  0.013  0  0",
+            "C0  J0  J1  200  0.013  2  2",
+        )
+        .replace("LATERAL  0 - 0", "LATERAL  0.000001 * HSW");
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let gw = sim.snapshots.last().expect("snapshots").subcatch[0].gw_flow;
+    // Per hectare, over 2 ha.
+    let expect = 1.0e-6 * 4.0 * 2.0;
+    assert!((gw - expect).abs() < 0.01 * expect, "{gw} against {expect}");
+}
+
 /// §4.1: a demand the vertex can meet is met in full, so the bound does
 /// not shave a withdrawal it has no reason to limit.
 #[test]
