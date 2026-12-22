@@ -7,17 +7,29 @@
  * model arrived as one answer, and the effect that read it cleared the
  * failure the IPC handler had just recorded.
  */
-import { act, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** What `load_project_network` does for a target; `null` is the base. */
 let backend: (scenarioId: string | null) => ArrayBuffer | Promise<ArrayBuffer>;
 const loads: (string | null)[] = [];
+/** What the import dialog answers; `null` is a cancelled dialog. */
+let imported: object | null = null;
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => true,
   transformCallback: () => 0,
   invoke: async (cmd: string, args?: { scenarioId?: string | null }) => {
+    if (cmd === "list_projects")
+      return [{ id: "p1", name: "P", engine: "wds" }];
+    if (cmd === "open_and_load_network") return imported;
+    if (cmd === "get_network_snapshot") return snapshot(true);
     if (cmd !== "load_project_network") return null;
     const scenarioId = args?.scenarioId ?? null;
     loads.push(scenarioId);
@@ -30,6 +42,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { AppProvider, useAppState } from "./AppContext";
+import { CommandPalette } from "./components/modals/CommandPalette";
 import {
   NetworkDataProvider,
   useNetworkData,
@@ -55,7 +68,7 @@ function Probe() {
   version = useNetworkVersion().version;
   app = useAppState();
   data = useNetworkData();
-  return null;
+  return app.commandPaletteOpen ? <CommandPalette /> : null;
 }
 
 /** Wait until the store settles, having asked for the model `count` times. */
@@ -75,6 +88,8 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.stubGlobal("__TAURI_INTERNALS__", {});
+  // jsdom has no scrolling; the palette scrolls its active row into view.
+  Element.prototype.scrollIntoView = () => {};
   vi.stubGlobal("matchMedia", (media: string) => ({
     matches: false,
     media,
@@ -117,6 +132,50 @@ describe("a project whose base model cannot be read", () => {
     backend = () => new Promise(() => {});
     act(() => app.openProject("p2"));
     expect(app.networkLoadFailure).toBeNull();
+  });
+});
+
+describe("importing a model over one that cannot be read", () => {
+  /** Run the palette's import command and let its answer land. */
+  async function importModel() {
+    act(() => app.openCommandPalette("import model"));
+    const command = await screen.findByText("Import model file…");
+    const tick = () =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    // The command does nothing until the open project's engine is known.
+    await act(tick);
+    await act(async () => {
+      fireEvent.click(command);
+      await tick();
+    });
+  }
+
+  beforeEach(async () => {
+    backend = () => {
+      throw "line 12: bad number";
+    };
+    act(() => app.openProject("p1"));
+    await settled(3);
+  });
+
+  it("answers the failure", async () => {
+    imported = {
+      network: { nodes: [], links: [], fileStem: "m" },
+      findings: [],
+      repairs: [],
+    };
+    const before = version;
+    await importModel();
+    expect(version).toBe(before + 1);
+    expect(app.networkLoadFailure).toBeNull();
+  });
+
+  it("keeps the failure when the dialog is cancelled", async () => {
+    imported = null;
+    await importModel();
+    expect(app.networkLoadFailure).toBe("line 12: bad number");
   });
 });
 

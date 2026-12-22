@@ -131,6 +131,10 @@ interface AppActions {
    * hand-edited outside Hydra and no longer parses); null once a load
    * succeeds. Feeds a persistent Issues-panel entry. */
   networkLoadFailure: string | null;
+  /** Drop that failure because the user has put another model in the place
+   * of the one that would not load. An import does not run the load again,
+   * so nothing else would. */
+  clearNetworkLoadFailure: () => void;
   setPage: (page: Page) => void;
   setProjectView: (view: ProjectView) => void;
   /** Be on this view. Unlike `setProjectView`, arriving where you already
@@ -494,9 +498,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const networkDataProjectRef = useRef<string | null>(null);
   // Persistent record of a failed model load (e.g. the INP was hand-edited
   // outside Hydra and no longer parses). Toasts vanish; this feeds a durable
-  // issue in the Issues panel until the next successful load clears it.
+  // issue in the Issues panel until a load or an import succeeds.
   const [networkLoadFailure, setNetworkLoadFailure] = useState<string | null>(
     null,
+  );
+  const clearNetworkLoadFailure = useCallback(
+    () => setNetworkLoadFailure(null),
+    [],
   );
   // The failure of a scenario the base model was just shown in place of,
   // handed to the load that making the base active starts.
@@ -1093,6 +1101,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     () => ({
       ...s,
       networkLoadFailure,
+      clearNetworkLoadFailure,
       setPage,
       setProjectView,
       goToProjectView,
@@ -1143,6 +1152,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       s,
       deferredProjectView,
       networkLoadFailure,
+      clearNetworkLoadFailure,
       setPage,
       setProjectView,
       goToProjectView,

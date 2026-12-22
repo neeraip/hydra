@@ -367,7 +367,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
 
     // The model failed to load — most commonly an INP hand-edited outside
     // Hydra that no longer parses. The parser error is line-anchored;
-    // persists (unlike the toast) until the next successful load clears it.
+    // persists (unlike the toast) until a load or an import succeeds.
     if (networkLoadFailure) {
       pushIssue({
         id: "model-load-failed",
