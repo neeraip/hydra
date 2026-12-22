@@ -147,7 +147,7 @@ pub fn write_inp(network: &Network) -> Vec<u8> {
                     let overflow = if t.overflow { "YES" } else { "" };
                     let _ = writeln!(
                         out,
-                        " {:<16} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12}   {:<14}{}",
+                        " {:<16} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12}   {:<13} {}",
                         n.base.id, bottom, init, min_l, max_l, diam, min_v, vol_curve, overflow
                     );
                 }
@@ -339,7 +339,7 @@ pub fn write_inp(network: &Network) -> Vec<u8> {
                         };
                         let _ = writeln!(
                             out,
-                            " {:<16} {:>12}   {:<14}{}",
+                            " {:<16} {:>12}   {:<13} {}",
                             n.base.id, demand, pattern, name
                         );
                     }
@@ -970,7 +970,7 @@ pub fn write_inp(network: &Network) -> Vec<u8> {
             " Rule Timestep      {}",
             fmt_duration_hm(opts.rule_timestep)
         );
-        if opts.start_clocktime > 0.0 {
+        if clock_seconds(opts.start_clocktime) != 0 {
             let _ = writeln!(
                 out,
                 " Start Clocktime    {}",
@@ -1274,20 +1274,23 @@ fn fmt_duration_hm(secs: f64) -> String {
     }
 }
 
-/// Format clock-time seconds-from-midnight as `H AM/PM`.
+/// A clock time as the file can hold it: whole seconds from midnight,
+/// wrapped to one day (spec §4.3).
+fn clock_seconds(secs: f64) -> u32 {
+    secs.round() as u32 % 86_400
+}
+
+/// Format clock-time seconds-from-midnight as `H AM/PM`, with minutes and
+/// seconds only when the time needs them (spec §4.3).
 fn fmt_clocktime(secs: f64) -> String {
-    let total_min = (secs / 60.0).round() as u32 % (24 * 60);
-    let h24 = total_min / 60;
-    let m = total_min % 60;
-    let (h12, ampm) = if h24 < 12 {
-        (if h24 == 0 { 12 } else { h24 }, "AM")
-    } else {
-        (if h24 == 12 { 12 } else { h24 - 12 }, "PM")
-    };
-    if m == 0 {
-        format!("{} {}", h12, ampm)
-    } else {
-        format!("{}:{:02} {}", h12, m, ampm)
+    let total = clock_seconds(secs);
+    let (h24, m, s) = (total / 3600, total % 3600 / 60, total % 60);
+    let ampm = if h24 < 12 { "AM" } else { "PM" };
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 };
+    match (m, s) {
+        (0, 0) => format!("{h12} {ampm}"),
+        (_, 0) => format!("{h12}:{m:02} {ampm}"),
+        _ => format!("{h12}:{m:02}:{s:02} {ampm}"),
     }
 }
 
@@ -3304,6 +3307,102 @@ mod tests {
     #[test]
     fn fmt_clocktime_6_30_am() {
         assert_eq!(fmt_clocktime(6.0 * 3600.0 + 30.0 * 60.0), "6:30 AM");
+    }
+
+    /// Seconds are kept on both halves of the clock, including the two hours
+    /// written as 12, and a fraction goes to the nearest whole second.
+    #[test]
+    fn fmt_clocktime_keeps_seconds() {
+        for (secs, text) in [
+            (20.0, "12:00:20 AM"),
+            (23_420.0, "6:30:20 AM"),
+            (43_199.0, "11:59:59 AM"),
+            (43_205.0, "12:00:05 PM"),
+            (72_061.0, "8:01:01 PM"),
+            (23_400.4, "6:30 AM"),
+            (23_400.6, "6:30:01 AM"),
+            (86_399.0, "11:59:59 PM"),
+            (86_399.6, "12 AM"),
+            (86_400.0, "12 AM"),
+        ] {
+            assert_eq!(fmt_clocktime(secs), text, "{secs} s");
+        }
+    }
+
+    /// Clock times were written to the whole minute, so a control or a start
+    /// time with seconds in it moved by up to 30 s on every export.
+    #[test]
+    fn clock_times_with_seconds_read_back() {
+        for (typed, secs) in [
+            ("6:30:20 AM", 23_420.0),
+            ("12:00:20 AM", 20.0),
+            ("12:00:05 PM", 43_205.0),
+            ("11:59:59 PM", 86_399.0),
+        ] {
+            let inp = TINY_INP.replace(
+                "[END]",
+                &format!(
+                    "[TIMES]\nStart Clocktime  {typed}\n\n\
+                     [CONTROLS]\nLINK P1 CLOSED AT CLOCKTIME {typed}\n\n[END]"
+                ),
+            );
+            let n1 = parse(inp.as_bytes()).expect("parse");
+            let written = write_inp(&n1);
+            let n2 = parse(&written).expect("re-parse");
+            for net in [&n1, &n2] {
+                assert_eq!(net.options.start_clocktime, secs, "start, {typed}");
+                assert_eq!(net.controls[0].trigger_time, Some(secs), "control, {typed}");
+            }
+            assert_eq!(written, write_inp(&n2), "second write, {typed}");
+        }
+    }
+
+    /// A start time that reads back as midnight is the default and is left
+    /// out, or the first write would state it and the second would not.
+    #[test]
+    fn a_start_clocktime_that_reads_back_as_midnight_is_omitted() {
+        for (secs, stated) in [
+            (0.0, false),
+            (0.4, false),
+            (86_399.6, false),
+            (86_400.0, false),
+            (1.0, true),
+            (86_399.0, true),
+        ] {
+            let mut net = parse(TINY_INP.as_bytes()).expect("parse");
+            net.options.start_clocktime = secs;
+            let written = write_inp(&net);
+            let text = String::from_utf8_lossy(&written);
+            assert_eq!(text.contains("Start Clocktime"), stated, "{secs} s");
+            let reread = parse(&written).expect("re-parse");
+            assert_eq!(written, write_inp(&reread), "second write, {secs} s");
+        }
+    }
+
+    /// A curve or pattern id as long as its column ran into the next field:
+    /// the tank lost its overflow flag, and the demand named a pattern that
+    /// does not exist. EPANET allows 31 characters.
+    #[test]
+    fn long_ids_stay_apart_from_the_next_field() {
+        for len in [13, 14, 15, 31] {
+            let id = "X".repeat(len);
+            let inp = format!(
+                "[JUNCTIONS]\nJ1  0\n\n[TANKS]\nT1  0  5  0  10  20  0  {id}  YES\n\n\
+                 [PIPES]\nP1  T1  J1  1000  300  100  0  Open\n\n\
+                 [DEMANDS]\nJ1  5  {id}  domestic\nJ1  2  {id}  fire\n\n\
+                 [PATTERNS]\n{id}  1.0  0.5\n\n\
+                 [CURVES]\n;VOLUME:\n{id}  0  0\n{id}  10  3000\n\n\
+                 [OPTIONS]\nUnits  LPS\nHeadloss  H-W\n\n[END]\n"
+            );
+            let net = parse(inp.as_bytes()).expect("parse");
+            let tank = written_line(&net, "TANKS", "T1");
+            assert_eq!(tank[7..], [id.as_str(), "YES"], "{len} characters");
+            let demand = written_line(&net, "DEMANDS", "J1");
+            assert_eq!(demand[2..], [id.as_str(), "domestic"], "{len} characters");
+            let written = write_inp(&net);
+            let reread = parse(&written).expect("re-parse");
+            assert_eq!(written, write_inp(&reread), "{len} characters");
+        }
     }
 
     #[test]
