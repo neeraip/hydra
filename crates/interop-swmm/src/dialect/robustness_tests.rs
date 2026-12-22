@@ -219,6 +219,23 @@ fn an_external_mesh_file_may_open_with_a_mark() {
     assert_eq!(format!("{plain:?}"), format!("{marked:?}"));
 }
 
+/// S1 is refused for naming a gage the file does not have, so its runoff
+/// row names a subcatchment the survey numbered and the model never got.
+#[test]
+fn a_runoff_row_may_name_a_subcatchment_that_was_refused() {
+    let (net, diags) = parse_network(
+        "[SUBCATCHMENTS]\nS1 G1 S1 1 25 100 0.5 0\n\
+         [2D_VERTICES]\n0 0 0\n1 0 0\n0 1 0\n\
+         [2D_TRIANGLES]\n0 1 2 0.03\n\
+         [2D_RUNOFF_MAP]\nS1 TRIANGLE 0\n",
+    );
+    assert!(net.parcels.is_empty());
+    assert_eq!(net.overland.expect("mesh").runoff_map.len(), 1);
+    let errors: Vec<_> = diags.iter().filter(|d| d.kind.is_error()).collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].line, 2);
+}
+
 /// The small edits a hand or a bad transfer makes to one line.
 fn damaged(text: &str) -> Vec<(String, String)> {
     let lines: Vec<&str> = text.lines().collect();

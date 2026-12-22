@@ -427,15 +427,20 @@ pub fn parse_network(input: &str) -> (Network, Vec<Diagnostic>) {
             use crate::engine_api::model::ParcelOutlet;
             let refused = match s.resolve(ObjectKind::Parcel, &name) {
                 None => Some(DiagnosticKind::UnresolvedReference { id: name.clone() }),
-                Some(&pi) => match net.parcels[pi].outlet {
-                    ParcelOutlet::Parcel(target) if target == pi => {
-                        net.parcels[pi].outlet = ParcelOutlet::Surface;
-                        None
-                    }
-                    ParcelOutlet::Surface => None,
-                    _ => Some(DiagnosticKind::SurfaceOutletNamesAnother {
-                        parcel: net.parcels[pi].id.clone(),
-                    }),
+                // A subcatchment whose own line was refused has a number and
+                // no parcel; that refusal already stands.
+                Some(&pi) => match net.parcels.get_mut(pi) {
+                    None => None,
+                    Some(parcel) => match parcel.outlet {
+                        ParcelOutlet::Parcel(target) if target == pi => {
+                            parcel.outlet = ParcelOutlet::Surface;
+                            None
+                        }
+                        ParcelOutlet::Surface => None,
+                        _ => Some(DiagnosticKind::SurfaceOutletNamesAnother {
+                            parcel: parcel.id.clone(),
+                        }),
+                    },
                 },
             };
             if let Some(kind) = refused {
