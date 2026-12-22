@@ -3526,6 +3526,47 @@ O1  9  FREE  NO
         }
     }
 
+    /// §14.13.3: a value a file stated in a few digits is written back in
+    /// those digits, not as the longer number the arithmetic leaves.
+    #[test]
+    fn a_stated_number_is_written_back_in_its_own_digits() {
+        use crate::engine_api::model::Offset;
+        let (mut network, _) = crate::dialect::objects::parse_network(
+            "[OPTIONS]\nFLOW_UNITS CFS\nLINK_OFFSETS ELEVATION\n\n[JUNCTIONS]\nJ1 101.37\n",
+        );
+        let u = Units::of(&network.options);
+        let invert = network.vertices[0].invert;
+        for i in 1..=500_i32 {
+            let stated = f64::from(i) / 100.0;
+
+            network.options.min_slope = stated / 100.0;
+            let text = write_inp(&network).expect("export");
+            let slope = text
+                .lines()
+                .find_map(|l| l.strip_prefix("MIN_SLOPE"))
+                .expect("a MIN_SLOPE line");
+            assert_eq!(slope.trim(), num(stated), "minimum slope");
+
+            let elevation = f64::from(10_137 + i) / 100.0;
+            let held = Offset::Depth(elevation * 0.3048 - invert);
+            assert_eq!(offset(held, 0, &network, &u), num(elevation), "elevation");
+
+            // Hours no clock states: a part of a second is left over.
+            let hours = f64::from(i) + 0.0001;
+            assert_eq!(series_time(hours * 3600.0), num(hours), "series time");
+        }
+    }
+
+    /// §14.13.3: a series time is a clock when a whole second states it. A
+    /// clock has no sign, so a time before the start is written in hours.
+    #[test]
+    fn a_series_time_is_a_clock_only_when_a_clock_can_state_it() {
+        assert_eq!(series_time(0.0), "00:00:00");
+        assert_eq!(series_time(5_400.0), "01:30:00");
+        assert_eq!(series_time(5_400.5), num(5_400.5 / 3600.0));
+        assert_eq!(series_time(-1_800.0), "-0.5");
+    }
+
     /// A row is as full as the limits allow: 20 short names, fewer as the
     /// names widen, and always at least one.
     #[test]
