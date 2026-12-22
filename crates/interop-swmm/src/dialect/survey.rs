@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use crate::dialect::keywords::{match_section, Section};
-use crate::dialect::lex::{check_line_length, effective_content, tokenize, LexError};
+use crate::dialect::lex::{check_line_length, effective_content, strip_bom, tokenize, LexError};
 
 /// Which identifier namespace an object registers in (§2.2's kinds, at the
 /// granularity the file format distinguishes).
@@ -458,7 +458,9 @@ pub struct TokenLine<'a> {
 pub struct Survey<'a> {
     /// Up to three `[TITLE]` lines, as written (further lines ignored).
     pub title: Vec<String>,
-    /// Per-namespace identifier registries, id → registration order.
+    /// Per-namespace identifier registries, id → index. The index is the
+    /// object's place among [`Self::sections`]'s lines of its namespace,
+    /// which is where the parse pass puts it.
     pub ids: HashMap<ObjectKind, HashMap<String, usize>>,
     /// Vertex counts by sub-kind.
     pub vertex_counts: HashMap<VertexKind, usize>,
@@ -468,7 +470,9 @@ pub struct Survey<'a> {
     pub rule_count: usize,
     /// Count of `[EVENTS]` lines.
     pub event_count: usize,
-    /// Data lines grouped by section, in file order, for the parse pass.
+    /// Data lines grouped by section for the parse pass: one entry per
+    /// section, at the place of its first occurrence, holding the lines of
+    /// every occurrence in file order (§14.2).
     pub sections: Vec<(Section, Vec<TokenLine<'a>>)>,
     /// Bulk-section bodies retained as text rather than tokens, in file
     /// order: (section, body slice, first line number). A five-million
@@ -601,8 +605,55 @@ fn link_kind(section: Section) -> Option<LinkKind> {
     }
 }
 
+/// The namespace a section's lines each add one object to, for the two
+/// namespaces that several sections share and the parse pass indexes by
+/// position.
+pub(crate) fn graph_namespace(section: Section) -> Option<ObjectKind> {
+    match (vertex_kind(section), link_kind(section)) {
+        (Some(_), _) => Some(ObjectKind::Vertex),
+        (_, Some(_)) => Some(ObjectKind::Link),
+        (None, None) => None,
+    }
+}
+
+/// Join the occurrences of each section, then number the vertices and links
+/// from the joined lines (§14.2).
+///
+/// The scan registers identifiers as it meets them, which is a different
+/// order from the joined one as soon as a file reopens a section after
+/// another of the same namespace. Numbering from the very lines the parse
+/// pass walks is what makes an index and a position the same thing.
+fn join_sections(s: &mut Survey) {
+    let mut joined: Vec<(Section, Vec<TokenLine<'_>>)> = Vec::new();
+    for (section, lines) in s.sections.drain(..) {
+        match joined.iter_mut().find(|(seen, _)| *seen == section) {
+            Some((_, all)) => all.extend(lines),
+            None => joined.push((section, lines)),
+        }
+    }
+    s.sections = joined;
+
+    for kind in [ObjectKind::Vertex, ObjectKind::Link] {
+        let Some(registry) = s.ids.get_mut(&kind) else {
+            continue;
+        };
+        registry.clear();
+        for (section, lines) in &s.sections {
+            if graph_namespace(*section) != Some(kind) {
+                continue;
+            }
+            for id in lines.iter().filter_map(|line| line.tokens.first()) {
+                let next = registry.len();
+                // A duplicate was reported by the scan; the first holds.
+                registry.entry(id.to_ascii_uppercase()).or_insert(next);
+            }
+        }
+    }
+}
+
 /// Run the survey pass over the whole input.
 pub fn survey(input: &str) -> Survey<'_> {
+    let input = strip_bom(input);
     let mut s = Survey::default();
     // The reader's state: a recognised section, or None (start of file, or
     // sectionless after an unrecognised header).
@@ -721,6 +772,7 @@ pub fn survey(input: &str) -> Survey<'_> {
     if let Some((sec, st, en, fl)) = bulk_open.take() {
         s.bulk.push((sec, &input[st..en], fl));
     }
+    join_sections(&mut s);
     s
 }
 

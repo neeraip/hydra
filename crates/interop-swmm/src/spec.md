@@ -33,6 +33,13 @@ way to carry a separator inside a value. Section
 headers are tokens beginning `[`, matched case-insensitively. `[TITLE]`
 accumulates up to three lines.
 
+**A leading byte-order mark is not content.** Text editors on some
+platforms open a UTF-8 file with the mark `EF BB BF` (U+FEFF). One such
+mark at the very start of a model file, or of an external mesh file
+(§14.15), is dropped before the first line is read, so the file means
+exactly what it means without it. The mark is dropped nowhere else, and
+files this engine writes never carry one.
+
 An **unrecognised section header** leaves the reader sectionless: the
 header is reported, and every subsequent line is discarded until the next
 recognised header — the predecessor's accept-set, reproduced. The report
@@ -47,6 +54,17 @@ references resolve regardless of case, and a case-only re-declaration is
 the duplicate it is everywhere else in the ecosystem. Objects keep their
 as-written spelling for output. `[TITLE]` retains its first three lines; further
 title lines are ignored, as the predecessor ignores them.
+
+**A file may reopen any section.** All occurrences of a section are read as
+one, their lines joined in file order at the place of the first occurrence,
+so a file that splits a section and one that states it whole are the same
+model. This settles the order of the objects several sections define
+between them: vertices (`[JUNCTIONS]`, `[OUTFALLS]`, `[STORAGE]`,
+`[DIVIDERS]`) and links (`[CONDUITS]`, `[PUMPS]`, `[ORIFICES]`, `[WEIRS]`,
+`[OUTLETS]`) are each numbered section by section, in the order the
+sections first appear, and by line within a section. A file that repeats no
+section is therefore numbered in file order. Every reference to an object
+resolves to that same number.
 
 A numeric token must parse to a **finite** value: the spellings `nan` and
 `inf` (any casing or sign) and magnitudes overflowing the double range are
@@ -864,7 +882,8 @@ and structure all carry meaning that omission would change.
 This engine answers the foundation layer's recognition question
 (foundation contract §2.5) — "are these bytes yours?" — so an application
 holding a model of unknown provenance can route it without guessing. The
-verdict is derived from section names alone, requiring no field parsing:
+verdict is derived from section names alone, requiring no field parsing. A
+leading byte-order mark is dropped first, as §14.2 drops it when reading:
 
 | Condition | Verdict |
 |---|---|

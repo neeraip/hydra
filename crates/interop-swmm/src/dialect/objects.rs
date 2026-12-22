@@ -9,9 +9,11 @@
 //! section's treatment.
 
 use crate::dialect::keywords::{match_keyword, Section};
-use crate::dialect::lex::FiniteParse;
+use crate::dialect::lex::{strip_bom, FiniteParse};
 use crate::dialect::options::{parse_options, AnalysisOptions, FlowUnits, LinkOffsets};
-use crate::dialect::survey::{survey, Diagnostic, DiagnosticKind, ObjectKind, Survey, TokenLine};
+use crate::dialect::survey::{
+    graph_namespace, survey, Diagnostic, DiagnosticKind, ObjectKind, Survey, TokenLine,
+};
 use crate::engine_api::model::{
     CrossSection, DividerRule, Link, LinkKind, Network, Offset, OrificeOrientation, OutfallStage,
     OutletHeadBasis, OutletRating, RoadSurface, StorageGeometry, StorageSeepage, StorageShapeKind,
@@ -24,22 +26,8 @@ use crate::engine_api::model::{
 /// yet interpreted (their increments follow); their identifiers are already
 /// registered and resolvable.
 pub fn parse_network(input: &str) -> (Network, Vec<Diagnostic>) {
-    let mut s = survey(input);
+    let s = survey(input);
     let mut diagnostics = s.diagnostics.clone();
-
-    // Repeated sections concatenate — a file may reopen any section, and
-    // each consumer must see the union in file order (§14.3).
-    {
-        let mut merged: Vec<(Section, Vec<TokenLine<'_>>)> = Vec::new();
-        for (sec, lines) in s.sections.drain(..) {
-            match merged.iter_mut().find(|(m, _)| *m == sec) {
-                Some((_, acc)) => acc.extend(lines),
-                None => merged.push((sec, lines)),
-            }
-        }
-        s.sections = merged;
-    }
-    let s = s;
 
     // Options first, wherever the section sits: offset conventions and unit
     // conversions below depend on them.
@@ -58,8 +46,9 @@ pub fn parse_network(input: &str) -> (Network, Vec<Diagnostic>) {
     let cv = UnitConverter::new(options.flow_units, options.link_offsets);
 
     // §14.15: the overland mesh, when the model authors one. The SI
-    // header is a raw-text prescan — comments never reach the tokens.
-    let overland_units_si = crate::dialect::overland::units_header_si(input);
+    // header is a raw-text prescan — comments never reach the tokens — so
+    // it needs the mark dropped (§14.2) as the survey drops it for itself.
+    let overland_units_si = crate::dialect::overland::units_header_si(strip_bom(input));
 
     // Data objects (§2.9), before the graph that references them.
     let empty = std::collections::HashMap::new();
@@ -252,10 +241,16 @@ pub fn parse_network(input: &str) -> (Network, Vec<Diagnostic>) {
         }
     }
 
-    // Vertices and links, in file order (identical to registration order).
+    // Vertices and links, in the order the survey numbered them.
     for (sec, lines) in &s.sections {
+        let Some(namespace) = graph_namespace(*sec) else {
+            continue;
+        };
         for line in lines {
-            let d_before = diagnostics.len();
+            let slot = match namespace {
+                ObjectKind::Vertex => net.vertices.len(),
+                _ => net.links.len(),
+            };
             match sec {
                 Section::Junctions => parse_junction(&mut net, &cv, line, &mut diagnostics),
                 Section::Outfalls => parse_outfall(&mut net, &s, &cv, line, &mut diagnostics),
@@ -268,12 +263,7 @@ pub fn parse_network(input: &str) -> (Network, Vec<Diagnostic>) {
                 Section::Outlets => parse_outlet(&mut net, &s, &cv, line, &mut diagnostics),
                 _ => {}
             }
-            // A failed object line must still occupy its registered slot, so
-            // later indices stay aligned; a placeholder keeps the invariant
-            // and the error diagnostics already refuse the file.
-            if diagnostics.len() > d_before {
-                realign(&mut net, &s, *sec, line);
-            }
+            hold_slot(&mut net, &s, namespace, slot, line);
         }
     }
 
@@ -637,48 +627,46 @@ fn keyword(
     }
 }
 
-/// Keep vertex/link indices aligned with the registry when a line fails:
-/// push a placeholder for the slot its identifier already registered.
-fn realign(net: &mut Network, s: &Survey, sec: Section, line: &TokenLine) {
-    let is_vertex = matches!(
-        sec,
-        Section::Junctions | Section::Outfalls | Section::Storage | Section::Dividers
-    );
-    let id = line
-        .tokens
-        .first()
-        .map(|t| (*t).to_string())
-        .unwrap_or_default();
-    if is_vertex {
-        if let Some(&idx) = s.ids[&ObjectKind::Vertex].get(id.to_ascii_uppercase().as_str()) {
-            if net.vertices.len() == idx {
-                net.vertices.push(Vertex {
-                    id,
-                    invert: 0.0,
-                    kind: VertexKind::Junction {
-                        max_depth: 0.0,
-                        init_depth: 0.0,
-                        surcharge_depth: 0.0,
-                        ponded_area: 0.0,
-                    },
-                });
-            }
-        }
-    } else if let Some(&idx) = s.ids[&ObjectKind::Link].get(id.to_ascii_uppercase().as_str()) {
-        if net.links.len() == idx {
-            net.links.push(Link {
-                id,
-                from: 0,
-                to: 0,
-                kind: LinkKind::Pump {
-                    curve: None,
-                    initial_on: true,
-                    startup_depth: 0.0,
-                    shutoff_depth: 0.0,
+/// Leave exactly one object at `slot` if the line's identifier was numbered
+/// there, and nothing if it was not, whatever the line's own parse did. The
+/// objects then stay where the registry says they are.
+///
+/// A line that failed gets a placeholder. A line that repeats an identifier
+/// gets nothing: the first one holds the number. In both cases an error
+/// diagnostic already refuses the file.
+fn hold_slot(net: &mut Network, s: &Survey, namespace: ObjectKind, slot: usize, line: &TokenLine) {
+    let id = line.tokens.first().copied().unwrap_or_default();
+    let numbered_here = s.resolve(namespace, id) == Some(&slot);
+    if namespace == ObjectKind::Vertex {
+        if !numbered_here {
+            net.vertices.truncate(slot);
+        } else if net.vertices.len() == slot {
+            net.vertices.push(Vertex {
+                id: id.to_string(),
+                invert: 0.0,
+                kind: VertexKind::Junction {
+                    max_depth: 0.0,
+                    init_depth: 0.0,
+                    surcharge_depth: 0.0,
+                    ponded_area: 0.0,
                 },
-                cross_section: None,
             });
         }
+    } else if !numbered_here {
+        net.links.truncate(slot);
+    } else if net.links.len() == slot {
+        net.links.push(Link {
+            id: id.to_string(),
+            from: 0,
+            to: 0,
+            kind: LinkKind::Pump {
+                curve: None,
+                initial_on: true,
+                startup_depth: 0.0,
+                shutoff_depth: 0.0,
+            },
+            cross_section: None,
+        });
     }
 }
 
