@@ -1873,6 +1873,60 @@ mod tests {
         assert!(text.contains("Viscosity       1.000000001"), "{text}");
     }
 
+    /// Options at their default are left out, and any other value is written
+    /// as typed. No fixture sets the last two, so either half could have been
+    /// wrong unseen.
+    #[test]
+    fn optional_numbers_are_written_only_when_set() {
+        let options = [
+            ("ENERGY", "Global Price", "0.0375"),
+            ("ENERGY", "Demand Charge", "12.25"),
+            ("OPTIONS", "DAMPLIMIT", "0.015"),
+            ("OPTIONS", "Tolerance", "0.0025"),
+        ];
+        let written = |inp: &str| {
+            let net = parse(inp.as_bytes()).expect("parse");
+            let text = String::from_utf8(write_inp(&net)).expect("utf-8");
+            text.lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+        };
+        let untouched = written(TINY_INP);
+        for (section, key, value) in options {
+            assert!(
+                !untouched.iter().any(|l| l.starts_with(key)),
+                "{key} written for a model that never set it: {untouched:?}"
+            );
+            let line = format!("{key} {value}");
+            let inp = TINY_INP.replace("[END]", &format!("[{section}]\n{line}\n\n[END]"));
+            let lines = written(&inp);
+            assert!(lines.contains(&line), "no `{line}` in {lines:?}");
+        }
+    }
+
+    /// An emitter coefficient is raised to a power each way, which leaves
+    /// noise behind. It is checked against the reader's own conversion, so
+    /// the typed value comes back out.
+    #[test]
+    fn emitter_coefficients_are_written_as_typed() {
+        for units in ["GPM", "LPS", "CMH"] {
+            for tenths in 1..60 {
+                let typed = f64::from(tenths) / 10.0;
+                let inp = format!(
+                    "[JUNCTIONS]\nJ1 0 10\n\n[RESERVOIRS]\nR1 100\n\n\
+                     [PIPES]\nP1 R1 J1 1000 12 100 0 Open\n\n[EMITTERS]\nJ1 {typed}\n\n\
+                     [OPTIONS]\nUnits {units}\nHeadloss H-W\n\n[END]\n"
+                );
+                let net = parse(inp.as_bytes()).expect("parse");
+                assert_eq!(
+                    written_line(&net, "EMITTERS", "J1")[1],
+                    typed.to_string(),
+                    "{units}"
+                );
+            }
+        }
+    }
+
     /// A speed is not converted, so it is either 1 or it is not.
     #[test]
     fn a_pump_speed_close_to_one_is_not_dropped() {
