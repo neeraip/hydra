@@ -40,7 +40,7 @@ export function InvalidCrsOverlay({
         }}
       >
         <GlobeAltIcon
-          style={{ width: 30, height: 30, color: "var(--text-tertiary)" }}
+          style={{ width: 30, height: 30, color: "var(--mark-faint)" }}
         />
         <span
           style={{

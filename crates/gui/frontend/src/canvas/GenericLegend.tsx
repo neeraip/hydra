@@ -509,7 +509,7 @@ export function GenericLegend({
               width: 18,
               height: 18,
               borderRadius: 5,
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
             }}
           >
             <XMarkIcon style={{ width: 11, height: 11 }} />
@@ -723,7 +723,7 @@ export function GenericLegend({
                     width: 18,
                     height: 18,
                     borderRadius: 5,
-                    color: "var(--text-tertiary)",
+                    color: "var(--mark-faint)",
                     display: "inline-flex",
                     alignItems: "center",
                     justifyContent: "center",

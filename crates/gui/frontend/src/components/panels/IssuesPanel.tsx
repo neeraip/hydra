@@ -236,7 +236,7 @@ export function IssuesPanel() {
             style={{
               background: "transparent",
               border: "none",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               cursor: "pointer",
               padding: 4,
               borderRadius: 4,
@@ -257,7 +257,7 @@ export function IssuesPanel() {
           }}
         >
           <MagnifyingGlassIcon
-            style={{ width: 14, height: 14, color: "var(--text-tertiary)" }}
+            style={{ width: 14, height: 14, color: "var(--mark-faint)" }}
           />
           <input
             value={search}
@@ -282,7 +282,7 @@ export function IssuesPanel() {
               style={{
                 background: "transparent",
                 border: "none",
-                color: "var(--text-tertiary)",
+                color: "var(--mark-faint)",
                 cursor: "pointer",
                 padding: 2,
                 display: "inline-flex",

@@ -326,7 +326,7 @@ function HelpRow({
       </span>
       {external && (
         <span
-          style={{ fontSize: "var(--text-md)", color: "var(--text-tertiary)" }}
+          style={{ fontSize: "var(--text-md)", color: "var(--mark-faint)" }}
         >
           ↗
         </span>

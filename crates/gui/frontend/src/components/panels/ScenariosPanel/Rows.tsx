@@ -281,7 +281,7 @@ export function ScenarioRow({
             style={{
               width: 11,
               height: 11,
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               marginRight: 4,
             }}
           />
@@ -421,7 +421,7 @@ export function ScenarioRow({
             disabled={isRunning}
             style={{
               ...iconButtonStyle,
-              color: isRunning ? "var(--text-tertiary)" : "#7bbf95",
+              color: isRunning ? "var(--mark-faint)" : "#7bbf95",
             }}
             data-tooltip="Run simulation"
             aria-label="Run simulation"
@@ -502,7 +502,7 @@ export const CreateRow = React.forwardRef<
             style={{
               width: 11,
               height: 11,
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               marginRight: 4,
             }}
           />
@@ -513,7 +513,7 @@ export const CreateRow = React.forwardRef<
         style={{
           width: 12,
           height: 12,
-          color: "var(--text-tertiary)",
+          color: "var(--mark-faint)",
           flexShrink: 0,
         }}
       />

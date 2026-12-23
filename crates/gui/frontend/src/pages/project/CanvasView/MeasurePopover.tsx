@@ -16,9 +16,7 @@ function AnchorChip({ point }: { point: MeasurePoint | undefined }) {
   if (!point) return <span>—</span>;
   if (!point.target) {
     // Coordinates rather than the word "map point": an unsnapped end is only
-    // identifiable by where it is. In --text-secondary, not --text-tertiary,
-    // which is 2.36:1 on this background — decorative-only contrast, and this
-    // is text the reader has to parse.
+    // identifiable by where it is.
     return (
       <span
         style={{
@@ -139,7 +137,7 @@ export function MeasurePopover({
             display: "inline-flex",
             border: "none",
             background: "transparent",
-            color: "var(--text-tertiary)",
+            color: "var(--mark-faint)",
             cursor: "pointer",
             padding: 0,
           }}

@@ -524,7 +524,7 @@ export function NewProjectWizard({ onClose, initial = null }: Props) {
                       width: 24,
                       height: 24,
                       marginBottom: 10,
-                      color: "var(--text-tertiary)",
+                      color: "var(--mark-faint)",
                     }}
                   />
                   <div

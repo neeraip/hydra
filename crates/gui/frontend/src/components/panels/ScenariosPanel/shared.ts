@@ -249,7 +249,7 @@ export const iconButtonStyle: React.CSSProperties = {
   border: "none",
   borderRadius: 5,
   background: "transparent",
-  color: "var(--text-tertiary)",
+  color: "var(--mark-faint)",
   cursor: "pointer",
   padding: 0,
   transition: "background 0.1s, color 0.1s",

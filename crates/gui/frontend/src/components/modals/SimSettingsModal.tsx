@@ -305,7 +305,8 @@ export function SimSettingsModal() {
             style={{
               flex: 1,
               fontSize: "var(--text-sm)",
-              color: "var(--text-tertiary)",
+              // The footer's shade leaves the third colour under 4.5:1.
+              color: "var(--text-secondary)",
             }}
           >
             {dirty

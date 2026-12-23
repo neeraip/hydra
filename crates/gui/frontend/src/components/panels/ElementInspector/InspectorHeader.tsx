@@ -129,7 +129,7 @@ export function Header({
                 width: 12,
                 height: 12,
                 flexShrink: 0,
-                color: "var(--text-tertiary)",
+                color: "var(--mark-faint)",
                 opacity: hover ? 1 : 0,
                 transition: "opacity var(--t-fast)",
               }}
@@ -177,7 +177,7 @@ export function Header({
         style={{
           background: "transparent",
           border: "none",
-          color: "var(--text-tertiary)",
+          color: "var(--mark-faint)",
           cursor: "pointer",
           padding: 4,
           lineHeight: 1,
