@@ -11,7 +11,9 @@
 
 use std::collections::HashMap;
 
-use super::time::{civil_from_days, days_from_civil, report_start_offset, weekday};
+use super::time::{
+    calendar_day, civil_from_days, day_of_year, days_from_civil, report_start_offset, weekday,
+};
 use crate::hydraulics::routing::{Router, RouterRefusal, RoutingReport};
 use crate::hydrology::groundwater::GwState;
 use crate::hydrology::infiltration::InfilFactors;
@@ -1480,15 +1482,7 @@ impl Simulation {
             // parcels' concentrations.
             if let Some(sq) = &mut self.surface_quality {
                 let day = (self.start_epoch + self.hydro_t + dt) / 86_400.0;
-                let doy = {
-                    let d = civil_from_days(day as i64);
-                    let jan1 = crate::model::options::Date {
-                        year: d.year,
-                        month: 1,
-                        day: 1,
-                    };
-                    (day as i64 - days_from_civil(jan1) + 1) as u32
-                };
+                let doy = day_of_year(calendar_day(day)) as u32;
                 let (ss, se) = (self.net.options.sweep_start, self.net.options.sweep_end);
                 let in_season = if ss <= se {
                     doy >= ss && doy <= se
@@ -1828,7 +1822,7 @@ impl Simulation {
     /// spanning from the previous day's maximum.
     fn climate_temperature(&self, t: f64) -> f64 {
         let st = &self.climate_state;
-        let hour = ((self.start_epoch + t) / 3600.0) % 24.0;
+        let hour = ((self.start_epoch + t) / 3600.0).rem_euclid(24.0);
         let pi = std::f64::consts::PI;
         let ta_f = if hour < st.hrsr {
             st.tmin + st.trng1 / 2.0 * (pi / st.dydif * (st.hrsr - hour)).sin()

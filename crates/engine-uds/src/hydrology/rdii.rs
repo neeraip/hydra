@@ -42,13 +42,15 @@ pub struct RdiiState {
 impl RdiiState {
     /// Build states for every `[RDII]` assignment.
     pub fn build_all(net: &Network) -> Vec<RdiiState> {
+        // The clamp only guards a hand-built model with no valid month.
+        let start = (net.options.start_date.month.clamp(1, 12) - 1) as usize;
         net.rdii
             .iter()
             .map(|r| {
                 let mk = |slot: usize| {
-                    // Initial depletion from the January entry, as the
-                    // run-start condition.
-                    let ia_used = net.unit_hydrographs[r.group].months[0][slot]
+                    // §4.3: the account opens with the depletion of the
+                    // month the run starts in.
+                    let ia_used = net.unit_hydrographs[r.group].months[start][slot]
                         .as_ref()
                         .map_or(0.0, |u| u.ia_init);
                     Triangle {
