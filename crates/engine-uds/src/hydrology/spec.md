@@ -346,14 +346,39 @@ against the offset-relative head in the file's rain-depth unit.
 > surfaceDepth * voidFrac` beside `f[SURF]` undivided by the void; the
 > other templates repeat the pair.*
 
+The underdrain draws only on the water standing above its own offset, less
+what exfiltration takes in the step. A drainage mat drains under the same
+limit, from its own floor. What percolates into the storage layer
+during the step counts toward that only when the layer is already full: with
+room to spare it joins the store, and drains from the next step on. A drain
+strong enough to take everything in one step would otherwise empty the layer
+and then wait for it to refill, and its flow would come in pulses. (Pulses
+remain where one step's delivery overfills the room above the offset.)
+
+A drain whose flow has stopped is closed, whatever stopped it, and opens
+again only when the head passes its opening threshold. The closing threshold
+may lie below the offset, where the drain runs out before reaching it.
+
+> **CORRESPONDENCE:** the predecessor also takes the storage layer's
+> evaporation off the drain's limit. Here evaporation draws on the whole
+> layer, below the offset too, and shares with the drain only where the
+> layer cannot supply both.
+
+> *Source: `lidproc.c` `biocellFluxRates`, `trenchFluxRates`,
+> `pavementFluxRates` ("limit underdrain flow by volume above drain
+> offset") and `barrelFluxRates`.*
+
 **The limiter cascade is normative.** Each flux is clipped to what its
 source supplies before the layer beneath is asked what it accepts —
 percolation by drainable water, exfiltration by delivery plus store, drain
-by standing volume, then evaporation, exfiltration, and drain scaled down
+by the volume above its offset, then evaporation, exfiltration, and drain scaled down
 together, by one factor, where the three sum to more than the storage
 layer's store plus delivery, percolation re-capped by storage freeboard plus
 outflow, intake last by soil voids plus soil outflow — and the
-saturated-saturated case collapses to the equal-flux rule. This ordering is
+saturated-saturated case collapses to the equal-flux rule: with storage full
+and the layer resting on it full too, exfiltration takes no more than that
+layer passes, the drain takes what remains of it, and neither draws on the
+store. This ordering is
 part of the model: it is what stops a saturated cell draining faster than
 its media pass water.
 
@@ -575,6 +600,9 @@ mixed, slow) with all parameters varying by calendar month, the month being
 that in which the rainfall *fell*, not the response month. Each triangle
 carries an **initial abstraction** account (capacity, initial depletion,
 dry-weather recovery rate) absorbing rainfall before convolution. The
+account opens with the initial depletion of the month in which the run
+starts, and it is one account for the whole run: a later month changes the
+capacity and the recovery rate but does not reset what is already used. The
 convolved per-area depth is scaled by a user sewershed area, which need not
 correspond to any parcel.
 

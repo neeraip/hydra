@@ -181,7 +181,7 @@ export function RunningCard({
             }}
           >
             {task.projectName}
-            <span style={{ color: "var(--text-tertiary)", fontWeight: 400 }}>
+            <span style={{ color: "var(--mark-faint)", fontWeight: 400 }}>
               {" "}
               /{" "}
             </span>

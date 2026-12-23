@@ -11,7 +11,9 @@
 
 use std::collections::HashMap;
 
-use super::time::{civil_from_days, days_from_civil, report_start_offset, weekday};
+use super::time::{
+    calendar_day, civil_from_days, day_of_year, days_from_civil, report_start_offset, weekday,
+};
 use crate::hydraulics::routing::{Router, RouterRefusal, RoutingReport};
 use crate::hydrology::groundwater::GwState;
 use crate::hydrology::infiltration::InfilFactors;
@@ -1368,8 +1370,8 @@ impl Simulation {
 
     /// Advance the §3 surface compartment in whole hydrology steps until
     /// it covers `period_end` (§10.1): the wet step while precipitation
-    /// or ponded water exists, the dry step otherwise, truncated at gage
-    /// recording boundaries.
+    /// or ponded water exists or a control measure drains, the dry step
+    /// otherwise, truncated at gage recording boundaries.
     fn advance_hydrology(&mut self, period_end: f64, routing_active: bool) {
         if self.runoff_in.is_some() && self.surface.is_some() {
             return self.replay_hydrology(period_end, routing_active);
@@ -1393,7 +1395,19 @@ impl Simulation {
                 Some(ifc) => ifc.inflows_at(epoch).iter().any(|(_, q)| *q > 0.0),
                 None => self.rdii.iter().any(|r| r.flow > 0.0),
             };
-            let wet = surface.is_wet(epoch) || rdii_wet;
+            let month = civil_from_days(calendar_day(epoch / 86_400.0)).month;
+            let m = (month - 1) as usize;
+            // §3.1/§3.3: the monthly conductivity adjustment and the
+            // recovery pattern both ride the infiltration factors.
+            let fac = InfilFactors {
+                conductivity: self.net.climate.adjust_conductivity[m],
+                recovery: self.pattern_factor(self.net.climate.recovery_pattern, self.hydro_t),
+            };
+            let t_now = self.hydro_t;
+            let patterns = |pat: Option<usize>| self.pattern_factor(pat, t_now);
+            let wet = surface.is_wet(epoch)
+                || rdii_wet
+                || surface.measures_draining(epoch, fac, &patterns, self.net.options.dry_step);
             let mut dt = if wet {
                 self.net.options.wet_step
             } else {
@@ -1411,19 +1425,8 @@ impl Simulation {
             // The day turns before anything reads its rates, so a step
             // applies the evaporation of the day it starts in.
             self.update_climate_day(self.hydro_t);
-            let month = {
-                let epoch_days = ((self.start_epoch + self.hydro_t) / 86_400.0).floor() as i64;
-                civil_from_days(epoch_days).month
-            };
-            let m = (month - 1) as usize;
             let evap = self.evaporation_rate(month);
             let rain_factor = self.net.climate.adjust_rainfall[m];
-            // §3.1/§3.3: the monthly conductivity adjustment and the
-            // recovery pattern both ride the infiltration factors.
-            let fac = InfilFactors {
-                conductivity: self.net.climate.adjust_conductivity[m],
-                recovery: self.pattern_factor(self.net.climate.recovery_pattern, self.hydro_t),
-            };
             let dry_only = self.net.climate.evaporate_dry_only;
             let snow_cl = self.snow_climate(m);
             // §4.1: storability caps on this step's infiltration.
@@ -1480,15 +1483,7 @@ impl Simulation {
             // parcels' concentrations.
             if let Some(sq) = &mut self.surface_quality {
                 let day = (self.start_epoch + self.hydro_t + dt) / 86_400.0;
-                let doy = {
-                    let d = civil_from_days(day as i64);
-                    let jan1 = crate::model::options::Date {
-                        year: d.year,
-                        month: 1,
-                        day: 1,
-                    };
-                    (day as i64 - days_from_civil(jan1) + 1) as u32
-                };
+                let doy = day_of_year(calendar_day(day)) as u32;
                 let (ss, se) = (self.net.options.sweep_start, self.net.options.sweep_end);
                 let in_season = if ss <= se {
                     doy >= ss && doy <= se
@@ -1828,7 +1823,7 @@ impl Simulation {
     /// spanning from the previous day's maximum.
     fn climate_temperature(&self, t: f64) -> f64 {
         let st = &self.climate_state;
-        let hour = ((self.start_epoch + t) / 3600.0) % 24.0;
+        let hour = ((self.start_epoch + t) / 3600.0).rem_euclid(24.0);
         let pi = std::f64::consts::PI;
         let ta_f = if hour < st.hrsr {
             st.tmin + st.trng1 / 2.0 * (pi / st.dydif * (st.hrsr - hour)).sin()
@@ -5637,5 +5632,105 @@ mod parcel_row_tests {
             assert_eq!(searched, parcel_row(&rows, pi), "parcel {pi}");
         }
         assert_eq!(None, parcel_row::<()>(&[], 0));
+    }
+}
+
+#[cfg(test)]
+mod draining_measure_tests {
+    use super::Simulation;
+    use crate::hydrology::infiltration::InfilFactors;
+
+    /// A level swale on half of a parcel, an hour of rain into a run whose
+    /// native soil takes `f_inf` mm/h at best: nothing but that infiltration
+    /// can take what it holds.
+    fn swale_after_rain(f_inf: f64) -> Simulation {
+        after_rain(f_inf, "T VS\nT SURFACE 300 0 0.1 0 3", "1 5000 10 0 0 0")
+    }
+
+    fn after_rain(f_inf: f64, control: &str, usage: &str) -> Simulation {
+        let inp = format!(
+            "[OPTIONS]\nFLOW_UNITS CMS\nINFILTRATION HORTON\n\
+             START_DATE 06/01/2024\nSTART_TIME 00:00\n\
+             END_DATE 06/01/2024\nEND_TIME 02:00\n\
+             WET_STEP 00:05:00\nDRY_STEP 01:00:00\nROUTING_STEP 60\n\
+             [RAINGAGES]\nG INTENSITY 1:00 1.0 TIMESERIES R\n\
+             [TIMESERIES]\nR 0:00 20\nR 1:00 0\n\
+             [SUBCATCHMENTS]\nS G O 1 0 100 1 0\n\
+             [SUBAREAS]\nS 0.01 0.1 1 5 100 OUTLET\n\
+             [INFILTRATION]\nS {f_inf} {f_inf} 4 7 0\n\
+             [OUTFALLS]\nO 19 FREE NO\n\
+             [LID_CONTROLS]\n{control}\n\
+             [LID_USAGE]\nS T {usage}\n"
+        );
+        let mut sim = crate::dialect::session::open(&inp).expect("open").0;
+        sim.run();
+        sim
+    }
+
+    /// Whether a measure drains at the run's end with every conductivity
+    /// scaled by the parcel's pattern, here `pattern`.
+    fn drains(sim: &Simulation, pattern: f64) -> bool {
+        let surface = sim.surface.as_ref().expect("surface");
+        surface.measures_draining(
+            sim.start_epoch + sim.hydro_t,
+            InfilFactors::default(),
+            &|_| pattern,
+            3600.0,
+        )
+    }
+
+    /// §10.1: a swale without its own infiltration state drains at the
+    /// parcel's rate, under the parcel's conductivity pattern.
+    #[test]
+    fn a_level_swale_drains_at_the_native_soils_rate() {
+        let sim = swale_after_rain(5.0);
+        assert!(drains(&sim, 1.0));
+        assert!(!drains(&sim, 0.0), "the pattern shuts the soil");
+        assert!(!drains(&swale_after_rain(0.0), 1.0), "tight soil");
+    }
+
+    /// §10.1: the month's conductivity adjustment decides here as it does in
+    /// the step. The soil it all but seals holds its pond, and the clock takes
+    /// the hour's dry step past the run's end.
+    #[test]
+    fn a_month_that_seals_the_soil_releases_the_clock() {
+        let cell = "T BC\nT SURFACE 150 0 0.1 1 5\nT SOIL 600 0.5 0.2 0.1 1 10 80\n\
+                    T STORAGE 300 0.75 0.5 0";
+        let end = |factor: &str| {
+            let usage = format!(
+                "1 10000 10 0 0 0\n[OPTIONS]\nEND_TIME 01:30\n\
+                 [ADJUSTMENTS]\nCONDUCTIVITY 1 1 1 1 1 {factor} 1 1 1 1 1 1"
+            );
+            after_rain(5.0, cell, &usage).hydro_t
+        };
+        assert_eq!(end("1"), 5400.0, "the pond is soaking in");
+        assert_eq!(end("0.000000001"), 7200.0, "the pond is held");
+    }
+
+    /// §10.1: a clogged pavement drains again once it is due to be cleaned.
+    #[test]
+    fn a_clogged_pavement_drains_when_it_regenerates() {
+        let paving = "T PP\nT SURFACE 50 0 0.1 0 5\nT PAVEMENT 100 0.15 0 100 1 1 1\n\
+                      T STORAGE 300 0.75 0 0";
+        let sim = after_rain(5.0, paving, "1 10000 10 0 0 0");
+        let surface = sim.surface.as_ref().expect("surface");
+        let at = |days: f64| {
+            surface.measures_draining(
+                sim.start_epoch + days * 86_400.0,
+                InfilFactors::default(),
+                &|_| 1.0,
+                3600.0,
+            )
+        };
+        assert!(!at(0.5), "clogged");
+        assert!(at(1.5), "cleaned after a day");
+    }
+
+    /// §10.1: a unit of no area, however full, has nothing to drain.
+    #[test]
+    fn a_measure_without_area_never_drains() {
+        let trench = "T IT\nT SURFACE 50 0 0.1 1 5\nT STORAGE 300 0.75 5 0";
+        assert!(drains(&after_rain(5.0, trench, "1 5000 10 100 0 0"), 1.0));
+        assert!(!drains(&after_rain(5.0, trench, "1 0 10 100 0 0"), 1.0));
     }
 }

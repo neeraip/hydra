@@ -598,7 +598,7 @@ export function ProjectsPage() {
               left: 8,
               top: "50%",
               transform: "translateY(-50%)",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               pointerEvents: "none",
             }}
           />

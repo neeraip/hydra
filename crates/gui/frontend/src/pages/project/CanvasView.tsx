@@ -2584,7 +2584,7 @@ export function CanvasView({ isActive = true }: { isActive?: boolean }) {
                     cursor: "pointer",
                     display: "inline-flex",
                     padding: 2,
-                    color: "var(--text-tertiary)",
+                    color: "var(--mark-faint)",
                   }}
                 >
                   <XMarkIcon style={{ width: 12, height: 12 }} />

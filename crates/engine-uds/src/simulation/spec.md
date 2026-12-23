@@ -22,12 +22,20 @@ hourly buckets, and always zero for a gage no parcel references); vertex
 depth, maximum depth, head, volume, and *lateral* inflow (not total); link
 flow, depth, velocity, status, setting, and time open or closed, with
 channels adding full-flow, full-depth, length, and slope; and simulation
-time, date, clock time, day, month, and day of year. Every time-valued
-comparison carries a half-step tolerance window for both equality and
-inequality. An attribute inapplicable to its object evaluates the premise
-false rather than raising an error — file semantics, adopted — but
-validation warns on a premise that can never hold, rather than leaving it
-silently inert.
+time, date, clock time, day, month, and day of year. Equality and
+inequality on a duration or a clock time (simulation time, clock time, time
+open or closed) carry a half-step tolerance window. An attribute
+inapplicable to its object evaluates the premise false rather than raising
+an error — file semantics, adopted — but validation warns on a premise that
+can never hold, rather than leaving it silently inert.
+
+The clock time is the time since midnight. The date, day, month, and day of
+year are those of the calendar day containing the instant: whole numbers,
+compared exactly and constant from one midnight to the next, so a premise
+on a date is true all through that day and `DATE > 06/01` is first true at
+midnight on 2 June. They hold for a run on any date, before the origin of
+the clock's day count included: the day containing an instant is the
+greatest whole day not after it.
 
 Premise comparisons — and the constant values in actions — read in the
 **file's unit system**, the same boundary rule as §14.6's expressions: the
@@ -149,6 +157,35 @@ hour and ended at five past lasts 240 seconds.
 > StartDateTime) * SECperDAY)`; the run loop's `NewRoutingTime <
 > RoutingDuration` in `swmm5.c:473`.*
 
+
+A control measure is **draining** when, over one dry step with nothing
+arriving and nothing evaporating, any flux within it or out of it would
+reach the minimum-runoff rate of 0.001 in/hr ($7.0556\times10^{-9}$ m/s):
+surface outflow, intake, pavement or soil percolation, exfiltration, or
+drain flow. It is judged from the measure's present state, so a run resumed
+from a checkpoint steps as an unbroken one does, a drain that will open
+within the coming dry step counts already, and a measure holding water that
+no longer moves does not hold the clock to its wet step.
+
+> **CORRESPONDENCE:** the predecessor asks the same question of the step
+> just taken, its inflow and its total evaporation included, and calls a
+> measure with initial saturation draining at the start. Evaporation is left
+> out here: it is a rate held constant over the step and is limited to the
+> water present, so a longer step loses little by it, where counting it
+> would hold the whole surface to the wet step for as long as any measure's
+> soil stayed moist. The predecessor also looks only at what crosses the
+> unit's boundary (inflow, surface outflow, drain flow, exfiltration), so
+> water moving between a measure's layers alone holds this engine's clock to
+> the wet step and not the predecessor's.
+>
+> *Source: `lidproc.c:432–441` (`HasWetLids`), `lid.c:1277`, and
+> `runoff.c:322`.*
+
+Every calendar quantity a forcing reads from these clocks, the hour of the
+day behind an interpolated daily temperature (§3.1) and the day of the year
+behind the sweeping season (§8.2) among them, is taken as §9.1 takes a
+rule's: it is right on any date, before the origin of the day count or
+after it.
 
 Per routing period: hydrology advances by whole hydrology steps until it
 covers the routing period's end; routing advances one trial step under §6.5's

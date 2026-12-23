@@ -13,7 +13,7 @@ listed here, each with the file that creates the dependency:
 - hydra-gui's Rust tests read three frontend files to check that hand-kept
   Rust and TypeScript lists agree (`RUST_READS_FRONTEND`).
 - The frontend tests read binary fixtures the Rust side writes
-  (`tests/fixtures/*.bin`).
+  (`crates/gui/tests/fixtures/*.bin`).
 - PNPM CI regenerates the CRS catalog, which the GUI embeds.
 - The GUI embeds the licence texts (`LICENSE`, `COMMERCIAL_LICENSE.md`).
 
@@ -73,7 +73,7 @@ NOT_INERT = {
 
 # Read by both sides.
 BOTH = (
-    "tests/fixtures/*.bin",
+    "crates/gui/tests/fixtures/*.bin",
     "crates/gui/resources/crs-catalog.json",
 )
 

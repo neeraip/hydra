@@ -320,7 +320,7 @@ export function NetworkListRow({
             background: "none",
             border: "none",
             cursor: "pointer",
-            color: "var(--text-tertiary)",
+            color: "var(--mark-faint)",
             display: "flex",
             padding: 0,
           }}

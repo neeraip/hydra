@@ -379,7 +379,7 @@ function ComponentRow({
               alignItems: "center",
               border: "none",
               background: "transparent",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               cursor: "pointer",
               padding: 2,
             }}

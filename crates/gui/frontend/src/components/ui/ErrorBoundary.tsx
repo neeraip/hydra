@@ -247,7 +247,7 @@ export class ErrorBoundary extends Component<Props, State> {
               background: "transparent",
               color: copied
                 ? "var(--text-secondary, #9898a6)"
-                : "var(--text-tertiary, #6e6e7c)",
+                : "var(--text-tertiary, #9494aa)",
               fontSize: "var(--text-lg)",
               fontFamily: "inherit",
               cursor: "pointer",
@@ -342,7 +342,7 @@ export class ErrorBoundary extends Component<Props, State> {
                       style={{
                         fontFamily: "var(--font-mono, monospace)",
                         fontSize: "var(--text-sm)",
-                        color: "var(--text-tertiary, #6e6e7c)",
+                        color: "var(--text-tertiary, #9494aa)",
                         margin: 0,
                         whiteSpace: "pre-wrap",
                         wordBreak: "break-all",
@@ -379,7 +379,7 @@ export class ErrorBoundary extends Component<Props, State> {
                       style={{
                         fontFamily: "var(--font-mono, monospace)",
                         fontSize: "var(--text-sm)",
-                        color: "var(--text-tertiary, #6e6e7c)",
+                        color: "var(--text-tertiary, #9494aa)",
                         margin: 0,
                         whiteSpace: "pre-wrap",
                         wordBreak: "break-all",

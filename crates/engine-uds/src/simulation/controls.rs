@@ -602,24 +602,14 @@ impl Controls {
                 LinkAttr::Slope => r.chan_full_attrs(l)?.3,
             },
             Source::Sim(attr) => {
-                let clock = view.date_days.fract();
+                let today = super::time::calendar_day(view.date_days);
                 match attr {
                     SimAttr::Time => view.elapsed / 86_400.0,
-                    SimAttr::Date => view.date_days,
-                    SimAttr::ClockTime => clock,
-                    SimAttr::Day => f64::from(super::time::weekday(view.date_days as i64) + 1),
-                    SimAttr::Month => {
-                        f64::from(super::time::civil_from_days(view.date_days as i64).month)
-                    }
-                    SimAttr::DayOfYear => {
-                        let d = super::time::civil_from_days(view.date_days as i64);
-                        let jan1 = super::time::days_from_civil(crate::model::options::Date {
-                            year: d.year,
-                            month: 1,
-                            day: 1,
-                        });
-                        (view.date_days as i64 - jan1 + 1) as f64
-                    }
+                    SimAttr::Date => today as f64,
+                    SimAttr::ClockTime => super::time::day_fraction(view.date_days),
+                    SimAttr::Day => f64::from(super::time::weekday(today) + 1),
+                    SimAttr::Month => f64::from(super::time::civil_from_days(today).month),
+                    SimAttr::DayOfYear => super::time::day_of_year(today) as f64,
                 }
             }
         })

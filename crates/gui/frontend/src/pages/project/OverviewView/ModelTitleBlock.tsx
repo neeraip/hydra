@@ -79,7 +79,7 @@ export function ModelTitleBlock() {
     border: "none",
     padding: 2,
     cursor: "pointer",
-    color: "var(--text-tertiary)",
+    color: "var(--mark-faint)",
     display: "inline-flex",
     alignItems: "center",
   };

@@ -20,6 +20,10 @@
  * these menus sit inside modal panels that call `stopPropagation` on
  * mousedown — a bubble-phase listener above them never sees the click at
  * all.
+ *
+ * Being outside the dialog also puts the menu outside its Tab ring, so the
+ * menu looks after focus itself: into the first item on open, between items
+ * with the arrow keys, and back to the trigger on the way out.
  */
 
 import { EllipsisHorizontalIcon } from "@heroicons/react/16/solid";
@@ -31,7 +35,9 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { focusableWithin } from "./dialogFocus";
 import { claimExclusive, releaseExclusive } from "./exclusiveOpen";
+import { menuFocusIndex } from "./menuFocus";
 
 export interface RowMenuItem {
   /** Menu entry label. Also the accessible name. */
@@ -100,6 +106,13 @@ export function RowMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
 
+  // Every way out that is not a click elsewhere, which puts focus where the
+  // click landed.
+  const closeToTrigger = useCallback(() => {
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }, []);
+
   // Position against the trigger's viewport rect, flipping to the opposite
   // side when the preferred one would leave the window.
   useLayoutEffect(() => {
@@ -137,6 +150,15 @@ export function RowMenu({
     });
   }, [open, placement]);
 
+  // Waits for the position: until then the menu is hidden, and a hidden
+  // element cannot take focus.
+  const placed = pos !== null;
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!open || !placed || !menu) return;
+    (focusableWithin(menu)[0] ?? menu).focus({ preventScroll: true });
+  }, [open, placed]);
+
   // Hold the exclusive slot for exactly as long as this menu is open, and
   // give it up on unmount so a closing row cannot block the next menu.
   useEffect(() => {
@@ -154,16 +176,28 @@ export function RowMenu({
       setOpen(false);
     }
     function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
+      // Tab closes rather than moves: the menu is at the end of the body, so
+      // the next stop from inside it is nowhere near the row.
+      if (e.key === "Escape" || e.key === "Tab") {
+        e.preventDefault();
         e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
+        closeToTrigger();
+        return;
       }
+      const menu = menuRef.current;
+      if (!menu) return;
+      const stops = focusableWithin(menu);
+      const at = stops.findIndex((el) => el === document.activeElement);
+      const next = menuFocusIndex(e.key, at, stops.length);
+      if (next === null) return;
+      e.preventDefault();
+      e.stopPropagation();
+      stops[next].focus({ preventScroll: true });
     }
     // A scroll or resize moves the trigger out from under the menu; closing
     // beats re-measuring on every frame for something this short-lived.
     function onReflow() {
-      setOpen(false);
+      closeToTrigger();
     }
     // Capture phase: modal panels stop mousedown from bubbling, so a
     // bubble-phase listener here would never fire inside one.
@@ -177,7 +211,7 @@ export function RowMenu({
       window.removeEventListener("scroll", onReflow, true);
       window.removeEventListener("resize", onReflow);
     };
-  }, [open]);
+  }, [open, closeToTrigger]);
 
   // The separator opens the group of entries that take something away,
   // whether they are marked as caution or as destructive.
@@ -191,7 +225,7 @@ export function RowMenu({
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => (open ? closeToTrigger() : setOpen(true))}
         data-tooltip={open ? undefined : label}
         style={{
           display: "inline-flex",
@@ -223,6 +257,8 @@ export function RowMenu({
           <div
             ref={menuRef}
             role="menu"
+            tabIndex={-1}
+            aria-label={label}
             style={{
               position: "fixed",
               top: pos?.top ?? -9999,
@@ -259,7 +295,7 @@ export function RowMenu({
                   role="menuitem"
                   disabled={item.disabled}
                   onClick={() => {
-                    setOpen(false);
+                    closeToTrigger();
                     item.onSelect();
                   }}
                   style={{
@@ -271,7 +307,7 @@ export function RowMenu({
                     borderRadius: 5,
                     background: "transparent",
                     color: item.disabled
-                      ? "var(--text-tertiary)"
+                      ? "var(--mark-faint)"
                       : item.danger
                         ? "var(--status-error)"
                         : item.warning

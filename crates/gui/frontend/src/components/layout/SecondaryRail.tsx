@@ -280,7 +280,7 @@ export function SecondaryRail() {
           border: "1px solid var(--border)",
           borderLeft: "none",
           background: "var(--bg-rail)",
-          color: "var(--text-tertiary)",
+          color: "var(--mark-faint)",
           cursor: "pointer",
           display: "flex",
           alignItems: "center",
@@ -298,7 +298,7 @@ export function SecondaryRail() {
         }}
         onMouseLeave={(e) => {
           const el = e.currentTarget as HTMLButtonElement;
-          el.style.color = "var(--text-tertiary)";
+          el.style.color = "var(--mark-faint)";
           el.style.background = "var(--bg-rail)";
         }}
       >

@@ -38,6 +38,29 @@ pub fn weekday(days: i64) -> u32 {
     (days + 4).rem_euclid(7) as u32
 }
 
+/// The calendar day holding an instant given in days from the civil epoch
+/// (§9.1). Rounded down, since the count is negative before 1970 and
+/// rounding toward zero would answer with the next day.
+pub(crate) fn calendar_day(days: f64) -> i64 {
+    days.floor() as i64
+}
+
+/// The fraction of its calendar day elapsed at an instant given in days
+/// from the civil epoch, on either side of it (§9.1).
+pub(crate) fn day_fraction(days: f64) -> f64 {
+    days - days.floor()
+}
+
+/// Day of the year of a day count, 1 January being 1.
+pub(crate) fn day_of_year(day: i64) -> i64 {
+    let jan1 = Date {
+        year: civil_from_days(day).year,
+        month: 1,
+        day: 1,
+    };
+    day - days_from_civil(jan1) + 1
+}
+
 /// Seconds from the simulation start to the report start (§11.2).
 ///
 /// Two things read this and they must agree: the router gates its
