@@ -219,18 +219,15 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
     };
 
     // ── Open: parse, validate, build ──────────────────────────────────────────
-    // A model with an external mesh cannot run yet (§1.8), so the mesh
-    // path needs no combination with the climate and rain paths: it
-    // exists so the refusal and IGNORE_2D behaviours see the real mesh.
-    let opened = match (&mesh_text, &rain_iface) {
-        (Some(mesh), _) => hydra::swmm::session::open_with_overland_mesh(&text, mesh),
-        (None, Some(bytes)) => {
-            hydra::swmm::session::open_with_rain_interface(&text, climate_records, bytes)
-        }
-        (None, None) => {
-            hydra::swmm::session::open_with_rain_records(&text, climate_records, rain_files)
-        }
-    };
+    let opened = hydra::swmm::session::open_with_auxiliaries(
+        &text,
+        hydra::swmm::session::Auxiliaries {
+            climate_records,
+            rain_files,
+            rain_interface: rain_iface.as_deref(),
+            overland_mesh: mesh_text.as_deref(),
+        },
+    );
     let (mut sim, diags, findings) = match opened {
         Ok(session) => session,
         Err(hydra::swmm::session::OpenError::Parse(diags)) => {

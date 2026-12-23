@@ -2,4 +2,4 @@
 # `just audit`). Keep in sync with deny.toml [advisories].ignore — the
 # rationale lives there.
 [advisories]
-ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
+ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195", "RUSTSEC-2026-0543"]

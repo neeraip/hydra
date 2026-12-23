@@ -580,7 +580,11 @@ mod tests {
             head: 10.0,
             ..NodeState::default()
         }];
-        let link_states = vec![open_state()]; // currently open; but close differs
+        // Already open: the winning open changes nothing, and the losing close
+        // must not apply in its place.
+        assert!(eval_rules(&net, &node_states, &[open_state()], 0.0).is_none());
+
+        let link_states = vec![link_in(LinkStatus::Closed, 1.0)];
         let result = eval_rules(&net, &node_states, &link_states, 0.0);
         assert!(result.is_some());
         let (actions, _) = result.unwrap();
@@ -589,6 +593,169 @@ mod tests {
             matches!(status_action.1, ActionValue::Status(LinkStatus::Open)),
             "higher priority (2.0) rule that opens should win over priority 1.0 close rule"
         );
+    }
+
+    /// Evaluates `rules` with link 1 in `state`. Node 1's head is 10 m, so
+    /// [`always`] holds and [`never`] does not.
+    fn eval_on_link(
+        rules: Vec<crate::Rule>,
+        state: LinkState,
+    ) -> Option<(Vec<(usize, ActionValue)>, bool)> {
+        let mut net = minimal_network();
+        net.rules = rules;
+        let node_states = vec![NodeState {
+            head: 10.0,
+            ..NodeState::default()
+        }];
+        eval_rules(&net, &node_states, &[state], 0.0)
+    }
+
+    fn always() -> Vec<Premise> {
+        vec![head_premise(1, PremiseOperator::Ge, 0.0, None)]
+    }
+
+    fn never() -> Vec<Premise> {
+        vec![head_premise(1, PremiseOperator::Gt, 100.0, None)]
+    }
+
+    fn setting_action(link: usize, value: f64) -> RuleAction {
+        RuleAction {
+            link,
+            value: ActionValue::Setting(value),
+        }
+    }
+
+    fn link_in(status: LinkStatus, setting: f64) -> LinkState {
+        LinkState {
+            status,
+            setting,
+            ..open_state()
+        }
+    }
+
+    /// Asserts that link 1 takes a single action, a status.
+    fn assert_only_status(actions: &[(usize, ActionValue)], want: LinkStatus) {
+        assert!(
+            matches!(actions, [(0, ActionValue::Status(s))] if *s == want),
+            "expected only {want:?}, got {actions:?}"
+        );
+    }
+
+    /// Asserts that link 1 takes a single action, a setting.
+    fn assert_only_setting(actions: &[(usize, ActionValue)], want: f64) {
+        assert!(
+            matches!(actions, [(0, ActionValue::Setting(v))] if *v == want),
+            "expected only setting {want}, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn rule_status_and_setting_on_one_link_conflict() {
+        // §4.2.3: conflicts are per link. Status and setting used to be
+        // resolved separately, so both applied and the loser took effect.
+        let hi = make_rule(5.0, always(), vec![close_action(1)], vec![]);
+        let lo = make_rule(1.0, always(), vec![setting_action(1, 1.1)], vec![]);
+        for rules in [vec![hi.clone(), lo.clone()], vec![lo, hi]] {
+            let (actions, _) = eval_on_link(rules, open_state()).expect("the close applies");
+            assert_only_status(&actions, LinkStatus::Closed);
+        }
+    }
+
+    #[test]
+    fn rule_then_that_changes_nothing_still_outranks_lower_else() {
+        // §4.2.3: no-op winners are dropped after resolution. Dropping them
+        // first let the ELSE close the link the priority 5 rule holds open.
+        let rules = vec![
+            make_rule(5.0, always(), vec![open_action(1)], vec![]),
+            make_rule(1.0, never(), vec![], vec![close_action(1)]),
+        ];
+        assert!(eval_on_link(rules.clone(), open_state()).is_none());
+
+        // From closed, the same rules open the link.
+        let (actions, fired) =
+            eval_on_link(rules, link_in(LinkStatus::Closed, 1.0)).expect("the open applies");
+        assert!(fired);
+        assert_only_status(&actions, LinkStatus::Open);
+    }
+
+    #[test]
+    fn rule_higher_priority_else_beats_lower_then() {
+        let rules = vec![
+            make_rule(1.0, always(), vec![close_action(1)], vec![]),
+            make_rule(5.0, never(), vec![], vec![open_action(1)]),
+        ];
+        assert!(eval_on_link(rules.clone(), open_state()).is_none());
+
+        let (actions, fired) =
+            eval_on_link(rules, link_in(LinkStatus::Closed, 1.0)).expect("the ELSE applies");
+        assert!(!fired, "the winning action is an ELSE");
+        assert_only_status(&actions, LinkStatus::Open);
+    }
+
+    #[test]
+    fn rule_priority_tie_goes_to_the_first_listed_action() {
+        // Between rules, whichever clause each contributes.
+        let then_close = make_rule(1.0, always(), vec![close_action(1)], vec![]);
+        let else_set = make_rule(1.0, never(), vec![], vec![setting_action(1, 1.5)]);
+        let (actions, _) =
+            eval_on_link(vec![then_close.clone(), else_set.clone()], open_state()).unwrap();
+        assert_only_status(&actions, LinkStatus::Closed);
+        let (actions, _) = eval_on_link(vec![else_set, then_close], open_state()).unwrap();
+        assert_only_setting(&actions, 1.5);
+
+        // Within one rule.
+        let both = make_rule(
+            1.0,
+            always(),
+            vec![setting_action(1, 1.5), close_action(1)],
+            vec![],
+        );
+        let (actions, _) = eval_on_link(vec![both], open_state()).unwrap();
+        assert_only_setting(&actions, 1.5);
+    }
+
+    #[test]
+    fn rule_actions_on_other_links_survive_a_conflict() {
+        // Link 1's no-op winner is dropped; link 2's low-priority ELSE,
+        // which nothing contests, still applies.
+        let mut net = minimal_network();
+        let mut second = net.links[0].clone();
+        second.base.id = "P2".into();
+        second.base.index = 2;
+        net.links.push(second);
+        net.rules = vec![
+            make_rule(5.0, always(), vec![open_action(1)], vec![]),
+            make_rule(1.0, never(), vec![], vec![close_action(1), close_action(2)]),
+        ];
+        let node_states = vec![NodeState {
+            head: 10.0,
+            ..NodeState::default()
+        }];
+        let (actions, fired) =
+            eval_rules(&net, &node_states, &[open_state(), open_state()], 0.0).unwrap();
+        assert!(!fired, "the only action left is an ELSE");
+        assert!(matches!(
+            actions[..],
+            [(1, ActionValue::Status(LinkStatus::Closed))]
+        ));
+
+        // With link 1 closed both actions apply, and one of them is a THEN.
+        let states = [link_in(LinkStatus::Closed, 1.0), open_state()];
+        let (actions, fired) = eval_rules(&net, &node_states, &states, 0.0).unwrap();
+        assert!(fired);
+        assert_eq!(actions.len(), 2);
+    }
+
+    #[test]
+    fn rule_setting_on_a_pipe_counts_as_its_status() {
+        // §4.2.3: a pipe closed by a status action keeps its stored setting,
+        // so comparing settings alone would call this reopening a no-op.
+        let set = |v| vec![make_rule(1.0, always(), vec![setting_action(1, v)], vec![])];
+        assert!(eval_on_link(set(1.0), link_in(LinkStatus::Closed, 1.0)).is_some());
+        assert!(eval_on_link(set(1.0), link_in(LinkStatus::Open, 1.0)).is_none());
+        // Zero means closed.
+        assert!(eval_on_link(set(0.0), link_in(LinkStatus::Open, 0.0)).is_some());
+        assert!(eval_on_link(set(0.0), link_in(LinkStatus::Closed, 0.0)).is_none());
     }
 
     #[test]
