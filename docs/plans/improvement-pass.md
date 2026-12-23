@@ -1,8 +1,9 @@
 # Improvement pass: ranked backlog
 
 **State (2026-12-22):** items 1 to 17 and the follow-ups under "Added during the
-pass" are done. Their pull requests are under "Pull requests". Items 18 to 39
-are not approved, and the open questions need an owner's answer.
+pass" are done, and so are items 18 to 29, 31, 32, 35, 37 and 38. Their pull
+requests are under "Pull requests". Items 30, 33, 34, 36 and 39 are not
+approved, and the open questions need an owner's answer.
 
 **Surveyed at:** `c2de029d` (library 17.0.2, GUI 4.0.1).
 
@@ -242,30 +243,30 @@ NaN and infinity are refused.
 
 ## Next in line
 
-| # | Item | What is wrong | Where | Size | Evidence | Changes |
-|---|---|---|---|---|---|---|
-| 18 | interop9 | SWMM export leaves LID report paths and 2D names unquoted, so names with spaces break the saved file | `inp_writer.rs:1574`, `:2684`, `:2741` | S | R (LID) | export |
-| 19 | surface4 | CI skips the frontend decoder tests when their Rust-written fixtures change | `scripts/ci_changes.py:76` | S | R | - |
-| 20 | surface6 | `hydra report` accepts results from a different model and exits 0 | `report_cmd.rs:147` | S | R | refuses |
-| 21 | wds7 | The quality mass balance ignores reservoir inflow (Net1 reads 1.76, should be about 1) | `quality/transport.rs:320` | S | R | report |
-| 22 | wds6 | The water balance uses different flows from the tank update (ratios of 0.968 to 1.044) | `simulation/lifecycle.rs:722` | M | R | report, numbers (D4) |
-| 23 | perf4 | Drainage results metadata is read unbuffered (62.0 ms to 2.1 ms per call) | `interop-swmm` `out_reader.rs:151` | S | R | - |
-| 24 | uds7 | RDII initial abstraction always uses January, a factor of two in the test model | `hydrology/rdii.rs:51` | S | R | numbers |
-| 25 | uds6 | Runs before 1970 get wrong air temperature, sweeping day and rule times | `engine.rs:1772`, `:1434`; `controls.rs:605` | S | R | numbers |
-| 26 | uds9 | `SIMULATION DATE =` is true only for an instant at midnight | `controls.rs:608` | S | R | numbers |
-| 27 | wds8 | Rule tolerance is 0.001 m³/s, so `FLOW BELOW 10` fires at 22 GPM | `controls/premises.rs:170` | S | R | numbers (D5) |
-| 28 | wds9 | `CLOCKTIME =` fires only if a rule step lands on that time | `controls/premises.rs:183` | M | R | numbers (D5) |
-| 29 | uds5 | The dry step is used while LIDs still drain, so outflow is 13 to 18% low | `hydrology/runoff.rs:553` | S | C | numbers |
-| 30 | uds8 | Releasing an injected link setting never restores the model's own | `engine.rs:1171` | S | R | SDK (D3) |
-| 31 | wds5 | Quality is scrambled when a pipe stops before reversing. EPANET does the same | `quality/mod.rs:220` | S | R | numbers (D7) |
-| 32 | gui5 | Row menus cannot be used by keyboard inside dialogs | `RowMenu.tsx:222` | S | R | - |
-| 33 | surface5 | Three of six SDK doc examples do not compile, and nothing checks them | `docs/src/sdk/examples.md:79`, `:118`, `:150` | M | A | - |
-| 34 | surface7 | `hydra report` panics on a closed pipe, and its errors use two formats | `report_cmd.rs:270` | S | R | stderr text |
-| 35 | gui7 | Archive review says a file is missing when the import will carry it | `archive.rs:581` | S | R | - |
-| 36 | wds10 | A pump at zero speed is counted as running (100% against EPANET's 66.7%) | `accounting/energy.rs:70` | S | R | report |
-| 37 | gui8 | Deleting a project while its queued run opens leaves results behind | `run_queue.rs:820` | S | A | - |
-| 38 | gui6 | A colour marked "decorative only" is used for text, at 2.1:1 to 3.2:1 contrast | `app.css:100` | M | A | look (needs a visual check) |
-| 39 | perf6 | The GUI rebuilds its view and id maps for each period request. Only after perf4 | `commands/results.rs:426` | M | A | - |
+| # | Item | What is wrong | Where | Size | Evidence | Changes | State |
+|---|---|---|---|---|---|---|---|
+| 18 | interop9 | SWMM export leaves LID report paths and 2D names unquoted, so names with spaces break the saved file | `inp_writer.rs:1574`, `:2684`, `:2741` | S | R (LID) | export | #217 |
+| 19 | surface4 | CI skips the frontend decoder tests when their Rust-written fixtures change | `scripts/ci_changes.py:76` | S | R | - | #218 |
+| 20 | surface6 | `hydra report` accepts results from a different model and exits 0 | `report_cmd.rs:147` | S | R | refuses | #219 |
+| 21 | wds7 | The quality mass balance ignores reservoir inflow (Net1 reads 1.76, should be about 1) | `quality/transport.rs:320` | S | R | report | #225 |
+| 22 | wds6 | The water balance uses different flows from the tank update (ratios of 0.968 to 1.044) | `simulation/lifecycle.rs:722` | M | R | report, numbers (D4) | #225 |
+| 23 | perf4 | Drainage results metadata is read unbuffered (62.0 ms to 2.1 ms per call) | `interop-swmm` `out_reader.rs:151` | S | R | - | #217 |
+| 24 | uds7 | RDII initial abstraction always uses January, a factor of two in the test model | `hydrology/rdii.rs:51` | S | R | numbers | #222 |
+| 25 | uds6 | Runs before 1970 get wrong air temperature, sweeping day and rule times | `engine.rs:1772`, `:1434`; `controls.rs:605` | S | R | numbers | #222 |
+| 26 | uds9 | `SIMULATION DATE =` is true only for an instant at midnight | `controls.rs:608` | S | R | numbers | #222 |
+| 27 | wds8 | Rule tolerance is 0.001 m³/s, so `FLOW BELOW 10` fires at 22 GPM | `controls/premises.rs:170` | S | R | numbers (D5) | #224 |
+| 28 | wds9 | `CLOCKTIME =` fires only if a rule step lands on that time | `controls/premises.rs:183` | M | R | numbers (D5) | #224 |
+| 29 | uds5 | The dry step is used while LIDs still drain, so outflow is 13 to 18% low | `hydrology/runoff.rs:553` | S | C | numbers | #223 |
+| 30 | uds8 | Releasing an injected link setting never restores the model's own | `engine.rs:1171` | S | R | SDK (D3) | not approved |
+| 31 | wds5 | Quality is scrambled when a pipe stops before reversing. EPANET does the same | `quality/mod.rs:220` | S | R | numbers (D7) | #225 |
+| 32 | gui5 | Row menus cannot be used by keyboard inside dialogs | `RowMenu.tsx:222` | S | R | - | #221 |
+| 33 | surface5 | Three of six SDK doc examples do not compile, and nothing checks them | `docs/src/sdk/examples.md:79`, `:118`, `:150` | M | A | - | not approved |
+| 34 | surface7 | `hydra report` panics on a closed pipe, and its errors use two formats | `report_cmd.rs:270` | S | R | stderr text | not approved |
+| 35 | gui7 | Archive review says a file is missing when the import will carry it | `archive.rs:581` | S | R | - | #220 |
+| 36 | wds10 | A pump at zero speed is counted as running (100% against EPANET's 66.7%) | `accounting/energy.rs:70` | S | R | report | not approved |
+| 37 | gui8 | Deleting a project while its queued run opens leaves results behind | `run_queue.rs:820` | S | A | - | #220 |
+| 38 | gui6 | A colour marked "decorative only" is used for text, at 2.1:1 to 3.2:1 contrast | `app.css:100` | M | A | look (needs a visual check) | #221 |
+| 39 | perf6 | The GUI rebuilds its view and id maps for each period request. Only after perf4 | `commands/results.rs:426` | M | A | - | not approved |
 
 A docs fix can ride along with any library branch: AGENTS.md gives the SWMM
 interop spec as `crates/engine-uds/src/interop/spec.md`, which does not exist.
@@ -309,6 +310,15 @@ It is `crates/interop-swmm/src/spec.md`.
 | #211 | 2D results: disk errors and resumed runs, engine and CLI |
 | #214 | the same, GUI |
 | #215 | interop6, interop7 |
+| #217 | interop9, perf4 (items 18, 23) |
+| #218 | surface4 (item 19) |
+| #219 | surface6 (item 20) |
+| #220 | gui7, gui8 (items 35, 37), and question 28 |
+| #221 | gui5, gui6 (items 32, 38) |
+| #222 | uds7, uds6, uds9 (items 24, 25, 26) |
+| #223 | uds5 (item 29) and the LID drain limit |
+| #224 | wds8, wds9 (items 27, 28), question 29, and `DISABLED` rules |
+| #225 | wds7, wds6, wds5 (items 21, 22, 31) |
 
 ## Measurements
 
@@ -362,6 +372,15 @@ merged build. The water distribution byte gate is identical on all 11 models.
   results are written no longer discards the network results, and a resumed
   run's surface lines up with its timeline. #211 and #214.
 - **Aquifers match SWMM's refusals** (owner's choice). #210.
+- **LID drains stop at their own outlet** (owner's choice). A drain takes only
+  the water above its offset, and the step's percolation only when the storage
+  layer is full, as in SWMM. A strong drain used to empty the layer in one step
+  and run in pulses. Results change for LIDs with strong drains. #223.
+- **`DISABLED` switches an EPANET rule off** (owner's choice). A new public field
+  on `Rule`, marked as breaking. #224.
+- **FIFO and LIFO tanks keep the water that fills them.** They used to lose the
+  whole inflow of a step that reached the rim, and could then report zero. Found
+  in review of item 22. #225.
 
 ## What a reviewer should know
 
@@ -430,8 +449,6 @@ they are outside the approved items.
 18. EPANET export: a rule with several actions repeats THEN (EPANET error 221),
     and pressure-driven options are dropped when the model is demand-driven.
 19. EPANET import: settled by items 16 and 17, except:
-    - `DISABLED` on a rule is read but does not switch the rule off. That needs
-      a new public field on `Rule`.
     - EPANET refuses a pump `POWER` of 0 or less and a negative `SPEED`. Hydra
       accepts them, because the GUI can create them and a saved project would
       stop opening.
@@ -447,8 +464,8 @@ they are outside the approved items.
 22. Settled by #211 and #214.
 23. A failed load keeps the previous network in memory behind the error.
 24. The GUI and demo do not use the new `open_with_auxiliaries`.
-25. Settled by #211 and #214. The surface from before a resume is still lost,
-    because the GUI discards a cancelled run's 2D file.
+25. Settled by #211 and #214. The surface from before a resume is lost, because
+    the GUI discards a cancelled run's 2D file. The owner chose to leave this.
 26. If an old `results.2d.out` cannot be deleted (a Windows file lock), the GUI
     can show it as the new run's surface.
 27. Undoing a role change away from a weir is probably refused: the editor reads
@@ -456,13 +473,8 @@ they are outside the approved items.
     `uds_create.rs:354`). By reading, not run.
 
 **Found while reviewing the EPANET reader**
-28. **Fix soon.** The GUI accepts a pipe named `[A]`. The saved file then reads
-    that line as a section header, so the pipe and every pipe after it are lost
-    on reopening. A junction named `[A]` makes the file unopenable. The GUI
-    should refuse an ID that begins with `[` (`mutations.rs:1255`).
-29. **Fix soon.** `[REACTIONS] Bulk 10 20 -0.5` sets pipe 10 to 20. EPANET sets
-    pipes 10 to 20 to -0.5. `Wall` and `Tank` lines share the fault. Fixing it
-    changes results.
+28. Settled by #220.
+29. Settled by #224.
 30. `[ENERGY] Global Effic 50`, the spelling EPANET itself saves, is ignored.
     So are `Glob Price`, `Pump PU1 Effi`, `Limiting Pot` and `Roughness Corr`.
 31. `Viscosity -1` and `Specific Gravity 0` open, though EPANET refuses them. An
@@ -471,6 +483,29 @@ they are outside the approved items.
 32. EPANET opens these and Hydra refuses them: a pipe line of three fields, a
     valve line of five, `*` as a source pattern, `Global Bulk Coeff -0.5`,
     `Units LPSX`, and `Viscosity` with no value.
+
+**Found in the second batch**
+
+33. Reports read EPANET results by position, so a results file that lists
+    elements in another order than the model can be mislabelled.
+34. Sunrise and sunset leave out SWMM's longitude correction, and a `DAYOFYEAR`
+    rule does not accept `mm/dd`.
+35. `--text-disabled` still colours some text meant to be read: the task tray,
+    dates in the project switcher, the count of older history, and headings on
+    the crash screen. Text dimmed by opacity was not measured.
+36. A model title line such as `[JUNCTIONS]` may corrupt the saved file. Not run.
+37. The Projects page row menu (`ContextMenu.tsx`) and three others (new
+    project, units, canvas background) have no arrow keys.
+38. Permeable pavement gives up to 12% more runoff than SWMM in small test
+    models, mostly with a soil layer. The cause is not known.
+39. Green roofs, all shown with a test: initial saturation never fills the
+    drainage mat, though SWMM fills it. A roof given both a `STORAGE` and a
+    `DRAINMAT` line loses the storage line's initial water in the first step. A
+    `DRAIN` line replaces the mat's flow, though SWMM ignores that line.
+40. Smaller water distribution gaps: emitter and leakage outflow is not charged
+    to the mass balance, LIFO tanks leave a gap of about 0.3% in it, `DRAINTIME`
+    rules differ from EPANET while a tank fills, and the GUI rule table does not
+    show that a rule is disabled.
 
 ## Rejected
 
