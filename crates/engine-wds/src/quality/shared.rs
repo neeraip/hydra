@@ -82,6 +82,17 @@ pub struct QualityState {
     pub(super) trace_node: Option<usize>,
 }
 
+#[cfg(test)]
+impl QualityState {
+    /// The volume stored in the completely mixed tank at `node`.
+    pub fn mixed_tank_volume(&self, node: usize) -> f64 {
+        match &self.tank_quality[node] {
+            Some(TankQuality::Cstr { volume, .. }) => *volume,
+            other => panic!("not a completely mixed tank: {other:?}"),
+        }
+    }
+}
+
 /// Returns the outflow concentration of a tank's quality state.
 pub(super) fn tank_outflow_conc(tq: &TankQuality) -> f64 {
     match tq {

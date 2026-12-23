@@ -40,6 +40,14 @@ update_sources() // §6.6 — apply source injection overrides
 t_q ← t_q + δt
 ```
 
+**Flow field.** One flow field holds for the whole period, and it is the one the period's tank volumes were advanced with ([simulation spec](../simulation/spec.md) §5.3). Where the trapezoidal corrector advanced a tank, every link flow and every tank net flow is the mean of the opening and closing values,
+
+$$\bar{Q}_k = \tfrac{1}{2}\left(Q_k^{t} + Q_k^{*}\right), \qquad \bar{Q}_{\text{net}} = \tfrac{1}{2}\left(Q_{\text{net}}^{t} + Q_{\text{net}}^{*}\right).$$
+
+Otherwise it is the opening solve's. A mean of two balanced flow fields is balanced, so every junction still passes on exactly what it receives, and the volume of water each link carries is the volume that filled or drained the tanks. Junction demands are taken at their opening rates, as in the flow balance (simulation spec §7.2).
+
+> **DEVIATION from EPANET:** EPANET moves constituent with the opening flows alone. That matches its own first-order tank update, but it would not match Hydra's corrected volumes: the water stored by the quality engine would drift away from the hydraulic volume, without limit over a long run, and dilution and age with it.
+
 Flow directions do not change within the hydraulic period. If any pipe flow direction changed from the previous hydraulic period, the topological sort (§6.3) is recomputed before the first sub-step.
 
 ### 6.3 Lagrangian Segment Transport
@@ -240,6 +248,8 @@ The effective source value at time $t$ is `base_value` × $F_{\text{pattern}}(t)
 > **DEVIATION from EPANET:** at a tank, EPANET *adds* a `CONCENTRATION` source on top of the tank's mixed outflow quality — the flow-paced booster formula applied to a different source type, contradicting EPANET's own definition of a concentration source ("fixes the quality of water leaving the node"). Hydra implements the defined semantics uniformly: the tank's outflow quality is the source value. Additive boosting at a tank remains expressible with a `FLOWPACED` source. This is an intentional correction of an EPANET inconsistency, not an oversight.
 
 ### 6.7 Tank Mixing Models
+
+A tank's stored volume is advanced here from the period's tank net flow $\bar{Q}_{\text{net}}$ (§6.2), not copied from the hydraulic state, so that every change of volume carries its mass. For a tank that took its corrected volume the two agree to rounding. Where the hydraulic step clamped a tank at its minimum or maximum level, the clamp moves the hydraulic volume by up to one second of flow ([simulation spec](../simulation/spec.md) §5.2) with no water behind it, and the quality volume does not follow.
 
 #### 6.7.1 Complete Mix (CSTR)
 
