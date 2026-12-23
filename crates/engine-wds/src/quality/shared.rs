@@ -32,7 +32,8 @@ pub struct Segment {
 #[derive(Debug, Clone)]
 pub struct PipeQuality {
     pub segments: VecDeque<Segment>,
-    /// Last-known flow sign: `true` = positive (from_node → to_node).
+    /// Orientation (§6.3): the sign of the last flow that was not stagnant,
+    /// positive being from_node → to_node; 0 until there has been one.
     pub flow_dir: i8,
 }
 
@@ -77,9 +78,19 @@ pub struct QualityState {
     pub(super) needs_topo: bool,
     pub mass_balance: MassBalance,
     pub pipe_rate_coeff: Vec<f64>,
-    pub(super) tank_overflows: Vec<bool>,
     /// 0-based index of the node held at 100 % (§6.1); `None` outside TRACE mode.
     pub(super) trace_node: Option<usize>,
+}
+
+#[cfg(test)]
+impl QualityState {
+    /// The volume stored in the completely mixed tank at `node`.
+    pub fn mixed_tank_volume(&self, node: usize) -> f64 {
+        match &self.tank_quality[node] {
+            Some(TankQuality::Cstr { volume, .. }) => *volume,
+            other => panic!("not a completely mixed tank: {other:?}"),
+        }
+    }
 }
 
 /// Returns the outflow concentration of a tank's quality state.

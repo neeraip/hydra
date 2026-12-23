@@ -40,11 +40,23 @@ update_sources() // §6.6 — apply source injection overrides
 t_q ← t_q + δt
 ```
 
+**Flow field.** One flow field holds for the whole period, and it is the one the period's tank volumes were advanced with ([simulation spec](../simulation/spec.md) §5.3). Where the trapezoidal corrector advanced a tank, every link flow and every tank net flow is the mean of the opening and closing values,
+
+$$\bar{Q}_k = \tfrac{1}{2}\left(Q_k^{t} + Q_k^{*}\right), \qquad \bar{Q}_{\text{net}} = \tfrac{1}{2}\left(Q_{\text{net}}^{t} + Q_{\text{net}}^{*}\right).$$
+
+Otherwise it is the opening solve's. A mean of two balanced flow fields is balanced, so every junction still passes on exactly what it receives, and the volume of water each link carries is the volume that filled or drained the tanks. Junction demands are taken at their opening rates, as in the flow balance (simulation spec §7.2).
+
+> **DEVIATION from EPANET:** EPANET moves constituent with the opening flows alone. That matches its own first-order tank update, but it would not match Hydra's corrected volumes: the water stored by the quality engine would drift away from the hydraulic volume, without limit over a long run, and dilution and age with it.
+
 Flow directions do not change within the hydraulic period. If any pipe flow direction changed from the previous hydraulic period, the topological sort (§6.3) is recomputed before the first sub-step.
 
 ### 6.3 Lagrangian Segment Transport
 
 Each pipe is represented as an ordered list of **segments**, each with a volume $v_s$ and a uniform constituent concentration $c_s$. Segments are ordered from upstream to downstream in the direction of positive flow (or reversed for negative flow).
+
+A pipe's **orientation** is the direction of its last flow that was not stagnant (§6.3.1), or positive if it has had none. The segment order follows the orientation, so it is reversed when flow resumes against the orientation, however long the pipe stood still in between.
+
+> **DEVIATION from EPANET:** EPANET compares a new flow direction only with that of the period before. A pipe that stops and then reverses is never seen to reverse, so its water leaves in the wrong order: the last to enter comes out last, not first. Hydra remembers the orientation through the pause.
 
 #### 6.3.1 Topological Sort
 
@@ -114,7 +126,11 @@ at junction $i$ and `quality_mode ∈ {CHEMICAL, AGE}`, the junction concentrati
 
 $$c_i = \frac{1}{|\mathcal{N}(i)|} \sum_{k \in \mathcal{N}(i)} c_{k,\text{near}}$$
 
-where $c_{k,\text{near}}$ is the concentration of the segment at the end of pipe $k$ facing node $i$ (the front segment for inflow pipes, the back segment for outflow pipes). This prevents unphysical drift at dead-end nodes. The trigger is **gross** inflow, not net inflow: a junction whose inflow and outflow balance is not stagnant.
+where $c_{k,\text{near}}$ is the concentration of the segment at the end of pipe $k$ facing node $i$ (the front segment for inflow pipes, the back segment for outflow pipes). A stagnant pipe counts as inflow or outflow by its orientation (§6.3). This prevents unphysical drift at dead-end nodes.
+
+> **DEVIATION from EPANET:** EPANET takes every stagnant pipe as flowing in its positive direction here, so after negative flow it reads the segment at the far end of the pipe.
+
+The trigger is **gross** inflow, not net inflow: a junction whose inflow and outflow balance is not stagnant.
 
 #### 6.4.3 Reservoirs
 
@@ -241,6 +257,10 @@ The effective source value at time $t$ is `base_value` × $F_{\text{pattern}}(t)
 
 ### 6.7 Tank Mixing Models
 
+A tank's stored volume is advanced here from the period's tank net flow $\bar{Q}_{\text{net}}$ (§6.2), not copied from the hydraulic state, so that every change of volume carries its mass. For a tank that took its corrected volume the two agree to rounding. Where the hydraulic step clamped a tank at its minimum or maximum level, the clamp moves the hydraulic volume by up to one second of flow ([simulation spec](../simulation/spec.md) §5.2) with no water behind it, and the quality volume does not follow.
+
+A tank that reaches its maximum level keeps all it took in. Only a tank with `overflow = true` spills, and only the volume above $V_{\max}$. An emptied tank reports the concentration of the last water it held, and water entering it later does not mix with that.
+
 #### 6.7.1 Complete Mix (CSTR)
 
 The tank is a single well-mixed compartment; concentration is uniform throughout volume $V$. Mixing and reaction are applied as **two separate steps** within each sub-step (matching EPANET's `tankmix1`), not as a single combined ODE update.
@@ -301,6 +321,8 @@ The tank is treated as a perfectly ordered pipe. Its contents are represented as
 
 Outflow concentration = the concentration of the oldest (outlet-end) segment, consuming it at rate $Q_{\text{out}}$.
 
+**Overflow**: when `overflow = true` and the segments hold more than $V_{\max}$ after the outflow is taken, the surplus spills from the outlet end, the oldest water first, and its mass is charged to $M_{\text{demand}}$ (§6.9).
+
 The tank node's **reported** concentration is the same outlet-end value: the water the tank would deliver to the network at that instant.
 
 > **DEVIATION from EPANET:** EPANET reports a net-filling FIFO tank's node quality as approximately the current **inflow** concentration — empirically, a tank full of initial water at one concentration reports the fresh inflow's concentration from the first period of a fill, regardless of its contents. Hydra reports the outlet-end (oldest) segment instead, because "tank quality" should describe the water the tank holds at its outlet and would deliver, not the water that just arrived at its inlet. During a long fill of a tank whose initial water differs from the inflow, the two conventions diverge by the full concentration difference until the old water is flushed through; downstream transport is unaffected in both tools, since actual outflow always draws the oldest segments. This is an intentional reporting improvement, not an oversight.
@@ -309,8 +331,10 @@ The tank node's **reported** concentration is the same outlet-end value: the wat
 
 Inflow and outflow both occur at the **same end** (top). Each sub-step processes the **gross** inflow and outflow volumes, in this order:
 
-1. **Outflow**: pop the gross outflow volume $v_{\text{out}}$ from the top of the stack, consuming segments (the top segment partially, if needed) until $v_{\text{out}}$ is exhausted or the stack is empty.
+1. **Outflow**: pop the gross outflow volume $v_{\text{out}}$ from the top of the stack, consuming segments (the top segment partially, if needed) until $v_{\text{out}}$ is exhausted or the stack is empty. What the stack cannot supply comes out of the step's inflow, so step 2 pushes only the rest.
 2. **Inflow**: push the gross inflow volume $v_{\text{in}}$ as a new top segment at the inflow concentration $c_{\text{in}}$, merging with the existing top segment when the concentrations are within $C_{\text{tol}}$ (§6.3.3).
+
+**Overflow**: when `overflow = true` and the segments then hold more than $V_{\max}$, the surplus spills from the top, the newest water first, and its mass is charged to $M_{\text{demand}}$ (§6.9).
 
 Reactions apply segment-by-segment.
 
@@ -329,10 +353,15 @@ The quality engine maintains a running mass balance to verify numerical conserva
 | Quantity | Description |
 |---|---|
 | $M_{\text{init}}$ | Constituent mass in all pipes and tanks at $t = 0$ |
-| $M_{\text{added}}$ | Mass injected by all sources; in `TRACE` mode, the tracer added at a junction or tank trace node: $\max(0,\, 100 - c)\,\mathcal{V}_{\text{out}}$, where $c$ is the node's mixed concentration before it is held at 100 % (§6.1) |
-| $M_{\text{demand}}$ | Mass leaving the network — consumer demand withdrawals **plus** mass carried into fixed-grade reservoir sinks (EPANET's `masslost`) |
+| $M_{\text{added}}$ | Mass entering the network: what every reservoir supplies, **plus** what sources and the trace node add at junctions and tanks (see below) |
+| $M_{\text{demand}}$ | Mass leaving the network — consumer demand withdrawals, priced at the concentration delivered (after any injection at the node), **plus** mass carried into fixed-grade reservoir sinks (EPANET's `masslost`), **plus** what a source removes (see below) |
 | $M_{\text{reacted}}$ | Net mass consumed (or produced) by bulk and wall reactions (signed; positive = decay) |
 | $M_{\text{final}}$ | Constituent mass remaining at end of simulation |
+
+**Mass entering at a node.** Let $\mathcal{V}_{\text{out}}$ be the volume leaving the node in the sub-step, demand included, and $c'$ the concentration it leaves at, once any source (§6.6) or the trace hold (§6.1) has been applied.
+
+- A **reservoir** is outside the tracked system, so everything it supplies enters the network: $M_{\text{added}} \mathrel{+}= c'\,\mathcal{V}_{\text{out}}$. This holds whether $c'$ is its initial quality, a source, or the 100 % of a trace node.
+- At a **junction** or **tank**, only the change made at the node enters. With $c$ the concentration before the source or trace hold, the mass injected is $m = (c' - c)\,\mathcal{V}_{\text{out}}$. It is the effect that counts, not the source's strength: a `CONCENTRATION` source at a junction with no external inflow leaves $c' = c$ and adds nothing. A positive $m$ is added to $M_{\text{added}}$. A negative one, from a source that replaces a tank's outflow concentration with a lower one, is mass taken out of the water, and $-m$ is added to $M_{\text{demand}}$.
 
 **Balance ratio**:
 
@@ -340,7 +369,7 @@ $$\rho_m = \frac{M_{\text{demand}} + \max(M_{\text{reacted}},\, 0) + M_{\text{fi
 
 where $M_{\text{reacted}} > 0$ represents net decay (mass removed from the water) and $M_{\text{reacted}} < 0$ represents net growth (mass added to the water). Decay contributes to the output side of the ledger; growth contributes to the input side. A value of $\rho_m \approx 1$ confirms conservation. A significant deviation indicates a numerical error or inconsistent reaction parameterisation.
 
-> **Tank overflow**: for **CSTR** and **two-compartment** tanks, water spilled by an overflowing tank is charged to $M_{\text{demand}}$ — the CSTR stored volume is clamped at $V_{\max}$ and its spill priced at the mixed concentration; the two-compartment model charges its stagnant-zone surplus at the stagnant concentration — so the balance closes. For **FIFO** and **LIFO** plug-flow tanks this is not yet done: their overflow is folded into the pass-through outflow, so a network that loses mass through a FIFO/LIFO overflow may still show a small residual in $\rho_m$.
+> **Tank overflow**: water spilled by an overflowing tank is charged to $M_{\text{demand}}$ at the concentration its mixing model gives the spill (§6.7), so a spill opens no gap in the balance.
 
 #### 6.9.1 Disaggregated Reaction Rate Accumulators
 
@@ -361,7 +390,7 @@ $$W_{\text{bulk}} \mathrel{+}= \lvert \delta c_b \rvert \cdot V_s, \qquad W_{\te
 
 $$W_{\text{tank}} \mathrel{+}= \lvert \delta c \rvert \cdot V$$
 
-**Accumulation rule — sources (§6.6):** after evaluating the effective source concentration and computing the mass added $m_s$ at a node:
+**Accumulation rule — sources (§6.6):** $m_s$ is the mass a source adds at a node in the sub-step. It is the injected mass $m$ of §6.9, except for a `CONCENTRATION` source at a reservoir, which sets the whole of the supply: there $m_s = c'\,\mathcal{V}_{\text{out}}$. A reservoir's supply at its own initial quality is not a source and is not counted here.
 
 $$W_{\text{source}} \mathrel{+}= \max(m_s, 0)$$
 

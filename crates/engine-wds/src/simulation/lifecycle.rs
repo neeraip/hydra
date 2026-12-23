@@ -329,8 +329,9 @@ impl Simulation {
         }
         if quality_on {
             self.stamp_quality_onto_live_states();
-            // The flow field quality advances over is the one solved at t,
-            // before the tank advance moves it.
+            // The flow field solved at t, before the tank advance moves it.
+            // Quality advances over it, or over its mean with the closing
+            // one where the corrector advanced the tanks (quality §6.2).
             self.states_at_t.0.clone_from(&self.node_states);
             self.states_at_t.1.clone_from(&self.link_states);
         }
@@ -387,6 +388,7 @@ impl Simulation {
                     accounting,
                     network,
                     &self.node_states,
+                    None,
                     &pump_powers,
                     3600.0,
                     t,
@@ -440,6 +442,11 @@ impl Simulation {
 
         const DT_FLOOR: f64 = 1.0;
         let mut step_overflow: f64;
+        // Whether the accepted step advanced any tank by the trapezoid, and
+        // so by the closing flows as well as the opening ones (§7.2).
+        let mut trapezoid = false;
+        // Every link's flow at the corrector's state, for quality.
+        let mut closing_flows: Vec<f64> = Vec::new();
         let mut rejections = 0u32;
         loop {
             step_overflow = 0.0;
@@ -607,6 +614,11 @@ impl Simulation {
                     .zip(&status_before)
                     .any(|(l, before)| l.status != *before)
             };
+            if quality_on {
+                // Before the actions return: they carry flows of their own.
+                closing_flows.clear();
+                closing_flows.extend(self.link_states.iter().map(|l| l.flow));
+            }
             // The rule's actions are in force for the next period.
             reinstate(&mut self.link_states, withheld);
 
@@ -684,6 +696,7 @@ impl Simulation {
 
             if e_h_max <= level_err_tol || dt <= DT_FLOOR {
                 // Accept: apply the corrected volumes.
+                trapezoid = !corrected.is_empty();
                 for (i, v_corr) in corrected {
                     let NodeKind::Tank(tank) = &network.nodes[i].kind else {
                         continue;
@@ -728,10 +741,16 @@ impl Simulation {
             .accounting
             .as_mut()
             .expect("invariant: accounting set in load()");
+        // The corrector overwrites the net flows it evaluates, so the opening
+        // rates come from the snapshot whenever there is one.
+        let opening = pre_trial
+            .as_ref()
+            .map_or(self.node_states.as_slice(), |(nodes, _)| nodes);
         accounting::accumulate_step(
             accounting,
             network,
-            &self.node_states,
+            opening,
+            trapezoid.then_some(self.node_states.as_slice()),
             &pump_powers,
             dt,
             t,
@@ -755,6 +774,12 @@ impl Simulation {
                     .network
                     .as_ref()
                     .expect("invariant: network set in load()");
+                if trapezoid {
+                    // The tanks advanced by the mean of the opening and
+                    // closing flows, so quality moves that water too (§6.2).
+                    let (nodes, links) = &mut self.states_at_t;
+                    average_flow_field(nodes, links, &self.node_states, &closing_flows);
+                }
                 let (ns, ls) = (&self.states_at_t.0, &self.states_at_t.1);
                 if let Some(qs) = self.quality_state.as_mut() {
                     quality::advance_quality(qs, network, ns, ls, dt_q, t);
@@ -800,6 +825,22 @@ fn withhold_interval_actions(
         }
     }
     withheld
+}
+
+/// Turn an opening flow field into the mean of itself and the closing one:
+/// the flows the trapezoid advanced the tanks with (quality §6.2).
+fn average_flow_field(
+    nodes: &mut [NodeState],
+    links: &mut [LinkState],
+    closing_nodes: &[NodeState],
+    closing_flows: &[f64],
+) {
+    for (open, close) in nodes.iter_mut().zip(closing_nodes) {
+        open.net_flow = 0.5 * (open.net_flow + close.net_flow);
+    }
+    for (open, close) in links.iter_mut().zip(closing_flows) {
+        open.flow = 0.5 * (open.flow + close);
+    }
 }
 
 /// Put the interval's rule actions back in force once the corrector has
@@ -1190,5 +1231,89 @@ Headloss  H-W
         assert_eq!(now[0].setting, 1.0);
         assert_eq!(now[0].flow, 0.25, "exactly as the action applied it");
         assert_eq!(now[1].flow, 0.32, "the corrector's flow elsewhere survives");
+    }
+
+    /// A reservoir filling a tank through two pipes, one of which a rule
+    /// closes at 0:24, inside the first hour's step (§4.2.1).
+    const FILLING_TANK: &[u8] = b"\
+[RESERVOIRS]
+ R1    150
+
+[TANKS]
+ T1  0     20       5       100     40    0
+
+[PIPES]
+ P1  R1     T1     2000    8     100
+ P2  R1     T1     2000    8     100
+
+[RULES]
+RULE CLOSE_P2
+IF TANK T1 LEVEL ABOVE 27
+THEN PIPE P2 STATUS IS CLOSED
+
+[QUALITY]
+ R1  1.0
+
+[TIMES]
+ DURATION            4:00
+ HYDRAULIC TIMESTEP  1:00
+ QUALITY TIMESTEP    0:05
+ RULE TIMESTEP       0:06
+
+[OPTIONS]
+ UNITS     GPM
+ HEADLOSS  H-W
+ QUALITY   CHLORINE
+
+[END]
+";
+
+    /// Step `network` to its end, checking after every step that the tank
+    /// at `tank` stores the same volume in both engines.
+    fn assert_tank_volumes_agree(mut network: Network, tank: usize) {
+        network.options.level_err_tol = 1.0;
+        let mut sess = Simulation::from_network(network).expect("loads");
+        while sess.step_hydraulics().expect("steps") > 0.0 {
+            let hydraulic = sess.node_states[tank].volume;
+            let quality = sess.quality_state.as_ref().expect("quality on");
+            let volume = quality.mixed_tank_volume(tank);
+            assert!(
+                (volume / hydraulic - 1.0).abs() < 1e-12,
+                "at {} s quality stores {volume} m3 against {hydraulic} m3",
+                sess.current_t
+            );
+        }
+        let ratio = sess.get_mass_balance().expect("balance").ratio();
+        // A shut pipe's trickle is below the stagnation threshold (§6.3.1),
+        // so the tank receives it but no constituent is carried with it.
+        assert!((ratio - 1.0).abs() < 1e-5, "mass balance ratio {ratio}");
+    }
+
+    #[test]
+    fn quality_stores_the_volume_the_corrector_gave_the_tank() {
+        // The first period ends with a rule's action, which rewrites the
+        // closed pipe's flow; quality must still move the closing one.
+        let network = crate::dialect::parse(FILLING_TANK).expect("parses");
+        assert_tank_volumes_agree(network, 1);
+    }
+
+    #[test]
+    fn quality_stores_the_predictor_volume_across_a_regime_switch() {
+        // The check valve shuts as the tank passes the reservoir, so the
+        // tank keeps its predictor volume (§5.3) and quality must move the
+        // opening flows alone.
+        let inp = String::from_utf8_lossy(FILLING_TANK)
+            .replace(" R1    150", " R1    40")
+            .replace(
+                " P1  R1     T1     2000    8     100",
+                " P1  R1  T1  1000  14  100  0  CV",
+            )
+            .replace(
+                " P2  R1     T1     2000    8     100",
+                " P2  R1  T1  1000  4  100  0  CV",
+            )
+            .replace("LEVEL ABOVE 27", "LEVEL ABOVE 99");
+        let network = crate::dialect::parse(inp.as_bytes()).expect("parses");
+        assert_tank_volumes_agree(network, 1);
     }
 }

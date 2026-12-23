@@ -75,6 +75,10 @@ pub(crate) fn precompute_pump_powers(
 /// Accumulate accounting statistics for a single hydraulic step of duration
 /// `dt` seconds at simulation time `t` (§7.1 and §7.2).
 ///
+/// `opening` holds the period's opening solve. `closing` holds the net flows
+/// at the predicted tank levels when §5.3's trapezoid advanced the tanks, and
+/// is `None` when they advanced at the opening rates.
+///
 /// `overflow_volume` is the total overflow volume (m³) accumulated
 /// across all tanks during this step's tank-level update (§5.3).  It is
 /// added to `total_outflow` in the flow balance (§7.2).
@@ -82,10 +86,12 @@ pub(crate) fn precompute_pump_powers(
 /// `pump_powers` are the pre-computed power/efficiency values captured BEFORE
 /// tank levels were advanced (via `precompute_pump_powers`).  This matches
 /// EPANET's ordering: compute power → advance tanks / evaluate rules → accumulate.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn accumulate_step(
     state: &mut AccountingState,
     network: &Network,
-    node_states: &[NodeState],
+    opening: &[NodeState],
+    closing: Option<&[NodeState]>,
     pump_powers: &[PrecomputedPumpPower],
     dt: f64,
     t: f64,
@@ -95,7 +101,8 @@ pub(crate) fn accumulate_step(
     flow_balance::accumulate_flow_balance(
         &mut state.flow_balance,
         network,
-        node_states,
+        opening,
+        closing,
         dt,
         t,
         overflow_volume,

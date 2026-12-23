@@ -440,7 +440,7 @@ At report time, the total peak demand cost is $\text{peak\_demand\_cost} = \math
 
 ### 7.2 Volumetric Flow Balance
 
-Integrated over the full simulation, for each hydraulic step $\Delta t$:
+Integrated over the full simulation, for each hydraulic step $\Delta t$, at the rates of the period's opening solve:
 
 | Quantity | Update |
 |---|---|
@@ -448,6 +448,17 @@ Integrated over the full simulation, for each hydraulic step $\Delta t$:
 | `total_outflow` | $+= \left(\sum_{\text{junctions with } D_i \geq 0} D_i + \sum_{\text{junctions}} Q_{e,i} + \sum_{\text{junctions}} Q_{\text{leak},i} + \sum_{\substack{\text{reservoirs} \\ Q_{\text{net}} \geq 0}} Q_{\text{net}}\right) \cdot \Delta t$ (absorbing reservoirs — net inflow into the reservoir — count as outflow) |
 | `demand_deficit` | $+= \sum_{\text{junctions}} \max(0, D_{\text{full},i} - D_i) \cdot \Delta t$ (PDA mode only; tracked for reporting but **not** included in the balance ratio) |
 | `storage_change` | final total tank volume − initial total tank volume |
+
+**Steps the corrector integrated.** Tank volumes advance by the mean of the opening and predicted net flows, $\tfrac{1}{2}(Q_{\text{net}}^{t} + Q_{\text{net}}^{*})$, whenever §5.3's trapezoid is applied. The other terms of the balance must be integrated by the same quadrature, or water the tanks received has no matching supply. So on a step where at least one tank took its corrected volume:
+
+- Each reservoir contributes $Q_{\text{net}}^{t}\,\Delta t/2$ and $Q_{\text{net}}^{*}\,\Delta t/2$, each counted as inflow or outflow by its own sign as in the table.
+- The junctions' outflow is counted at the opening rates over $\Delta t$, and `total_outflow` additionally receives the change in what the fixed-grade nodes deliver to them,
+
+$$\frac{\Delta t}{2} \sum_{n \,\in\, \text{tanks, reservoirs}} \left(Q_{\text{net},n}^{t} - Q_{\text{net},n}^{*}\right).$$
+
+Demands do not change within a step, so this term is the pressure response of emitters, leakage and pressure-dependent demand to the tank heads' movement. It is zero, to solver tolerance, in a network with none of them. It is taken from continuity because the linearised corrector step resolves link flows and heads but not the individual outflows. `demand_deficit` stays at the opening rate for the same reason.
+
+Every other step (the corrector disabled, no tank present, or every tank keeping its predictor value because of a clamp or a regime switch) advanced its tanks at $Q_{\text{net}}^{t}$, and uses the opening rates alone. The flows of a corrector evaluation whose result was not used never enter the balance. On a step where some tanks were corrected and another was clamped, the clamped tank keeps its opening rate, and the balance carries a residue of $\lvert Q_{\text{net}}^{*} - Q_{\text{net}}^{t} \rvert\,\Delta t/2$ for that tank.
 
 **Balance ratio**:
 

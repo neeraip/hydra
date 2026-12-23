@@ -188,20 +188,12 @@ pub(super) fn transport_step(
                         node_0,
                         &state.node_links[node_0],
                         network,
-                        link_states,
                         &state.pipe_quality,
                     );
                 }
                 // Add demand outflow.
                 demand_out = node_state.demand_flow.max(0.0) * dt;
                 volout += demand_out;
-                // §6.9: Track mass removed by consumer demand. A negative
-                // demand is an external inflow — its volume already mixed in
-                // via `volin` above — so it must not be charged to the
-                // withdrawal side of the ledger.
-                if demand_out > 0.0 {
-                    state.mass_balance.demand += state.node_conc[node_0] * demand_out;
-                }
             }
             NodeKind::Reservoir(_) => {
                 state.node_conc[node_0] = reservoir_source_conc(
@@ -225,16 +217,7 @@ pub(super) fn transport_step(
                     state.node_conc[node_0]
                 };
                 let v_net = node_state.net_flow * dt;
-                let mut v_out = (volin - v_net).max(0.0);
-
-                // EPANET tankmix3/4: if tank is full and still filling,
-                // all inflow passes through (overflow).
-                // Uses pre-computed overflow flag (see advance_quality) to
-                // match EPANET's two-phase architecture where the quality
-                // engine always sees tank->V from the final hydraulic state.
-                if state.tank_overflows[node_0] && v_net > 0.0 {
-                    v_out = volin;
-                }
+                let v_out = (volin - v_net).max(0.0);
 
                 let kb = if tank.bulk_coeff != 0.0 {
                     tank.bulk_coeff
@@ -264,15 +247,10 @@ pub(super) fn transport_step(
         }
 
         volout_per_node[node_0] = volout;
+        let mixed_conc = state.node_conc[node_0];
 
         // ── Step 2b: Hold the trace node at 100 % (§6.1) ──────────────────
         if state.trace_node == Some(node_0) {
-            // §6.9: the tracer added is what lifts the outflow from its mixed
-            // concentration to 100 %. A reservoir is already there. The part
-            // drawn as demand was charged above at the mixed concentration.
-            let lift = (100.0 - state.node_conc[node_0]).max(0.0);
-            state.mass_balance.added += lift * volout;
-            state.mass_balance.demand += lift * demand_out;
             state.node_conc[node_0] = 100.0;
         }
 
@@ -319,27 +297,39 @@ pub(super) fn transport_step(
                         SourceType::FlowPaced => c_src,
                     };
 
-                    // EPANET findsourcequal(): massadded = csource * volout.
-                    // For CONCEN type, csource is the raw concentration (c_src)
-                    // regardless of reservoir handling.  For all other types,
-                    // csource = source_qual (the computed adjustment).
-                    let mass_csource = match src.kind {
-                        SourceType::Concentration => c_src,
-                        _ => source_qual,
-                    };
-                    let mass_added = mass_csource * volout;
-                    state.mass_balance.added += mass_added.max(0.0);
-                    if accumulate_rates {
-                        state.mass_balance.source += mass_added.max(0.0);
-                    }
-
                     if source_qual != 0.0 {
                         state.node_conc[node_0] =
                             (state.node_conc[node_0] + source_qual).clamp(0.0, C_MAX);
                     }
+
+                    // §6.9.1: a CONCENTRATION source at a reservoir sets the
+                    // whole supply. Any other source adds the change it made.
+                    if accumulate_rates {
+                        let replaces_supply = matches!(node.kind, NodeKind::Reservoir(_))
+                            && src.kind == SourceType::Concentration;
+                        let before = if replaces_supply { 0.0 } else { c };
+                        let mass_added = (state.node_conc[node_0] - before) * volout;
+                        state.mass_balance.source += mass_added.max(0.0);
+                    }
                 }
             }
         }
+
+        // ── Step 2d: charge the mass that entered and left here (§6.9) ────
+        // A reservoir is outside the tracked system, so its whole supply
+        // enters. Elsewhere only the change made by a source or the trace
+        // hold does; a change downwards is mass leaving.
+        let outflow_conc = state.node_conc[node_0];
+        if matches!(node.kind, NodeKind::Reservoir(_)) {
+            state.mass_balance.added += outflow_conc * volout;
+        } else {
+            let injected = (outflow_conc - mixed_conc) * volout;
+            state.mass_balance.added += injected.max(0.0);
+            state.mass_balance.demand += (-injected).max(0.0);
+        }
+        // Demand draws the water the node delivers. A negative demand is an
+        // external inflow, already mixed in via `volin`, and `demand_out` is 0.
+        state.mass_balance.demand += outflow_conc * demand_out;
 
         // ── Step 3: push new segments into all outflow pipes ──────────────
         let c = state.node_conc[node_0];

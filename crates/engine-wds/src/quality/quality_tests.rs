@@ -368,6 +368,97 @@ fn two_compartment_tank_overflow_conserves_mass() {
     assert_abs_diff_eq!(state.mass_balance.ratio(), 1.0, epsilon = 1e-6);
 }
 
+/// Volume of water in a FIFO or LIFO tank's segments.
+fn stored_volume(state: &crate::quality::QualityState, node: usize) -> f64 {
+    use crate::quality::shared::TankQuality;
+    match state.tank_quality[node].as_ref() {
+        Some(TankQuality::Fifo { segments }) => segments.iter().map(|s| s.volume).sum(),
+        Some(TankQuality::Lifo { segments }) => segments.iter().map(|s| s.volume).sum(),
+        _ => panic!("expected a segment tank"),
+    }
+}
+
+/// §6.7.3, §6.7.4: a segment tank spills over its rim as the others do.
+#[test]
+fn a_segment_tank_spills_only_what_is_over_its_rim() {
+    // The tank holds 10 and takes in 72 m³, all of it at 0 but the 2.2 m³ that
+    // stood in the pipe at 10. FIFO spills the old water, LIFO the new.
+    for (mix, spilled) in [(MixModel::Fifo, 720.0), (MixModel::Lifo, 22.24)] {
+        let (state, v_max) = overflowing_tank_state(mix, 1.0);
+        assert_abs_diff_eq!(stored_volume(&state, 1), v_max, epsilon = 1e-9);
+        let ratio = state.mass_balance.ratio();
+        assert!((ratio - 1.0).abs() < 1e-9, "{mix:?}: ratio {ratio}");
+        assert_abs_diff_eq!(state.mass_balance.demand, spilled, epsilon = 0.01);
+    }
+}
+
+/// §6.7: a tank that fills to its rim within a period keeps all it took in,
+/// and one that then runs dry still reports the water it last held.
+#[test]
+fn a_segment_tank_that_fills_and_empties_keeps_its_water() {
+    for mix in [MixModel::Fifo, MixModel::Lifo] {
+        let builder = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Chemical,
+                qual_step: 300.0,
+                ..SimulationOptions::default()
+            })
+            .reservoir("R1", 100.0)
+            .node_quality("R1", 1.0)
+            .tank_with_mixing("T1", 0.0, 5.0, 0.0, 10.0, 20.0, mix, 1.0)
+            .node_quality("T1", 1.0)
+            .hw_pipe("P1", "R1", "T1", 100.0, 12.0, 100.0);
+        let (net, mut ns, mut ls, _) = builder.build_with_favad();
+        let crate::NodeKind::Tank(tank) = &net.nodes[1].kind else {
+            unreachable!()
+        };
+        let v_max = tank.volume_from_level(tank.max_level, &net.curves);
+        let v0 = ns[1].volume;
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        state.mass_balance.init = crate::quality::shared::total_mass(&state);
+
+        let mut period = |from: f64, to: f64, t: f64| {
+            let flow = (to - from) / 3600.0;
+            (ns[1].volume, ns[1].net_flow, ls[0].flow) = (from, flow, flow);
+            advance_quality(&mut state, &net, &ns, &ls, 3600.0, t);
+            assert_abs_diff_eq!(stored_volume(&state, 1), to, epsilon = 1e-9);
+            assert_abs_diff_eq!(state.node_conc[1], 1.0, epsilon = 1e-9);
+        };
+        period(v0, v_max, 0.0);
+        period(v_max, 0.0, 3600.0);
+        period(0.0, v0, 7200.0);
+        let ratio = state.mass_balance.ratio();
+        assert!((ratio - 1.0).abs() < 1e-9, "{mix:?}: ratio {ratio}");
+    }
+}
+
+/// §6.7: water entering an empty tank does not mix with what it last held.
+#[test]
+fn an_empty_segment_tank_takes_the_quality_of_its_inflow() {
+    for mix in [MixModel::Fifo, MixModel::Lifo] {
+        let builder = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Chemical,
+                qual_step: 300.0,
+                // Wide enough to merge anything with anything.
+                quality_tolerance: 10.0,
+                ..SimulationOptions::default()
+            })
+            .reservoir("R1", 100.0)
+            .node_quality("R1", 1.0)
+            .tank_with_mixing("T1", 0.0, 0.0, 0.0, 10.0, 20.0, mix, 1.0)
+            .node_quality("T1", 5.0)
+            .hw_pipe("P1", "R1", "T1", 1.0, 12.0, 100.0);
+        let (net, mut ns, mut ls, _) = builder.build_with_favad();
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        (ns[1].net_flow, ls[0].flow) = (0.01, 0.01);
+        advance_quality(&mut state, &net, &ns, &ls, 3600.0, 0.0);
+        // The pipe's own 0.02 m³ arrives first, at 5.
+        let c = state.node_conc[1];
+        assert!((1.0..1.1).contains(&c), "{mix:?}: {c}");
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Trace mode — source node propagation
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1100,4 +1191,192 @@ fn bulk_reaction_accumulator_uses_si_conversion() {
         expected_rate_mg_hr,
         max_relative = 1e-6
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Mass balance: what enters and leaves (§6.9)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Runs R1 → J1 → T1 → J2 for two hours at a steady 20 L/s, with 5 L/s drawn
+/// at J1 and 15 L/s at J2, so the tank neither fills nor empties.
+fn run_ledger(
+    supply_quality: f64,
+    source: Option<(&str, SourceType, f64)>,
+    j1_demand: f64,
+    trace_node: Option<&str>,
+) -> crate::quality::MassBalance {
+    let (mut net, mut ns, mut ls, _) = TestNetworkBuilder::new()
+        .with_options(SimulationOptions {
+            quality_mode: if trace_node.is_some() {
+                QualityMode::Trace
+            } else {
+                QualityMode::Chemical
+            },
+            trace_node: trace_node.map(str::to_string),
+            bulk_coeff: if trace_node.is_some() { 0.0 } else { -1e-5 },
+            qual_step: 60.0,
+            duration: 7200.0,
+            quality_tolerance: 0.0,
+            ..SimulationOptions::default()
+        })
+        .reservoir("R1", 100.0)
+        .node_quality("R1", supply_quality)
+        .junction("J1", 0.0, 0.0)
+        .tank("T1", 0.0, 10.0, 0.0, 20.0, 20.0)
+        .node_quality("T1", 4.0)
+        .junction("J2", 0.0, 0.0)
+        .hw_pipe("P1", "R1", "J1", 200.0, 12.0, 100.0)
+        .hw_pipe("P2", "J1", "T1", 200.0, 12.0, 100.0)
+        .hw_pipe("P3", "T1", "J2", 200.0, 12.0, 100.0)
+        .build_with_favad();
+    if let Some((id, kind, base_value)) = source {
+        let node = net.nodes.iter_mut().find(|n| n.base.id == id).unwrap();
+        node.source = Some(QualitySource {
+            node: node.base.index,
+            kind,
+            base_value,
+            pattern: None,
+        });
+    }
+    ns[1].demand_flow = j1_demand;
+    ns[3].demand_flow = 0.015;
+    ls[0].flow = 0.015 + j1_demand;
+    ls[1].flow = 0.015;
+    ls[2].flow = 0.015;
+
+    let mut state = init_quality(&net, &ns, &ls).unwrap();
+    advance_quality(&mut state, &net, &ns, &ls, 7200.0, 0.0);
+    state.mass_balance.final_mass = crate::quality::shared::total_mass(&state);
+    state.mass_balance
+}
+
+/// A reservoir's supply enters the network whatever sets its quality, and
+/// only a source's supply counts towards the source rate.
+#[test]
+fn mass_balance_counts_reservoir_supply() {
+    let mb = run_ledger(2.0, None, 0.005, None);
+    assert_relative_eq!(mb.added, 2.0 * 0.020 * 7200.0, max_relative = 1e-9);
+    assert_eq!(mb.source, 0.0);
+    assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+
+    let mb = run_ledger(
+        2.0,
+        Some(("R1", SourceType::Concentration, 3.0)),
+        0.005,
+        None,
+    );
+    assert_relative_eq!(mb.added, 3.0 * 0.020 * 7200.0, max_relative = 1e-9);
+    assert_relative_eq!(mb.source, mb.added, max_relative = 1e-9);
+    assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+
+    // A booster on top of the initial quality is the source's part of it.
+    let mb = run_ledger(2.0, Some(("R1", SourceType::FlowPaced, 0.5)), 0.005, None);
+    assert_relative_eq!(mb.added, 2.5 * 0.020 * 7200.0, max_relative = 1e-9);
+    assert_relative_eq!(mb.source, 0.5 * 0.020 * 7200.0, max_relative = 1e-9);
+    assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+}
+
+/// A source is counted by what it injects: nothing for a concentration at a
+/// junction that takes no external water in.
+#[test]
+fn mass_balance_counts_what_a_junction_source_injects() {
+    let concentration = Some(("J1", SourceType::Concentration, 3.0));
+    let mb = run_ledger(0.0, concentration, 0.005, None);
+    assert_eq!((mb.added, mb.source), (0.0, 0.0));
+    assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+
+    // 5 L/s enters at J1 carrying 3 mg/L.
+    let mb = run_ledger(0.0, concentration, -0.005, None);
+    assert_relative_eq!(mb.added, 3.0 * 0.005 * 7200.0, max_relative = 1e-9);
+    assert_relative_eq!(mb.source, mb.added, max_relative = 1e-9);
+    assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+
+    // The demand at a boosted junction is drawn at the boosted quality.
+    let mb = run_ledger(0.0, Some(("J1", SourceType::Setpoint, 3.0)), 0.005, None);
+    assert_relative_eq!(mb.added, 3.0 * 0.020 * 7200.0, max_relative = 1e-9);
+    assert_relative_eq!(mb.source, mb.added, max_relative = 1e-9);
+    assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+}
+
+/// A concentration source replaces a tank's outflow quality. Raising it adds
+/// mass and lowering it takes mass out.
+#[test]
+fn mass_balance_counts_a_tank_source_both_ways() {
+    let raised = run_ledger(
+        0.0,
+        Some(("T1", SourceType::Concentration, 9.0)),
+        0.005,
+        None,
+    );
+    assert!(raised.added > 0.0);
+    assert_relative_eq!(raised.source, raised.added, max_relative = 1e-9);
+    assert_abs_diff_eq!(raised.ratio(), 1.0, epsilon = 1e-9);
+
+    let lowered = run_ledger(
+        0.0,
+        Some(("T1", SourceType::Concentration, 1.0)),
+        0.005,
+        None,
+    );
+    assert_eq!((lowered.added, lowered.source), (0.0, 0.0));
+    assert_abs_diff_eq!(lowered.ratio(), 1.0, epsilon = 1e-9);
+}
+
+/// The tracer balance closes wherever the trace node is.
+#[test]
+fn mass_balance_closes_for_a_trace_at_any_node() {
+    for id in ["R1", "J1", "T1"] {
+        let mb = run_ledger(0.0, None, 0.005, Some(id));
+        assert!(mb.added > 0.0, "{id}");
+        assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Pipes that stop, then reverse (§6.3)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// A pipe holds quality 1 in its upstream half and 0 in its downstream half
+/// when it stops. While it stands, each end reads the water next to it. When
+/// it reverses, the water that entered last leaves first.
+#[test]
+fn a_pipe_that_pauses_then_reverses_returns_the_last_water_first() {
+    for first_flow in [0.02, -0.02] {
+        let (net, ns, mut ls, _) = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Chemical,
+                qual_step: 5.0,
+                quality_tolerance: 0.0,
+                ..SimulationOptions::default()
+            })
+            .junction("J1", 0.0, 0.0)
+            .junction("J2", 0.0, 0.0)
+            .hw_pipe("P1", "J1", "J2", 200.0, 12.0, 100.0)
+            .build_with_favad();
+        let (upstream, downstream) = if first_flow > 0.0 { (0, 1) } else { (1, 0) };
+
+        ls[0].flow = first_flow;
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        let pipe = state.pipe_quality[0].as_mut().unwrap();
+        let volume = pipe.segments[0].volume;
+        pipe.segments = [0.0, 1.0]
+            .map(|concentration| crate::quality::Segment {
+                volume: 0.5 * volume,
+                concentration,
+            })
+            .into();
+
+        ls[0].flow = 0.0;
+        advance_quality(&mut state, &net, &ns, &ls, 600.0, 0.0);
+        assert_eq!(
+            (state.node_conc[upstream], state.node_conc[downstream]),
+            (1.0, 0.0),
+            "stagnant after {first_flow} m3/s"
+        );
+
+        // A quarter of the pipe comes back.
+        ls[0].flow = -first_flow;
+        advance_quality(&mut state, &net, &ns, &ls, 0.25 * volume / 0.02, 600.0);
+        assert_relative_eq!(state.node_conc[upstream], 1.0, max_relative = 1e-12);
+    }
 }

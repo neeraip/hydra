@@ -177,7 +177,6 @@ pub fn init_quality(
         needs_topo: true,
         mass_balance: MassBalance::default(),
         pipe_rate_coeff: vec![0.0; n_links],
-        tank_overflows: vec![false; n_nodes],
         trace_node,
     };
 
@@ -219,11 +218,13 @@ pub fn advance_quality(
     if dirs_changed || state.needs_topo {
         for (k, &new_dir) in new_dirs.iter().enumerate() {
             if let Some(Some(pq)) = state.pipe_quality.get_mut(k) {
-                // Reverse segments only on actual sign flip (not stagnant transitions).
                 if (new_dir as i16) * (pq.flow_dir as i16) < 0 {
                     pq.segments.make_contiguous().reverse();
                 }
-                pq.flow_dir = new_dir;
+                // A stagnant pipe keeps its orientation (§6.3).
+                if new_dir != 0 {
+                    pq.flow_dir = new_dir;
+                }
             }
             state.flow_dir[k] = new_dir;
         }
@@ -232,26 +233,6 @@ pub fn advance_quality(
     }
 
     let dq = network.options.qual_step;
-
-    // Pre-compute tank overflow flags for this hydraulic period.
-    // EPANET's two-phase architecture (all hydraulics, then all quality) means
-    // the quality engine sees tank->V from the FINAL hydraulic step — not the
-    // per-period snapshot.  For a tank that fills to capacity during a period,
-    // tank->V >= Vmax for ALL quality sub-steps.  We replicate this by checking
-    // whether the tank would reach Vmax at any point during this period.
-    // EPANET's tanklevels() also snaps to Vmax when within one second of flow,
-    // so we include that tolerance here.
-    for (i, node) in network.nodes.iter().enumerate() {
-        if let NodeKind::Tank(tank) = &node.kind {
-            let node_state = &node_states[i];
-            let v_max = tank.volume_from_level(tank.max_level, &network.curves);
-            let end_vol = node_state.volume + node_state.net_flow * dt_h;
-            // Match EPANET's "within next second" snap: if end_vol plus one
-            // more second of net_flow would reach Vmax, treat as at Vmax.
-            state.tank_overflows[i] = node_state.net_flow > 0.0
-                && (end_vol >= v_max || end_vol + node_state.net_flow >= v_max);
-        }
-    }
 
     let mut t_q = 0.0_f64;
     while t_q < dt_h {

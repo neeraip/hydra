@@ -2,26 +2,27 @@ use crate::{DemandModel, Network, NodeKind, NodeState};
 
 use super::FlowBalance;
 
+/// Accumulate one step's volumes (§7.2).
+///
+/// `opening` holds the rates of the period's opening solve. `closing` holds
+/// the net flows at the predicted tank levels, and is given only when tank
+/// volumes were advanced by the trapezoid that averages the two.
 pub(super) fn accumulate_flow_balance(
     flow_balance: &mut FlowBalance,
     network: &Network,
-    node_states: &[NodeState],
+    opening: &[NodeState],
+    closing: Option<&[NodeState]>,
     dt: f64,
     t: f64,
     overflow_volume: f64,
 ) {
     let opts = &network.options;
+    let reservoir_dt = if closing.is_some() { dt / 2.0 } else { dt };
 
     for (i, node) in network.nodes.iter().enumerate() {
-        let ns = &node_states[i];
+        let ns = &opening[i];
         match &node.kind {
-            NodeKind::Reservoir(_) => {
-                if ns.net_flow < 0.0 {
-                    flow_balance.total_inflow += ns.net_flow.abs() * dt;
-                } else {
-                    flow_balance.total_outflow += ns.net_flow * dt;
-                }
-            }
+            NodeKind::Reservoir(_) => add_reservoir(flow_balance, ns.net_flow * reservoir_dt),
             NodeKind::Junction(j) => {
                 let d = ns.demand_flow;
                 if d < 0.0 {
@@ -43,7 +44,30 @@ pub(super) fn accumulate_flow_balance(
         }
     }
 
+    if let Some(closing) = closing {
+        for (node, (open, close)) in network.nodes.iter().zip(opening.iter().zip(closing)) {
+            match &node.kind {
+                NodeKind::Reservoir(_) => add_reservoir(flow_balance, close.net_flow * dt / 2.0),
+                NodeKind::Tank(_) => {}
+                NodeKind::Junction(_) => continue,
+            }
+            // By continuity, what the fixed-grade nodes deliver beyond the
+            // opening rate is the junctions' pressure-driven response.
+            flow_balance.total_outflow += (open.net_flow - close.net_flow) * dt / 2.0;
+        }
+    }
+
     flow_balance.total_outflow += overflow_volume;
+}
+
+/// Book a reservoir's net volume by its own sign: supplying is inflow to the
+/// network, absorbing is outflow from it.
+fn add_reservoir(flow_balance: &mut FlowBalance, net_volume: f64) {
+    if net_volume < 0.0 {
+        flow_balance.total_inflow += net_volume.abs();
+    } else {
+        flow_balance.total_outflow += net_volume;
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +162,15 @@ mod tests {
             },
         ];
 
-        accumulate_flow_balance(&mut flow_balance, &network, &node_states, 10.0, 0.0, 7.0);
+        accumulate_flow_balance(
+            &mut flow_balance,
+            &network,
+            &node_states,
+            None,
+            10.0,
+            0.0,
+            7.0,
+        );
 
         assert_eq!(flow_balance.total_inflow, 40.0);
         assert_eq!(flow_balance.total_outflow, 34.5);
@@ -162,7 +194,15 @@ mod tests {
             },
         ];
 
-        accumulate_flow_balance(&mut flow_balance, &network, &node_states, 10.0, 0.0, 0.0);
+        accumulate_flow_balance(
+            &mut flow_balance,
+            &network,
+            &node_states,
+            None,
+            10.0,
+            0.0,
+            0.0,
+        );
 
         assert_eq!(flow_balance.total_outflow, 40.0);
         assert_eq!(flow_balance.demand_deficit, 20.0);
@@ -193,7 +233,15 @@ mod tests {
             },
         ];
 
-        accumulate_flow_balance(&mut flow_balance, &network, &node_states, 10.0, 0.0, 0.0);
+        accumulate_flow_balance(
+            &mut flow_balance,
+            &network,
+            &node_states,
+            None,
+            10.0,
+            0.0,
+            0.0,
+        );
 
         assert_eq!(flow_balance.total_inflow, 20.0);
         assert_eq!(flow_balance.total_outflow, 7.5);

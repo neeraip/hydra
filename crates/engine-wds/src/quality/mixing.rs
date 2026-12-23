@@ -1,8 +1,6 @@
 use super::reactions::bulk_rate;
-use super::shared::{
-    push_segment_merge, qual_flow_dir, MassBalance, PipeQuality, Segment, TankQuality, C_MAX,
-};
-use crate::{LinkState, Network, NodeState, QualityMode};
+use super::shared::{push_segment_merge, MassBalance, PipeQuality, Segment, TankQuality, C_MAX};
+use crate::{Network, NodeState, QualityMode};
 
 /// Advances a single tank's quality state for one sub-step (§6.7).
 /// Returns the outflow concentration.
@@ -138,6 +136,10 @@ pub(super) fn update_tank_mix(
         TankQuality::Fifo { segments } => {
             // Inflow: push new segment at the back (newest/inlet end).
             if v_in > 0.0 {
+                // Only a lone segment is ever left empty.
+                if segments.len() == 1 && segments[0].volume <= 0.0 {
+                    segments.clear();
+                }
                 push_segment_merge(
                     segments,
                     Segment {
@@ -153,14 +155,12 @@ pub(super) fn update_tank_mix(
             let mut vsum = 0.0_f64;
             let mut wsum = 0.0_f64;
             while vol_out > 0.0 {
-                if segments.is_empty() {
-                    break;
-                }
                 let is_last = segments.len() == 1;
                 let Some(seg) = segments.front_mut() else {
                     break;
                 };
-                // EPANET: if seg == LastSeg, vseg = vout (last seg absorbs all)
+                // The last segment supplies whatever is asked of it, and
+                // stays, empty, to report what the tank held (§6.7).
                 let vseg = if is_last {
                     vol_out
                 } else {
@@ -169,10 +169,23 @@ pub(super) fn update_tank_mix(
                 vsum += vseg;
                 wsum += seg.concentration * vseg;
                 vol_out -= vseg;
-                if vseg >= seg.volume {
+                seg.volume = (seg.volume - vseg).max(0.0);
+                if seg.volume <= 0.0 && !is_last {
                     segments.pop_front();
-                } else {
-                    seg.volume -= vseg;
+                }
+            }
+            // Overflow: the oldest water spills (§6.7.3).
+            if tank.overflow && v_net > 0.0 {
+                let stored: f64 = segments.iter().map(|s| s.volume).sum();
+                let mut spill = stored - v_max;
+                while spill > 0.0 {
+                    let Some(seg) = segments.front_mut() else {
+                        break;
+                    };
+                    mb.demand += spill_from(seg, &mut spill, v_max);
+                    if seg.volume <= 0.0 {
+                        segments.pop_front();
+                    }
                 }
             }
             // EPANET: tank->C = wsum/vsum (withdrawn avg), or first seg, or 0
@@ -187,38 +200,55 @@ pub(super) fn update_tank_mix(
 
         // ── §6.7.4 LIFO stacked layers ───────────────────────────────────────
         TankQuality::Lifo { segments } => {
-            // Outflow: consume from top (newest end) first.
+            // Outflow: consume from top (newest end) first. The last segment
+            // stays when it is empty, to report what the tank held (§6.7).
             let mut vol_out = v_out;
             while vol_out > 0.0 {
-                match segments.last_mut() {
-                    None => break,
-                    Some(seg) => {
-                        let rem = vol_out.min(seg.volume);
-                        vol_out -= rem;
-                        seg.volume -= rem;
-                        if seg.volume <= 0.0 {
-                            segments.pop();
-                        }
-                    }
+                let is_last = segments.len() == 1;
+                let Some(seg) = segments.last_mut() else {
+                    break;
+                };
+                let rem = vol_out.min(seg.volume);
+                vol_out -= rem;
+                seg.volume -= rem;
+                if is_last {
+                    break;
+                }
+                if seg.volume <= 0.0 {
+                    segments.pop();
                 }
             }
+            // What the stack could not supply comes out of the inflow.
+            let v_in = v_in - vol_out;
             // Inflow: push new segment at the top.
             if v_in > 0.0 {
-                if let Some(top) = segments.last_mut() {
-                    let tol = network.options.quality_tolerance;
-                    if tol > 0.0 && (top.concentration - c_in).abs() <= tol {
+                // Only a lone segment is ever left empty.
+                if segments.len() == 1 && segments[0].volume <= 0.0 {
+                    segments.clear();
+                }
+                let tol = network.options.quality_tolerance;
+                match segments.last_mut() {
+                    Some(top) if tol > 0.0 && (top.concentration - c_in).abs() <= tol => {
                         top.volume += v_in; // merge
-                    } else {
-                        segments.push(Segment {
-                            volume: v_in,
-                            concentration: c_in,
-                        });
                     }
-                } else {
-                    segments.push(Segment {
+                    _ => segments.push(Segment {
                         volume: v_in,
                         concentration: c_in,
-                    });
+                    }),
+                }
+            }
+            // Overflow: the newest water spills (§6.7.4).
+            if tank.overflow && v_net > 0.0 {
+                let stored: f64 = segments.iter().map(|s| s.volume).sum();
+                let mut spill = stored - v_max;
+                while spill > 0.0 {
+                    let Some(seg) = segments.last_mut() else {
+                        break;
+                    };
+                    mb.demand += spill_from(seg, &mut spill, v_max);
+                    if seg.volume <= 0.0 {
+                        segments.pop();
+                    }
                 }
             }
             segments.last().map_or(0.0, |s| s.concentration)
@@ -226,12 +256,24 @@ pub(super) fn update_tank_mix(
     }
 }
 
+/// Takes `spill` out of a segment, or the whole segment when that would leave
+/// only rounding behind. Returns the mass taken.
+fn spill_from(seg: &mut Segment, spill: &mut f64, v_max: f64) -> f64 {
+    let taken = if seg.volume - *spill <= 1.0e-9 * v_max {
+        seg.volume
+    } else {
+        *spill
+    };
+    *spill -= taken;
+    seg.volume -= taken;
+    seg.concentration * taken
+}
+
 /// §6.4.2 Returns the stagnant-node concentration (average of nearest segments).
 pub(super) fn stagnant_conc(
     node_0: usize,
     node_links: &[usize],
     network: &Network,
-    link_states: &[LinkState],
     pipe_quality: &[Option<PipeQuality>],
 ) -> f64 {
     let mut sum = 0.0_f64;
@@ -242,10 +284,9 @@ pub(super) fn stagnant_conc(
             Some(p) => p,
             None => continue,
         };
-        // Use quality flow direction: stagnant (|q| < Q_STAG) treated as
-        // positive, matching EPANET's semantics where dir >= 0 means N2 is
-        // the downstream end.
-        let dir = qual_flow_dir(link_states[k].flow);
+        // The orientation the segments are stored in (§6.3), which a
+        // stagnant pipe keeps.
+        let dir = pq.flow_dir;
         let is_inflow_to_node = (dir >= 0 && link.base.to_idx() == node_0)
             || (dir < 0 && link.base.from_idx() == node_0);
         let c_near = if is_inflow_to_node {
@@ -350,6 +391,138 @@ mod tests {
         });
         let c = reservoir_source_conc(0, &net, &ns, QualityMode::Chemical, 0.0);
         assert!((c - 0.5).abs() < 1e-12, "expected baseline 0.5, got {c}");
+    }
+
+    /// Runs `(v_in, c_in, v_out)` steps through a FIFO or LIFO tank whose
+    /// layers, oldest first, are `(volume, concentration)`. The tank's capacity
+    /// is 100 m³. Returns the layers left, the last outflow concentration and
+    /// the mass charged as spilled.
+    #[allow(clippy::type_complexity)]
+    fn run_layers(
+        mix: crate::MixModel,
+        overflow: bool,
+        tolerance: f64,
+        layers: &[(f64, f64)],
+        steps: &[(f64, f64, f64)],
+    ) -> (Vec<(f64, f64)>, f64, f64) {
+        let (mut net, _, _) = crate::test_support::TestNetworkBuilder::new()
+            .reservoir("R1", 100.0)
+            .build();
+        net.options.quality_tolerance = tolerance;
+        let tank = Tank {
+            min_level: 0.0,
+            max_level: 1.0,
+            initial_level: 0.0,
+            diameter: (400.0 / std::f64::consts::PI).sqrt(),
+            min_volume: 0.0,
+            volume_curve: None,
+            mix_model: mix,
+            mix_fraction: 1.0,
+            bulk_coeff: 0.0,
+            overflow,
+        };
+        let layers = layers.iter().map(|&(volume, concentration)| Segment {
+            volume,
+            concentration,
+        });
+        let mut tq = Some(if mix == crate::MixModel::Fifo {
+            TankQuality::Fifo {
+                segments: layers.collect(),
+            }
+        } else {
+            TankQuality::Lifo {
+                segments: layers.collect(),
+            }
+        });
+        let mut mb = MassBalance::default();
+        let mut c_out = f64::NAN;
+        for &(v_in, c_in, v_out) in steps {
+            c_out = update_tank_mix(
+                &mut tq,
+                &net,
+                &tank,
+                c_in,
+                v_in,
+                v_out,
+                v_in - v_out,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                false,
+                &mut mb,
+                false,
+            );
+        }
+        let left: Vec<Segment> = match tq {
+            Some(TankQuality::Fifo { segments }) => segments.into(),
+            Some(TankQuality::Lifo { segments }) => segments,
+            _ => unreachable!(),
+        };
+        let left = left.iter().map(|s| (s.volume, s.concentration)).collect();
+        (left, c_out, mb.demand)
+    }
+
+    #[test]
+    fn segment_tanks_draw_from_the_oldest_or_the_newest_layer() {
+        let layers = [(10.0, 1.0), (10.0, 2.0), (10.0, 3.0)];
+        let draw = [(0.0, 0.0, 15.0)];
+        let (left, c, _) = run_layers(crate::MixModel::Fifo, false, 0.0, &layers, &draw);
+        assert_eq!(left, [(5.0, 2.0), (10.0, 3.0)]);
+        approx::assert_abs_diff_eq!(c, 20.0 / 15.0, epsilon = 1e-12);
+        let (left, c, _) = run_layers(crate::MixModel::Lifo, false, 0.0, &layers, &draw);
+        assert_eq!(left, [(10.0, 1.0), (5.0, 2.0)]);
+        assert_eq!(c, 2.0);
+    }
+
+    /// §6.7: an emptied tank, overdrawn or not, reports the water it last held
+    /// until more comes in, and then nothing of the old water is left. A
+    /// tolerance of 10 merges anything with anything.
+    #[test]
+    fn an_emptied_segment_tank_reports_its_last_water_and_keeps_none() {
+        for mix in [crate::MixModel::Fifo, crate::MixModel::Lifo] {
+            for (drawn, tol) in [(10.0, 0.0), (10.0, 10.0), (12.0, 0.0), (12.0, 10.0)] {
+                let mut steps = vec![(0.0, 0.0, drawn), (0.0, 0.0, 0.0)];
+                let (left, c, _) = run_layers(mix, false, tol, &[(10.0, 5.0)], &steps);
+                assert_eq!((left, c), (vec![(0.0, 5.0)], 5.0), "{mix:?} {drawn}");
+                steps.push((3.0, 1.0, 0.0));
+                let (left, c, _) = run_layers(mix, false, tol, &[(10.0, 5.0)], &steps);
+                assert_eq!((left, c), (vec![(3.0, 1.0)], 1.0), "{mix:?} {drawn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_tank_that_may_not_overflow_keeps_what_is_over_its_rim() {
+        for mix in [crate::MixModel::Fifo, crate::MixModel::Lifo] {
+            let steps = [(5.0, 1.0, 0.0)];
+            let (left, _, spilled) = run_layers(mix, false, 0.0, &[(98.0, 5.0)], &steps);
+            assert_eq!(left, [(98.0, 5.0), (5.0, 1.0)], "{mix:?}");
+            assert_eq!(spilled, 0.0, "{mix:?}");
+        }
+    }
+
+    /// §6.7.4: what the stack cannot supply comes out of the step's inflow.
+    #[test]
+    fn a_lifo_tank_passes_on_more_than_it_stores() {
+        let steps = [(10.0, 1.0, 9.0)];
+        let (left, c, _) = run_layers(crate::MixModel::Lifo, false, 0.0, &[(0.5, 5.0)], &steps);
+        assert_eq!((left, c), (vec![(1.5, 1.0)], 1.0));
+    }
+
+    /// §6.7.4: a full stack spills all of each inflow, down to the rounding,
+    /// so it goes on reporting the water it holds.
+    #[test]
+    fn a_full_lifo_tank_reports_its_stored_water_while_it_spills() {
+        // Layers whose sum rounds.
+        let layers: Vec<(f64, f64)> = (0..300).map(|_| (100.0 / 300.0, 10.0)).collect();
+        for n in 1..60 {
+            let steps = vec![(0.7, 1.0, 0.0); n];
+            let (left, c, spilled) = run_layers(crate::MixModel::Lifo, true, 0.0, &layers, &steps);
+            assert_eq!(c, 10.0, "after {n} steps");
+            assert!(left.len() <= 300, "after {n} steps");
+            approx::assert_abs_diff_eq!(spilled, 0.7 * n as f64, epsilon = 1e-6);
+        }
     }
 
     #[test]
