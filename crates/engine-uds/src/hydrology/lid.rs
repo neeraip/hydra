@@ -2141,10 +2141,9 @@ mod tests {
         // The same holds under a full pavement course laid on the bed.
         let mut u = LidUnit::build(
             &raised_drain(LidControl {
-                pavement: buffered_pavement_control().pavement.map(|p| LidPavement {
-                    k_sat: 1.0e-6,
-                    ..p
-                }),
+                pavement: buffered_pavement_control()
+                    .pavement
+                    .map(|p| LidPavement { k_sat: 1.0e-6, ..p }),
                 kind: Some(LidKind::PermeablePavement),
                 ..trench_control()
             }),
