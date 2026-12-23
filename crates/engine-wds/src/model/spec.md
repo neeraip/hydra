@@ -799,6 +799,32 @@ Consequently a reader extracting the full time series of a **single** element mu
 
 Metadata readers expose the prolog's scalar header fields — including the simulation duration and the flow-unit code, at the fixed offsets given in §4.4.2 — so that consumers never re-derive them by seeking into the header themselves.
 
+#### 4.4.9 Matching Results to a Model
+
+Results carry no fingerprint of the model they came from, but the prolog
+names every element, so a reader can say when a file belongs to a different
+model. It does when any of these differ between the two:
+
+1. the number of nodes or of links;
+2. the identifiers of the nodes or of the links;
+3. which nodes are junctions and which are tanks or reservoirs;
+4. for a link, whether it is a pipe, a pump or a valve, or the identifier of
+   the node at either end.
+
+Everything is matched by identifier, never by position. This engine numbers
+links by kind and tanks after reservoirs, while EPANET numbers each in the
+order the input file lists them, so a valid EPANET file can hold the same
+elements in another order. A difference of order alone is no evidence of a
+different model.
+
+Identifiers are compared as the file stores them: the first 31 bytes, up to
+the first zero byte, read as text the way a model's own identifiers are. Two
+elements whose stored identifiers coincide are compared as a pair.
+
+Nothing else is evidence. A model edited after its run without adding,
+removing, renaming or reconnecting an element (a changed diameter or demand)
+cannot be told from the one that was run, and is not refused.
+
 ## 5. Runtime Estimation Types
 
 The runtime estimate is a three-valued ordinal — `Low`, `Medium`, `High`. It is
