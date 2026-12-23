@@ -616,6 +616,12 @@ fn a_times_keyword_is_known_by_how_it_begins() {
     assert_eq!(times("Report Time Step 3:00").report_step, 10800.0);
     assert_eq!(times("Report Start Time 2:00").report_start, two);
     assert_eq!(times("Report 2:00").report_step, 14400.0, "not a keyword");
+    assert_eq!(
+        times("Pattern Step 2:00").pattern_step,
+        14400.0,
+        "not a keyword"
+    );
+    refused("TIMES", "Duration");
     assert_eq!(times("Start Clock Time 6 AM").start_clocktime, 21600.0);
     assert_eq!(times("Durations 2:00").duration, two);
     for line in ["Statistic Maximum", "Statistic is Max", "Stat = MAXIMUM"] {
@@ -648,6 +654,9 @@ fn an_option_keyword_is_known_by_how_it_begins() {
     let o = read("OPTIONS", "Pressure Meters\nDemand\nSpecific\nBackflow").options;
     assert_eq!(o.pda_pressure_exponent, plain.pda_pressure_exponent);
     assert_eq!(o.demand_multiplier, plain.demand_multiplier);
+    let o = read("OPTIONS", "Pressure Meters 5\nBackflow Shown No").options;
+    assert_eq!(o.pda_pressure_exponent, plain.pda_pressure_exponent);
+    assert!(o.emitter_backflow, "not a keyword");
     refused("OPTIONS", "Specific Grav banana");
 }
 
@@ -658,6 +667,8 @@ fn an_unbalanced_count_is_the_whole_number_it_begins_with() {
         ("10", 10),
         ("10.5", 10),
         ("+7", 7),
+        ("-5", -5),
+        ("-5.9", -5),
         ("inf", 0),
         ("nan", 0),
         ("banana", 0),
@@ -797,6 +808,14 @@ fn text_that_needs_its_quotes_survives_a_save() {
     let (net, _) = super::parse_tolerant(first.as_bytes()).unwrap();
     let again = String::from_utf8(super::write_inp(&net)).unwrap();
     assert_eq!(again, first);
+}
+
+#[test]
+fn an_empty_field_keeps_its_quotes_and_an_unclosed_one_runs_to_the_end() {
+    let empty = saved("TAGS", "NODE J1 \"\"");
+    assert!(empty.contains("\"\""), "{empty}");
+    let closed = saved("TAGS", "NODE J1 \"north zone\"");
+    assert_eq!(saved("TAGS", "NODE J1 \"north zone"), closed);
 }
 
 /// A range compares the ID itself. Kept, the quote of `"K 1"` would sort it
