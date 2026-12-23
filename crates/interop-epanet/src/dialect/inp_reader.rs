@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use hydra_common::Recognition;
 
-use crate::dialect::{units::make_ucf, ParseError, ReadError};
+use crate::dialect::{strip_bom, units::make_ucf, ParseError, ReadError};
 use crate::engine_api::{
     ActionValue, Curve, CurveKind, CurvePoint, DemandCategory, DemandModel, FlowUnits,
     HeadLossFormula, Junction, Link, LinkBase, LinkKind, LinkStatus, LogicOp, MixModel, Network,
@@ -213,7 +213,7 @@ const EPANET_ONLY_SECTIONS: &[&str] = &[
 /// reach it through [`crate::dialect::recognize`], which applies the §4.1 shape test
 /// first.
 pub(super) fn recognize_dialect(bytes: &[u8]) -> Recognition {
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(strip_bom(bytes));
     let sections = section_names(&text);
 
     // A foreign marker settles it, and outranks any shared section that
@@ -275,7 +275,7 @@ enum ReadMode {
 /// differ in what each does with `Network::validate`, and in the one line
 /// shape `parse_pumps` accepts for an unfinished pump.
 fn build_network(bytes: &[u8], mode: ReadMode) -> Result<Network, ReadError> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(strip_bom(bytes));
 
     let sections = split_sections(&text);
 
@@ -2110,7 +2110,13 @@ fn parse_controls(
                     });
                 }
             };
-            let grade = parse_f64(fields[3 + 4], "CONTROLS.grade")?;
+            let Some(value) = fields.get(3 + 4) else {
+                return Err(ReadError::InvalidField {
+                    field: "CONTROLS.grade".into(),
+                    reason: format!("no value after {}", rest[3]),
+                });
+            };
+            let grade = parse_f64(value, "CONTROLS.grade")?;
             controls.push(SimpleControl {
                 link: link_idx,
                 trigger_type: trigger,

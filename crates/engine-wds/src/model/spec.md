@@ -355,7 +355,7 @@ already open" — every multi-action rule then requires its own outcome
 before it can fire, and a scheduled pump can deadlock closed for an
 entire simulation.
 
-**Conflict resolution**: when two rules fire at the same rule time step and their THEN/ELSE actions assign different values to the same link attribute, the rule with the **numerically higher priority value** wins.
+**Conflict resolution**: when two or more of the THEN and ELSE actions due at a rule time step name the same link, the one from the rule with the **numerically higher priority value** wins, whether each assigns a status or a setting. Ties are settled in [simulation spec](../simulation/spec.md) §4.2.3.
 
 ### 2.9 Graph Topology Constraints
 
@@ -504,6 +504,8 @@ Format is **always detected from file contents**, not from the file extension. A
 
 Accepting a leading `;` allows INP files that begin with comment lines before their first section header.
 
+**A leading byte-order mark is not content.** Text editors on some platforms open a UTF-8 file with the mark `EF BB BF` (U+FEFF). One such mark at the very start of the file is dropped before anything else is done with the bytes: before this detection, before recognition (§4.1.3), and before parsing. The file means exactly what it means without the mark. The mark is dropped nowhere else, and files this engine writes never carry one.
+
 #### 4.1.1 Dialect Rejection
 
 `.inp` is not one format. EPANET and SWMM both use the extension, both open with a `[` section header, and both name a section `[JUNCTIONS]` — with incompatible column layouts (EPANET: ID, elevation, demand, pattern; SWMM: name, invert elevation, max depth, initial depth, …). Neither the extension nor §4.1's content sniff separates them.
@@ -613,7 +615,7 @@ Conventions that are not obvious from the section column layouts:
 
 > **DEVIATION from EPANET:** when regenerating an INP file, EPANET copies the `[LABELS]` and `[BACKDROP]` sections **verbatim from the original input file** — they are the only two sections it preserves that way (`[COORDINATES]`, `[VERTICES]`, and `[TAGS]` are rewritten from in-memory data, as Hydra also does). Hydra does not retain the original file text, so these two sections are dropped on re-serialisation. This is deliberate round-trip data loss limited to map labels and backdrop metadata; it never affects simulation behaviour.
 
-**Malformed data lines:** a data line in a recognised section that has fewer fields than the section's required columns, or a field that fails numeric conversion or range validation, must produce a parse error identifying the section, the 1-based source line number, and the offending field or value. This applies uniformly to the object-defining sections (`[JUNCTIONS]`, `[RESERVOIRS]`, `[TANKS]`, `[PIPES]`, `[PUMPS]`, `[VALVES]`) and the node/link property sections (`[DEMANDS]`, `[EMITTERS]`, `[QUALITY]`, `[MIXING]`, `[SOURCES]`, `[STATUS]`, `[LEAKAGE]`). Display/annotation sections (`[COORDINATES]`, `[VERTICES]`, `[TAGS]`, `[REPORT]`) remain lenient: under-length lines and unknown IDs there are skipped, matching EPANET.
+**Malformed data lines:** a data line in a recognised section that has fewer fields than the section's required columns, or a field that fails numeric conversion or range validation, must produce a parse error identifying the section, the 1-based source line number, and the offending field or value. This applies uniformly to the object-defining sections (`[JUNCTIONS]`, `[RESERVOIRS]`, `[TANKS]`, `[PIPES]`, `[PUMPS]`, `[VALVES]`) and the node/link property sections (`[DEMANDS]`, `[EMITTERS]`, `[QUALITY]`, `[MIXING]`, `[SOURCES]`, `[STATUS]`, `[LEAKAGE]`). It also applies to an `IF NODE … ABOVE` or `IF NODE … BELOW` line in `[CONTROLS]` that stops before its threshold value. Display/annotation sections (`[COORDINATES]`, `[VERTICES]`, `[TAGS]`, `[REPORT]`) remain lenient: under-length lines and unknown IDs there are skipped, matching EPANET.
 
 One shape is excepted, in a tolerant read only (§4.1.2): a `[PUMPS]` line of exactly three fields, naming the pump and its two nodes and no parameters. Earlier writers produced it for a pump whose definition had not been entered, so files holding it exist and must open. It is read as a pump at speed 1 with no curve and no power, which §2.9 then reports as missing its head curve. A strict read still refuses the line, as EPANET does.
 
@@ -677,6 +679,8 @@ Hydra briefly wrote `20013`, which inserted a network digest (§4.4.7) between t
 | link diameters (output diameter units; 0 for pumps) | $N_l$ × REAL4 |
 
 Prolog size: $884 + 36 N_n + 52 N_l + 8 N_t$ bytes.
+
+The fifteen INT4 header fields are contiguous from the start of the file, so field $k$ (0-based, in table order) occupies bytes $4k$ to $4k + 3$: the flow-unit code starts at byte 36 and the pressure-unit code at byte 40. The two codes are independent fields. The flow-unit code alone says what units the file's flows and demands are in.
 
 The two 32-byte chemical fields hold quality-mode-dependent strings. Byte-level compatibility follows EPANET's **file-driven** writer — the strings EPANET produces when running an INP model. (EPANET's toolkit API assigns a different name string for a trace analysis, `TRACE`; the file-driven strings are the compatibility target.)
 
@@ -751,7 +755,7 @@ $$D + p \cdot B_{\text{per}} + 4 (4 N_n + v_l N_l + j).$$
 
 Consequently a reader extracting the full time series of a **single** element must read $N_{\text{per}}$ values of 4 bytes each — one strided read per period — and must never read whole period blocks to do so. Reading the entire block per period is $O(N_{\text{per}} (N_n + N_l))$ where $O(N_{\text{per}})$ suffices, and on large networks that difference is four orders of magnitude.
 
-Metadata readers expose the prolog's scalar header fields — including the simulation duration at the fixed offset given in §4.4.2 — so that consumers never re-derive them by seeking into the header themselves.
+Metadata readers expose the prolog's scalar header fields — including the simulation duration and the flow-unit code, at the fixed offsets given in §4.4.2 — so that consumers never re-derive them by seeking into the header themselves.
 
 ## 5. Runtime Estimation Types
 
