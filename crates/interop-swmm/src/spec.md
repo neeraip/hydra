@@ -33,6 +33,13 @@ way to carry a separator inside a value. Section
 headers are tokens beginning `[`, matched case-insensitively. `[TITLE]`
 accumulates up to three lines.
 
+**A leading byte-order mark is not content.** Text editors on some
+platforms open a UTF-8 file with the mark `EF BB BF` (U+FEFF). One such
+mark at the very start of a model file, or of an external mesh file
+(§14.15), is dropped before the first line is read, so the file means
+exactly what it means without it. The mark is dropped nowhere else, and
+files this engine writes never carry one.
+
 An **unrecognised section header** leaves the reader sectionless: the
 header is reported, and every subsequent line is discarded until the next
 recognised header — the predecessor's accept-set, reproduced. The report
@@ -47,6 +54,32 @@ references resolve regardless of case, and a case-only re-declaration is
 the duplicate it is everywhere else in the ecosystem. Objects keep their
 as-written spelling for output. `[TITLE]` retains its first three lines; further
 title lines are ignored, as the predecessor ignores them.
+
+**A file may reopen any section.** All occurrences of a section are read as
+one, their lines joined in file order at the place of the first occurrence,
+so a file that splits a section and one that states it whole are the same
+model. This settles the order of the objects several sections define
+between them: vertices (`[JUNCTIONS]`, `[OUTFALLS]`, `[STORAGE]`,
+`[DIVIDERS]`) and links (`[CONDUITS]`, `[PUMPS]`, `[ORIFICES]`, `[WEIRS]`,
+`[OUTLETS]`) are each numbered section by section, in the order the
+sections first appear, and by line within a section. A file that repeats no
+section is therefore numbered in file order. Every reference to an object
+resolves to that same number.
+
+> **CORRESPONDENCE:** the predecessor numbers every vertex and every link in
+> file order, whichever section its line is in. The two orders agree unless
+> a file reopens a vertex section after another vertex section, or a link
+> section after another link section: `[JUNCTIONS]` J1, `[STORAGE]` S1,
+> `[JUNCTIONS]` J2 is numbered J1, J2, S1 here and J1, S1, J2 there. The number
+> carries no physical meaning, but two things follow it. Results are listed
+> in that order, so elements may appear in a different order in the two tools'
+> output. And a file that identifies vertices or links by position alone, a
+> hotstart file (§14.8) or a binary RDII file (§14.8.1), assigns its values to
+> different elements when one tool wrote it and the other reads it.
+>
+> *Source: `input.c:300–361` (each such section registers its object at the
+> running `Nobjects[NODE]` or `Nobjects[LINK]`) and `:728–748` (the data pass
+> counts the same way).*
 
 A numeric token must parse to a **finite** value: the spellings `nan` and
 `inf` (any casing or sign) and magnitudes overflowing the double range are
@@ -219,13 +252,46 @@ halves are part of what a file means.
 
 **Fatal rules** — the predecessor's cross-object refusals, adopted:
 ambiguous parcel outlet; ground elevation below the initial water table;
-initial depth above maximum; negative integrated storage volume; ambiguous
+aquifer parameters outside their physical range; initial depth above maximum; negative integrated storage volume; ambiguous
 gage station; inconsistent co-gage formats; a gage series shared with
 another consumer; a recording interval coarser than its series; a flat
 transect; a negative unit-hydrograph time-to-peak or monthly $R$ sum above
 1.01; cyclic treatment dependencies; non-increasing curve abscissae or
 series timestamps. Diagnostics are reported exhaustively — the
 predecessor's 100-error reporting cap is not carried.
+
+An aquifer is refused, by name, unless all of these hold, whether or not a
+parcel subscribes to it:
+
+- porosity is greater than zero;
+- wilting point is below field capacity, and field capacity below porosity;
+- saturated conductivity is greater than zero;
+- conductivity slope and tension slope are not negative;
+- the initial water table is not below the aquifer bottom;
+- the initial upper-zone moisture lies between the wilting point and the
+  porosity, both included.
+
+A parcel's groundwater line may override the bottom elevation, the initial
+water table and the initial moisture. The last two rules then apply again to
+the values the parcel ends up with, its own where given and the aquifer's
+otherwise, and a failure is reported against the parcel. The ground-elevation
+rule reads the water table the same way: a parcel's ground is compared with
+its own water table where it gives one.
+
+> **CORRESPONDENCE:** the aquifer rules are the predecessor's own, with the
+> same strictness at each limit. Two things differ. The predecessor never
+> checks a parcel's overrides against these rules: a moisture override above
+> porosity is silently clamped, one below the wilting point creates water
+> where the zone is brought back to it, and a water table under the bottom
+> starts the run with a negative saturated depth. None of those is a state an
+> aquifer can hold, so all three are refused here. The predecessor also
+> refuses a negative upper evaporation fraction, a negative lower evaporation
+> depth, and an evaporation pattern that is not monthly; those three are not
+> refused here.
+>
+> *Source: `gwater.c` — `gwater_validateAquifer`, called for every aquifer,
+> and `gwater_validate`, which fills a parcel's missing values and checks
+> only its ground elevation.*
 
 **Mutations** — each applied as the predecessor applies it, and each
 **warning with the element's name**, because a silent rewrite is a model the
@@ -334,6 +400,15 @@ emits the identical layout. Export writes version 4, complete but for the
 named control-measure omission; this engine's own checkpoints (§12.3) are
 the lossless form.
 
+The format names no object. State is written and restored by position, and
+the only check it allows is that the object counts and the flow units match
+the model's. A file is therefore meaningful only for a model whose objects
+are numbered as the writer's were. A file the predecessor wrote for a model
+that reopens a vertex or link section may not meet that condition (§14.2):
+the counts match, and the state is restored to the wrong elements. The same
+holds for a file this engine writes from such a model and the predecessor
+reads.
+
 > **CORRESPONDENCE:** the predecessor's hotstart writer emits
 > `Nobjects[POLLUT]` doubles per buildup slot while its reader consumes
 > one, so its own reader misreads every multi-pollutant file it writes —
@@ -379,9 +454,11 @@ text form declares its units, and flows convert from them.
 > can satisfy while every hydrograph lands on the wrong vertex. This engine
 > applies the same check and adds the one the format allows: a stored
 > position outside the model's range, or one naming a vertex without RDII,
-> is a refusal naming the file rather than a silent misassignment. The
-> ambiguity is inherent to the format; what is removed is answering it
-> silently.
+> is a refusal naming the file rather than a silent misassignment. What
+> remains is inherent to the format: a position that lands on a different
+> vertex which also has RDII cannot be told from a right one. A model that
+> reopens a vertex section is one way to arrive there, because the two tools
+> then number its vertices differently (§14.2).
 >
 > *Source: `rdii.c:1156` (writer stores `j`, the array index) against
 > `:583–587` (reader indexes `Node[j]` and tests `rdiiInflow` alone).*
@@ -864,7 +941,8 @@ and structure all carry meaning that omission would change.
 This engine answers the foundation layer's recognition question
 (foundation contract §2.5) — "are these bytes yours?" — so an application
 holding a model of unknown provenance can route it without guessing. The
-verdict is derived from section names alone, requiring no field parsing:
+verdict is derived from section names alone, requiring no field parsing. A
+leading byte-order mark is dropped first, as §14.2 drops it when reading:
 
 | Condition | Verdict |
 |---|---|
@@ -1089,7 +1167,11 @@ them so the written file reads as its author wrote it:
 - an adverse-slope channel, reversed internally, is written in the user's
   orientation with its original end order and sign conventions;
 - invert offsets are written in the convention the model's own option
-  declares, height or elevation, not the internal one.
+  declares, height or elevation, not the internal one. §14.7 resolves
+  every offset to a height above its vertex's invert; under the elevation
+  convention export adds that invert back, for each end of the link. A
+  height written into an elevation column would re-import far below the
+  invert and be zeroed.
 
 Quantities import *derives* are not written: the equivalent lengths and
 surface areas computed for orifices and weirs (§7.2–§7.3), and the
@@ -1122,7 +1204,19 @@ Three properties define correctness, in ascending strength:
 3. **Mutation quiescence.** Re-importing an exported file raises none of
    §14.7's mutation warnings. The mutations were applied before the file
    was written, so a second import finds nothing left to rewrite; a warning
-   on re-import means export wrote something import did not mean.
+   on re-import means export wrote something import did not mean. The
+   reversal of an adverse-slope channel is the one that recurs, because
+   §14.13.1 undoes it in the file.
+
+> **OPEN DEFECT:** a sediment-filled circular conduit breaks the first
+> property once validated. §14.7's pass raises both of its offsets by the
+> depth of the fill, raises no warning, and leaves nothing in the model to
+> say that it has. A validated model is therefore exported with the raised
+> offsets, and validating it again after re-import raises them by the fill
+> a second time, once more on every such cycle. Export cannot correct this,
+> because it cannot tell a raised offset from an authored one. A model
+> exported as parsed, before that pass, is not affected. Whether the fill
+> belongs in the stored offset at all is undecided.
 
 These are properties of the writer, so they are established against
 models rather than argued: a fixture exercising one feature at a time
@@ -1131,6 +1225,12 @@ was assumed about a column whose meaning differs from its neighbours'.
 Both are needed, and neither substitutes for the other — a fixture
 contains only what its author thought to include, while a real model
 exercises a hundred sections and localises nothing.
+
+The fixture half compares the **whole** model, every field, in US and SI
+units, both as parsed and after §14.7. A comparison that names the fields
+it checks says nothing about the field nobody named, which is how a value
+import accepts comes to be dropped or written in internal units. Where the
+comparison has to allow a difference, the allowance states its reason.
 
 The third is the sharpest test of the first. A depth already at its crown
 cannot be raised again, a floored slope cannot be floored further — so any
@@ -1159,9 +1259,28 @@ zero, and re-read as a value no test can satisfy. Where the predecessor's
 own readers require a fixed form for a field, that field's entry in §14.5
 governs and the constraint is noted there.
 
+Undoing a conversion of more than one step is not always its exact
+inverse: each step rounds, and the result can land a unit in the last place
+away from the number that reproduces the stored value. The property is the
+re-read value, so where the computed number does not re-import exactly and
+a neighbouring number does, the neighbour is written.
+
+The conversions a reader applies to climate values are inverted like any
+other. The longitude correction of `[TEMPERATURE]`'s `SNOWMELT` line is
+stated in minutes and held in seconds. `[ADJUSTMENTS]` states a temperature
+adjustment as a *difference* on the file's scale, so it inverts by the
+scale's factor alone with no 32° shift, and an evaporation adjustment as
+the file's depth per day.
+
 Time-valued fields are written in the clock forms §14.4 defines, never as
 bare numbers. A bare number re-reads as decimal hours, so a duration
 written plainly would multiply by 3600 on every save-and-load cycle.
+
+The one exception is a time-series time that no clock form can state. The
+reader keeps a decimal-hours series time as given but rounds a clock string
+to the whole second (§14.4), so a time between whole seconds, or before
+zero, is written as the decimal hours that re-read to it. That is a bare
+number in the unit the reader assigns a bare number, so nothing compounds.
 
 Identifiers are written quoted when they contain any separator §14.2's
 lexer would split on, and unquoted otherwise, so that an identifier
@@ -1179,6 +1298,16 @@ Omission is never used to express meaning. A value that is absent because
 it is the default and a value that is absent because it is unset must not
 be the same file, so any model state with no defaulted spelling is written
 explicitly.
+
+Most sections are read by position, so an omitted value that has a written
+value after it needs the placeholder its reader skips. Leaving it out
+moves every later column one place left: a temperature file with no start
+date, or a weir with a coefficient curve and no road surface, writes `*`
+there.
+
+A parcel whose infiltration relation is not the one the `INFILTRATION`
+option selects names its own at the end of its `[INFILTRATION]` row, since
+the numbers alone would be read as the option's relation.
 
 #### 14.13.5 Sections and Ordering
 
@@ -1225,7 +1354,10 @@ put them there gets them back.
 `[REPORT]`'s selection lists round-trip as authored, including the
 `ALL`/`NONE` spellings, because they select what a results export carries
 (§14.9) and rewriting `ALL` as an enumeration would silently freeze a
-selection that was meant to follow the model.
+selection that was meant to follow the model. A list too long for §14.2's
+line limits continues on further lines under the same directive, which the
+reader accumulates. The limit applies to the line as written, padding
+included, so a wide name in one list shortens the rows of the others.
 
 Auxiliary files are written **by name only**: the declarations naming
 climate records, rain records, hotstart state, and interface files are
@@ -1244,6 +1376,15 @@ all of them stated here so no consumer discovers them by comparison:
   column layout replace whatever the source used.
 - **Unrecognised sections.** §14.2 discards them at import for forward
   compatibility, so there is nothing left to write.
+
+> **OPEN DEFECT:** one piece of the model is lost as well, at import rather
+> than export. Horton and Green-Ampt each have a plain and a modified form,
+> and a parcel's `[INFILTRATION]` row may name either. The model keeps the
+> relation's family and parameters but not which form the row named, so the
+> parcel runs the modified form exactly when the `INFILTRATION` option names
+> it, and the plain form otherwise. A row that asked for the other form has
+> lost its word before export begins. Whether the model should keep it is
+> undecided.
 
 > **CORRESPONDENCE:** the predecessor's interface preserves a file's
 > comments and its own object-description comments across a save. It can,
@@ -1505,7 +1646,11 @@ implicitly indexed from zero in file order.
 - `[2D_MESH_FILE]` — `FILE <path>`: an external file, resolved against
   the model's location and supplied in memory by the caller like every
   §14.8 auxiliary, carrying the same sections (nested mesh files
-  excluded). Only the first `FILE` line is honoured. The `.2dm`
+  excluded). Where the mesh is written changes nothing else about the
+  load: the climate records, rain records, and rainfall interface file
+  the model declares are supplied alongside the external mesh and are
+  honoured as they are for the same model with its mesh inline. Only the
+  first `FILE` line is honoured. The `.2dm`
   extension is conventional; the content is this grammar, not the SMS
   format of that name.
 

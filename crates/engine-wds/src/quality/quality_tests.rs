@@ -766,6 +766,174 @@ fn trace_source_reaches_100_downstream() {
     assert_abs_diff_eq!(state.node_conc[1], 100.0, epsilon = 1.0);
 }
 
+/// §6.1: R1 → J1 → J2, both junctions drawing, traced from `trace`. Runs ten
+/// one-hour periods, asserting after each that the trace node still reads 100 %.
+/// `source` puts a quality source on J1.
+fn run_junction_trace(
+    trace: &str,
+    source: Option<(SourceType, f64)>,
+) -> crate::quality::QualityState {
+    let builder = TestNetworkBuilder::new()
+        .with_options(SimulationOptions {
+            quality_mode: QualityMode::Trace,
+            trace_node: Some(trace.to_string()),
+            qual_step: 10.0,
+            ..SimulationOptions::default()
+        })
+        .reservoir("R1", 100.0)
+        .junction("J1", 0.0, 0.0)
+        .junction("J2", 0.0, 0.0)
+        .hw_pipe("P1", "R1", "J1", 100.0, 12.0, 100.0)
+        .hw_pipe("P2", "J1", "J2", 100.0, 12.0, 100.0);
+    let (mut net, mut ns, mut ls, _) = builder.build_with_favad();
+    net.nodes[1].source = source.map(|(kind, base_value)| QualitySource {
+        node: 2,
+        kind,
+        base_value,
+        pattern: None,
+    });
+    ls[0].flow = 0.015;
+    ls[1].flow = 0.005;
+    ns[1].demand_flow = 0.010;
+    ns[2].demand_flow = 0.005;
+
+    let mut state = init_quality(&net, &ns, &ls).unwrap();
+    let held = net.nodes.iter().position(|n| n.base.id == trace).unwrap();
+    for period in 0..10 {
+        let t = f64::from(period) * 3600.0;
+        advance_quality(&mut state, &net, &ns, &ls, 3600.0, t);
+        assert_eq!(state.node_conc[held], 100.0, "{trace}, period {period}");
+    }
+    state
+}
+
+/// A junction trace node holds 100 % with no [SOURCES] entry. It used to fade
+/// to zero as soon as its initial pipe contents had passed.
+#[test]
+fn trace_from_junction_holds_100() {
+    let state = run_junction_trace("J1", None);
+    assert_eq!(state.node_conc[0], 0.0, "R1 is not traced");
+    assert_abs_diff_eq!(state.node_conc[2], 100.0, epsilon = 1e-9);
+    // Tracer added at J1 leaves through both demands: the ledger closes.
+    assert!(state.mass_balance.added > 0.0);
+    assert_abs_diff_eq!(state.mass_balance.ratio(), 1.0, epsilon = 1e-9);
+}
+
+/// A reservoir trace node holds 100 % and feeds it to the whole network.
+#[test]
+fn trace_from_reservoir_holds_100() {
+    let state = run_junction_trace("R1", None);
+    assert_abs_diff_eq!(state.node_conc[1], 100.0, epsilon = 1e-9);
+    assert_abs_diff_eq!(state.node_conc[2], 100.0, epsilon = 1e-9);
+}
+
+/// §6.6: quality sources are chemical-mode data. In TRACE mode one changes
+/// neither the trace, whether it sits on the trace node or elsewhere, nor the
+/// ledger.
+#[test]
+fn trace_ignores_quality_sources() {
+    for trace in ["J1", "J2", "R1"] {
+        let plain = run_junction_trace(trace, None);
+        for kind in [
+            SourceType::Concentration,
+            SourceType::Mass,
+            SourceType::Setpoint,
+            SourceType::FlowPaced,
+        ] {
+            let sourced = run_junction_trace(trace, Some((kind, 30.0)));
+            assert_eq!(sourced.node_conc, plain.node_conc, "{trace} {kind:?}");
+            assert_eq!(
+                sourced.mass_balance.added, plain.mass_balance.added,
+                "{trace} {kind:?}"
+            );
+            assert_eq!(sourced.mass_balance.source, 0.0, "{trace} {kind:?}");
+        }
+    }
+}
+
+/// §6.6: nor does a quality source change water age.
+#[test]
+fn age_ignores_quality_sources() {
+    let run = |source: Option<QualitySource>| {
+        let builder = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Age,
+                qual_step: 10.0,
+                ..SimulationOptions::default()
+            })
+            .reservoir("R1", 100.0)
+            .junction("J1", 0.0, 0.0)
+            .hw_pipe("P1", "R1", "J1", 100.0, 12.0, 100.0);
+        let (mut net, mut ns, mut ls, _) = builder.build_with_favad();
+        net.nodes[0].source = source;
+        ls[0].flow = 0.015;
+        ns[1].demand_flow = 0.015;
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        advance_quality(&mut state, &net, &ns, &ls, 3600.0, 0.0);
+        state.node_conc
+    };
+    let plain = run(None);
+    assert!(plain[1] > 0.0, "water ages in the pipe");
+    let sourced = run(Some(QualitySource {
+        node: 1,
+        kind: SourceType::Concentration,
+        base_value: 30.0,
+        pattern: None,
+    }));
+    assert_eq!(sourced, plain);
+}
+
+/// §6.1: a tank trace node holds 100 %, and delivers 100 %, whatever its mixing
+/// model and however much untraced water it has taken in. The stored contents
+/// are left to the mixing model, so the ledger still closes.
+#[test]
+fn trace_from_tank_holds_100() {
+    for mix in [
+        MixModel::Cstr,
+        MixModel::TwoCompartment,
+        MixModel::Fifo,
+        MixModel::Lifo,
+    ] {
+        let builder = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Trace,
+                trace_node: Some("T1".to_string()),
+                qual_step: 60.0,
+                ..SimulationOptions::default()
+            })
+            .reservoir("R1", 100.0)
+            .tank_with_mixing("T1", 0.0, 10.0, 0.0, 30.0, 20.0, mix, 0.2)
+            .junction("J1", 0.0, 0.0)
+            .hw_pipe("P1", "R1", "T1", 100.0, 12.0, 100.0)
+            .hw_pipe("P2", "T1", "J1", 100.0, 12.0, 100.0);
+        let (net, mut ns, mut ls, _) = builder.build_with_favad();
+        ls[0].flow = 0.021;
+        ls[1].flow = 0.020;
+        ns[1].net_flow = 0.001;
+        ns[2].demand_flow = 0.020;
+
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        for period in 0..24 {
+            let t = f64::from(period) * 3600.0;
+            advance_quality(&mut state, &net, &ns, &ls, 3600.0, t);
+            assert_eq!(state.node_conc[1], 100.0, "{mix:?}, period {period}");
+        }
+        assert_abs_diff_eq!(state.node_conc[2], 100.0, epsilon = 1e-9);
+        let stored =
+            crate::quality::shared::tank_outflow_conc(state.tank_quality[1].as_ref().unwrap());
+        assert!(
+            stored < 50.0,
+            "{mix:?}: contents are not held, got {stored}"
+        );
+        // LIFO is left out: it withdraws the old top layer but delivers the new
+        // one (§6.7.4), so its ledger is a little open in every mode.
+        if mix != MixModel::Lifo {
+            let ratio = state.mass_balance.ratio();
+            assert!((ratio - 1.0).abs() < 1e-9, "{mix:?}: ratio {ratio}");
+        }
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Regression — Q_STAG SI threshold
 // ═══════════════════════════════════════════════════════════════════════════════

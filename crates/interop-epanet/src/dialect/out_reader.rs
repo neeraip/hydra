@@ -46,15 +46,17 @@ impl OutLayout for OutMetadata {
 pub struct OutFileSource {
     path: std::path::PathBuf,
     meta: OutMetadata,
+    flow_units_code: i32,
 }
 
 impl OutFileSource {
     /// Open and validate the results file at `path`.
     pub fn open(path: &std::path::Path) -> Result<OutFileSource, OutValidityError> {
-        let meta = read_metadata_checked(path)?;
+        let (meta, flow_units_code) = read_validated_header(path)?;
         Ok(OutFileSource {
             path: path.to_path_buf(),
             meta,
+            flow_units_code,
         })
     }
 }
@@ -65,7 +67,7 @@ impl ResultsSource for OutFileSource {
     }
 
     fn flow_units_code(&self) -> Result<i32, OutValidityError> {
-        read_flow_units_code(&self.path)
+        Ok(self.flow_units_code)
     }
 
     fn tank_node_indices(&self) -> Result<Vec<usize>, String> {
@@ -193,38 +195,43 @@ pub fn read_metadata(path: &std::path::Path) -> Result<OutMetadata, String> {
     read_metadata_checked(path).map_err(|e| e.to_string())
 }
 
+/// Byte offsets of the prolog's INT4 header fields (model spec §4.4.2), for
+/// the readers that address them directly. Named because two neighbouring
+/// fields are both unit codes, and a bare number does not say which it is.
+mod header_offset {
+    pub const MAGIC: usize = 0;
+    pub const VERSION: usize = 4;
+    pub const N_NODES: usize = 8;
+    pub const N_TANKS: usize = 12;
+    pub const N_LINKS: usize = 16;
+    pub const N_PUMPS: usize = 20;
+    pub const N_VALVES: usize = 24;
+    pub const QUALITY_FLAG: usize = 28;
+    /// Not the pressure-unit code, which is the next field, at 40.
+    pub const FLOW_UNITS: usize = 36;
+    pub const REPORT_START: usize = 48;
+    pub const REPORT_STEP: usize = 52;
+    pub const DURATION: usize = 56;
+}
+
 /// The flow-units code from the prolog header (model spec §4.4.2), which
 /// says what units the file's own flow values are in.
 ///
-/// Here rather than at the call site because this module is the engine's one
-/// sanctioned filesystem carve-out. The analytics path used to open the file
-/// and parse these four bytes itself, which made a second reader of a format
-/// this module owns.
+/// Reads through the same validated header as [`read_metadata_checked`], so
+/// a file that one refuses, the other refuses too, for the same reason.
 pub fn read_flow_units_code(path: &std::path::Path) -> Result<i32, OutValidityError> {
-    use std::io::Read;
-
-    let mut f = std::fs::File::open(path).map_err(|e| OutValidityError {
-        kind: if e.kind() == std::io::ErrorKind::NotFound {
-            OutValidityKind::Missing
-        } else {
-            OutValidityKind::Io
-        },
-        detail: format!("failed to open file: {e}"),
-    })?;
-    let mut hdr = [0u8; 44];
-    f.read_exact(&mut hdr).map_err(|e| OutValidityError {
-        kind: if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            OutValidityKind::Incomplete
-        } else {
-            OutValidityKind::Io
-        },
-        detail: format!("failed to read .out header: {e}"),
-    })?;
-    Ok(i32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]))
+    read_validated_header(path).map(|(_, flow_units_code)| flow_units_code)
 }
 
 /// Read and validate `.out` metadata with explicit validity classification.
 pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutValidityError> {
+    read_validated_header(path).map(|(meta, _)| meta)
+}
+
+/// Read and validate the header and epilog: the one place header fields are
+/// decoded without parsing the whole file. Returns the neutral metadata and
+/// the file's flow-unit code.
+fn read_validated_header(path: &std::path::Path) -> Result<(OutMetadata, i32), OutValidityError> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut f = std::fs::File::open(path).map_err(|e| {
@@ -267,7 +274,7 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
     }
 
     let i32_at = |off: usize| i32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
-    let magic = i32_at(0);
+    let magic = i32_at(header_offset::MAGIC);
     if magic != 516_114_521 {
         return Err(OutValidityError {
             kind: OutValidityKind::Corrupt,
@@ -277,7 +284,7 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
 
     // Model spec §4.4.1: 20012 is the only version, and the epilog is
     // EPANET's 12 bytes.
-    let version = i32_at(4);
+    let version = i32_at(header_offset::VERSION);
     if version != 20_012 {
         return Err(OutValidityError {
             kind: OutValidityKind::Unsupported,
@@ -296,11 +303,11 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
     }
     let epilog_len: u64 = 12;
 
-    let n_nodes_i = i32_at(8);
-    let n_tanks_i = i32_at(12);
-    let n_links_i = i32_at(16);
-    let n_pumps_i = i32_at(20);
-    let n_valves_i = i32_at(24);
+    let n_nodes_i = i32_at(header_offset::N_NODES);
+    let n_tanks_i = i32_at(header_offset::N_TANKS);
+    let n_links_i = i32_at(header_offset::N_LINKS);
+    let n_pumps_i = i32_at(header_offset::N_PUMPS);
+    let n_valves_i = i32_at(header_offset::N_VALVES);
 
     if n_nodes_i < 0 || n_tanks_i < 0 || n_links_i < 0 || n_pumps_i < 0 || n_valves_i < 0 {
         return Err(OutValidityError {
@@ -327,7 +334,7 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
         });
     }
 
-    let quality_flag = i32_at(28);
+    let quality_flag = i32_at(header_offset::QUALITY_FLAG);
     if !(0..=3).contains(&quality_flag) {
         return Err(OutValidityError {
             kind: OutValidityKind::Unsupported,
@@ -335,9 +342,10 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
         });
     }
 
-    let report_start = i32_at(48) as f64;
-    let report_step = i32_at(52) as f64;
-    let duration = i32_at(56) as f64;
+    let flow_units_code = i32_at(header_offset::FLOW_UNITS);
+    let report_start = i32_at(header_offset::REPORT_START) as f64;
+    let report_step = i32_at(header_offset::REPORT_STEP) as f64;
+    let duration = i32_at(header_offset::DURATION) as f64;
 
     if file_len < 60 + epilog_len {
         return Err(OutValidityError {
@@ -429,7 +437,7 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
         });
     }
 
-    Ok(OutMetadata {
+    let meta = OutMetadata {
         n_nodes,
         n_tanks,
         n_links,
@@ -439,7 +447,8 @@ pub fn read_metadata_checked(path: &std::path::Path) -> Result<OutMetadata, OutV
         report_step,
         duration,
         n_periods,
-    })
+    };
+    Ok((meta, flow_units_code))
 }
 
 /// Read the 1-based tank/reservoir node indices from the `.out` prolog.
@@ -1582,6 +1591,41 @@ mod tests {
         let err = read_metadata_checked(&path).expect_err("expected unsupported classification");
         let _ = std::fs::remove_file(&path);
         assert_eq!(err.kind, OutValidityKind::Unsupported);
+    }
+
+    /// Every header field the metadata readers address directly comes from
+    /// its own place in the file. Each one holds a different value, so a
+    /// reader that takes its neighbour's is caught.
+    #[test]
+    fn header_fields_are_read_from_their_own_offsets() {
+        let mut data = make_minimal_out(6, 4, 5, 2);
+        data[28..32].copy_from_slice(&3_i32.to_le_bytes()); // quality flag
+        data[32..36].copy_from_slice(&1_i32.to_le_bytes()); // trace node
+        data[36..40].copy_from_slice(&7_i32.to_le_bytes()); // flow units
+        data[40..44].copy_from_slice(&2_i32.to_le_bytes()); // pressure units
+        data[44..48].copy_from_slice(&4_i32.to_le_bytes()); // statistic
+        data[48..52].copy_from_slice(&600_i32.to_le_bytes()); // report start
+        data[52..56].copy_from_slice(&900_i32.to_le_bytes()); // report step
+        data[56..60].copy_from_slice(&1800_i32.to_le_bytes()); // duration
+        let path = write_temp_bytes(&data);
+        let meta = read_metadata_checked(&path).expect("valid file");
+        let code = read_flow_units_code(&path).expect("valid file");
+        let from_source = OutFileSource::open(&path).and_then(|s| s.flow_units_code());
+        let _ = std::fs::remove_file(&path);
+        let prolog = parse(&data).expect("parse").prolog;
+
+        assert_eq!(code, 7);
+        assert_eq!(from_source.expect("source"), 7);
+        assert_eq!(prolog.flow_units, 7);
+        assert_eq!(prolog.pressure_units, 2);
+        assert_eq!(
+            (meta.n_nodes, meta.n_tanks, meta.n_links, meta.n_pumps),
+            (6, 4, 5, 2)
+        );
+        assert_eq!(meta.quality_flag, 3);
+        assert_eq!(meta.report_start, 600.0);
+        assert_eq!(meta.report_step, 900.0);
+        assert_eq!(meta.duration, 1800.0);
     }
 
     #[test]

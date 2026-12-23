@@ -42,6 +42,11 @@ loop {
 }
 ```
 
+An urban drainage model opens from its text through
+`swmm::session::open`. When it declares climate, rain or 2D mesh files,
+read them yourself and pass their contents together to
+`swmm::session::open_with_auxiliaries`.
+
 ## What the water distribution engine models
 
 - Extended-period steady-state hydraulics (Global Gradient Algorithm)
