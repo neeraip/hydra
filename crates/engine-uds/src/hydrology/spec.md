@@ -575,6 +575,9 @@ mixed, slow) with all parameters varying by calendar month, the month being
 that in which the rainfall *fell*, not the response month. Each triangle
 carries an **initial abstraction** account (capacity, initial depletion,
 dry-weather recovery rate) absorbing rainfall before convolution. The
+account opens with the initial depletion of the month in which the run
+starts, and it is one account for the whole run: a later month changes the
+capacity and the recovery rate but does not reset what is already used. The
 convolved per-area depth is scaled by a user sewershed area, which need not
 correspond to any parcel.
 

@@ -1350,6 +1350,75 @@ RAIN  2:00  0
     );
 }
 
+/// Sewer inflow volume (m³) of a July storm whose initial abstraction is
+/// already used up in `depleted` and untouched in every other month.
+fn rdii_volume_with_depletion_in(depleted: &str) -> f64 {
+    let months = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let rows: String = months
+        .iter()
+        .map(|m| {
+            let used = if *m == depleted { 40.0 } else { 0.0 };
+            format!("UH1  {m}  SHORT  0.10  1.0  2.0  40  0  {used}\n")
+        })
+        .collect();
+    let inp = format!(
+        "\
+[OPTIONS]
+FLOW_UNITS    CMS
+START_DATE    07/01/2024
+START_TIME    00:00
+END_DATE      07/01/2024
+END_TIME      12:00
+ROUTING_STEP  30
+WET_STEP      0:05:00
+
+[RAINGAGES]
+G1  INTENSITY  1:00  1.0  TIMESERIES  RAIN
+
+[JUNCTIONS]
+J1  100.4  3
+
+[OUTFALLS]
+O1  100.0  FREE
+
+[CONDUITS]
+C1  J1  O1  200  0.013  0  0
+
+[XSECTIONS]
+C1  RECT_OPEN  2  2  0  0
+
+[HYDROGRAPHS]
+UH1  G1
+{rows}
+[RDII]
+J1  UH1  10
+
+[TIMESERIES]
+RAIN  0:00  20
+RAIN  1:00  20
+RAIN  2:00  0
+"
+    );
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    sim.report().inflow
+}
+
+/// §4.3: the abstraction account opens with the depletion of the month the
+/// run starts in. A July storm of 40 mm meets 40 mm of capacity, so it
+/// yields everything or nothing according to July's entry alone. January's
+/// used to be read whatever the start date.
+#[test]
+fn rdii_opens_with_the_start_months_initial_depletion() {
+    let all = 0.04 * 100_000.0 * 0.10;
+    let july = rdii_volume_with_depletion_in("JUL");
+    assert!((july - all).abs() < 0.05 * all, "july {july} vs {all}");
+    let january = rdii_volume_with_depletion_in("JAN");
+    assert!(january < 0.01 * all, "january's entry was read: {january}");
+}
+
 // ── §9 operational control ──────────────────────────────────────────────
 
 /// A constant-inflow model with one conduit, ready for rule text.
