@@ -308,7 +308,7 @@ It is `crates/interop-swmm/src/spec.md`.
 | #210 | SWMM's other aquifer checks |
 | #211 | 2D results: disk errors and resumed runs, engine and CLI |
 | #214 | the same, GUI |
-| #EPNUM | interop6, interop7 |
+| #215 | interop6, interop7 |
 
 ## Measurements
 
@@ -437,7 +437,6 @@ they are outside the approved items.
       stop opening.
     - EPANET refuses controls on check valves and numeric controls on a GPV.
       Hydra accepts them for the same reason.
-    - `Statistic AVERAGED` is read as a plain series. Fixing it changes results.
     - A time such as `1:2:3:4` is refused, though EPANET opens it.
 
 **GUI**
@@ -455,6 +454,23 @@ they are outside the approved items.
 27. Undoing a role change away from a weir is probably refused: the editor reads
     `WeirCoeff` and accepts only `WEIR` (`uds_attrs.rs:971`,
     `uds_create.rs:354`). By reading, not run.
+
+**Found while reviewing the EPANET reader**
+28. **Fix soon.** The GUI accepts a pipe named `[A]`. The saved file then reads
+    that line as a section header, so the pipe and every pipe after it are lost
+    on reopening. A junction named `[A]` makes the file unopenable. The GUI
+    should refuse an ID that begins with `[` (`mutations.rs:1255`).
+29. **Fix soon.** `[REACTIONS] Bulk 10 20 -0.5` sets pipe 10 to 20. EPANET sets
+    pipes 10 to 20 to -0.5. `Wall` and `Tank` lines share the fault. Fixing it
+    changes results.
+30. `[ENERGY] Global Effic 50`, the spelling EPANET itself saves, is ignored.
+    So are `Glob Price`, `Pump PU1 Effi`, `Limiting Pot` and `Roughness Corr`.
+31. `Viscosity -1` and `Specific Gravity 0` open, though EPANET refuses them. An
+    unknown word in `[TIMES]`, `Statistic` or `Unbalanced` is ignored, though
+    EPANET refuses it.
+32. EPANET opens these and Hydra refuses them: a pipe line of three fields, a
+    valve line of five, `*` as a source pattern, `Global Bulk Coeff -0.5`,
+    `Units LPSX`, and `Viscosity` with no value.
 
 ## Rejected
 
