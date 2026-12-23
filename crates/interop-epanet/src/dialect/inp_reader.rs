@@ -441,12 +441,14 @@ fn build_network(bytes: &[u8], mode: ReadMode) -> Result<Network, ReadError> {
             .map(|v| v.as_slice())
             .unwrap_or(&[]),
         &node_id_to_idx,
+        &links,
         &link_id_to_idx,
     )?;
 
     // ── 7. Rules (depend on nodes and links) ──────────────────────────────────
     let mut rules = parse_rules(
         sections.get("RULES").map(|v| v.as_slice()).unwrap_or(&[]),
+        &nodes,
         &node_id_to_idx,
         &link_id_to_idx,
     )?;
@@ -895,7 +897,18 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
             }
             "EMITTER" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "EXPONENT") =>
             {
-                // Parsed separately in parse_inp; skip here.
+                // Applied to the junctions in build_network; checked here so a
+                // bad value names its line.
+                let Some(value) = fields.get(2) else {
+                    return Ok(());
+                };
+                let v = parse_f64(value, "OPTIONS.Emitter Exponent")?;
+                if v <= 0.0 {
+                    return Err(invalid(
+                        "OPTIONS.Emitter Exponent",
+                        format!("must be greater than 0, got '{v}'"),
+                    ));
+                }
             }
             "QUALITY" => {
                 // "Quality Chemical mg/L" or "Quality Age" or "Quality Trace <node>"
@@ -1007,42 +1020,43 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
 
 fn apply_times(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<(), ReadError> {
     for_each_line(lines, "TIMES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.is_empty() {
             return Ok(());
         }
         let key = fields[0].to_ascii_uppercase();
         match key.as_str() {
             "DURATION" => {
-                opts.duration = parse_time_value(&fields[1..], "TIMES.Duration")?;
+                opts.duration = parse_time_setting(&fields[1..], "TIMES.Duration")?;
             }
             "HYDRAULIC" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
             {
-                opts.hyd_step = parse_time_value(&fields[2..], "TIMES.Hydraulic Timestep")?;
+                opts.hyd_step = parse_time_setting(&fields[2..], "TIMES.Hydraulic Timestep")?;
             }
             "QUALITY" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
             {
-                opts.qual_step = parse_time_value(&fields[2..], "TIMES.Quality Timestep")?;
+                opts.qual_step = parse_time_setting(&fields[2..], "TIMES.Quality Timestep")?;
             }
             "PATTERN" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
             {
-                opts.pattern_step = parse_time_value(&fields[2..], "TIMES.Pattern Timestep")?;
+                opts.pattern_step = parse_time_setting(&fields[2..], "TIMES.Pattern Timestep")?;
             }
             "PATTERN" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "START") =>
             {
-                opts.pattern_start = parse_time_value(&fields[2..], "TIMES.Pattern Start")?;
+                opts.pattern_start = parse_time_setting(&fields[2..], "TIMES.Pattern Start")?;
             }
             "REPORT" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
             {
-                opts.report_step = parse_time_value(&fields[2..], "TIMES.Report Timestep")?;
+                opts.report_step = parse_time_setting(&fields[2..], "TIMES.Report Timestep")?;
             }
             "REPORT" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "START") =>
             {
-                opts.report_start = parse_time_value(&fields[2..], "TIMES.Report Start")?;
+                opts.report_start = parse_time_setting(&fields[2..], "TIMES.Report Start")?;
             }
             "START" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "CLOCKTIME") =>
             {
-                opts.start_clocktime = parse_clocktime(&fields[2..]);
+                let t = parse_time_setting(&fields[2..], "TIMES.Start ClockTime")?;
+                opts.start_clocktime = t.rem_euclid(SECONDS_PER_DAY);
             }
             "STATISTIC" | "STATISTICS" => {
                 if let Some(mode) = fields.get(1) {
@@ -1058,7 +1072,7 @@ fn apply_times(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<()
             }
             "RULE" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
             {
-                opts.rule_timestep = parse_time_value(&fields[2..], "TIMES.Rule Timestep")?;
+                opts.rule_timestep = parse_time_setting(&fields[2..], "TIMES.Rule Timestep")?;
             }
             _ => {}
         }
@@ -1839,38 +1853,24 @@ fn parse_pumps(
         let mut speed_pattern = None;
         let mut init_setting = 1.0;
 
-        // Parse keyword-value pairs from fields[3..].
-        let mut i = 3;
-        while i < fields.len() {
-            let kw = fields[i].to_ascii_uppercase();
-            match kw.as_str() {
-                "HEAD" => {
-                    i += 1;
-                    if i < fields.len() {
-                        head_curve = Some(fields[i].to_string());
-                    }
-                }
-                "POWER" => {
-                    i += 1;
-                    if i < fields.len() {
-                        power = Some(parse_f64(fields[i], "PUMPS.POWER")?);
-                    }
-                }
-                "SPEED" => {
-                    i += 1;
-                    if i < fields.len() {
-                        init_setting = parse_f64(fields[i], "PUMPS.SPEED")?;
-                    }
-                }
-                "PATTERN" => {
-                    i += 1;
-                    if i < fields.len() {
-                        speed_pattern = Some(fields[i].to_string());
-                    }
-                }
-                _ => {}
+        // Keyword and value pairs. A final field with no value after it is
+        // ignored, as EPANET ignores it (spec §4.3).
+        for pair in fields.get(3..).unwrap_or(&[]).chunks_exact(2) {
+            let (kw, value) = (pair[0], pair[1]);
+            if is_word(kw, "POWER") {
+                power = Some(parse_f64(value, "PUMPS.POWER")?);
+            } else if is_word(kw, "HEAD") {
+                head_curve = Some(value.to_string());
+            } else if is_word(kw, "PATT") {
+                speed_pattern = Some(value.to_string());
+            } else if is_word(kw, "SPEE") {
+                init_setting = parse_f64(value, "PUMPS.SPEED")?;
+            } else {
+                return Err(invalid(
+                    "PUMPS",
+                    format!("expected HEAD, POWER, SPEED or PATTERN, got '{kw}'"),
+                ));
             }
-            i += 1;
         }
 
         let curve_type = if head_curve.is_some() {
@@ -1983,7 +1983,51 @@ fn parse_valves(
 }
 
 // ── Status overrides ──────────────────────────────────────────────────────────
-// Format: ID  Status/Setting
+// Format: ID  Status/Setting   |   FirstID  LastID  Status/Setting
+
+/// What a `[STATUS]` value, a control action or a rule action says.
+#[derive(Clone, Copy)]
+enum LinkValue {
+    Status(LinkStatus),
+    Setting(f64),
+}
+
+/// `OPEN…`, `CLOSED…` (or `CLOSE`), or a number (spec §4.3).
+fn parse_link_value(s: &str, ctx: &str) -> Result<LinkValue, ReadError> {
+    if is_word(s, "OPEN") {
+        Ok(LinkValue::Status(LinkStatus::Open))
+    } else if is_closed(s) {
+        Ok(LinkValue::Status(LinkStatus::Closed))
+    } else if let Some(v) = finite(s) {
+        Ok(LinkValue::Setting(v))
+    } else {
+        Err(invalid(
+            ctx,
+            format!("expected OPEN, CLOSED or a number, got '{s}'"),
+        ))
+    }
+}
+
+/// Refuse a setting below 0 (spec §4.3).
+fn require_non_negative(v: f64, ctx: &str) -> Result<(), ReadError> {
+    if v < 0.0 {
+        return Err(invalid(ctx, format!("must be at least 0, got '{v}'")));
+    }
+    Ok(())
+}
+
+fn is_gpv(link: &Link) -> bool {
+    matches!(&link.kind, LinkKind::Valve(v) if v.valve_type == ValveType::Gpv)
+}
+
+/// The positive whole number an ID begins with, for `[STATUS]` ranges.
+fn leading_number(id: &str) -> Option<u64> {
+    let digits = id.strip_prefix('+').unwrap_or(id);
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok().filter(|&n| n > 0)
+}
 
 fn apply_status(
     lines: &[SecLine<'_>],
@@ -1991,42 +2035,80 @@ fn apply_status(
     link_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "STATUS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 2 {
-            return Err(ReadError::InvalidField {
-                field: "STATUS".into(),
-                reason: format!(
+        let fields = quoted_fields(line);
+        let [first, rest @ .., last] = fields.as_slice() else {
+            return Err(invalid(
+                "STATUS",
+                format!(
                     "need at least 2 fields (ID Status/Setting), got {}",
                     fields.len()
                 ),
-            });
+            ));
+        };
+        let value = parse_link_value(last, "STATUS")?;
+        if let LinkValue::Setting(v) = value {
+            require_non_negative(v, "STATUS")?;
         }
-        let idx = resolve_link(link_map, fields[0])?;
-        let val = fields[1].to_ascii_uppercase();
-        match val.as_str() {
-            "OPEN" => {
-                links[idx].base.initial_status = LinkStatus::Open;
-                // EPANET sets pump speed to 1.0 when opened via [STATUS].
-                if matches!(links[idx].kind, LinkKind::Pump(_)) {
-                    links[idx].base.initial_setting = Some(1.0);
-                }
+
+        let Some(end) = rest.first() else {
+            let link = &mut links[resolve_link(link_map, first)?];
+            if is_gpv(link) && matches!(value, LinkValue::Setting(_)) {
+                return Err(invalid(
+                    "STATUS",
+                    "a GPV takes OPEN or CLOSED, not a number",
+                ));
             }
-            "CLOSED" | "CLOSE" => {
-                links[idx].base.initial_status = LinkStatus::Closed;
-                // EPANET: pump Kc = 0.0 when closed (speed = 0).
-                if matches!(links[idx].kind, LinkKind::Pump(_)) {
-                    links[idx].base.initial_setting = Some(0.0);
-                }
+            set_initial_status(link, value);
+            return Ok(());
+        };
+
+        let numbers = leading_number(first).zip(leading_number(end));
+        for link in links.iter_mut() {
+            if matches!(&link.kind, LinkKind::Pipe(p) if p.check_valve) {
+                continue;
             }
-            _ => {
-                // Numeric setting (e.g., pump speed or valve setting).
-                if let Ok(v) = fields[1].parse::<f64>() {
-                    links[idx].base.initial_setting = Some(v);
-                }
+            let id = link.base.id.trim_matches('"');
+            let within = match numbers {
+                Some((lo, hi)) => leading_number(id).is_some_and(|n| lo <= n && n <= hi),
+                None => *first <= id && id <= *end,
+            };
+            if within {
+                set_initial_status(link, value);
             }
         }
         Ok(())
     })
+}
+
+/// Apply one `[STATUS]` value to one link, by the link's kind (spec §4.3).
+fn set_initial_status(link: &mut Link, value: LinkValue) {
+    let gpv = is_gpv(link);
+    let base = &mut link.base;
+    match (&link.kind, value) {
+        // EPANET keeps a pump's speed in step with its status.
+        (LinkKind::Pump(_), LinkValue::Status(status)) => {
+            base.initial_status = status;
+            base.initial_setting = Some(if status == LinkStatus::Closed {
+                0.0
+            } else {
+                1.0
+            });
+        }
+        (LinkKind::Pump(_), LinkValue::Setting(v)) => {
+            base.initial_status = if v == 0.0 {
+                LinkStatus::Closed
+            } else {
+                LinkStatus::Open
+            };
+            base.initial_setting = Some(v);
+        }
+        (_, LinkValue::Status(status)) => base.initial_status = status,
+        (LinkKind::Valve(_), LinkValue::Setting(v)) if !gpv => {
+            base.initial_status = LinkStatus::Active;
+            base.initial_setting = Some(v);
+        }
+        (_, LinkValue::Setting(_)) => {}
+    }
 }
 
 // ── Leakage ───────────────────────────────────────────────────────────────────
@@ -2060,117 +2142,106 @@ fn apply_leakage(
 }
 
 // ── Controls ──────────────────────────────────────────────────────────────────
-// Free-form text:  LINK <id> <status/setting> IF NODE <id> ABOVE/BELOW <value>
-//                  LINK <id> <status/setting> AT TIME <value>
-//                  LINK <id> <status/setting> AT CLOCKTIME <value> AM/PM
+// LINK <id> <status/setting> IF NODE <id> ABOVE/BELOW <value>
+// LINK <id> <status/setting> AT TIME <time>
+// LINK <id> <status/setting> AT CLOCKTIME <time>
+//
+// The words LINK, AT, IF and NODE are not checked (spec §4.3).
 
 fn parse_controls(
     lines: &[SecLine<'_>],
     node_map: &HashMap<String, usize>,
+    links: &[Link],
     link_map: &HashMap<String, usize>,
 ) -> Result<Vec<SimpleControl>, ReadError> {
     let mut controls = Vec::new();
 
     for_each_line(lines, "CONTROLS", |line| {
-        let mut fields: Vec<&str> = line.split_whitespace().collect();
+        let mut fields = quoted_fields(line);
+        // DISABLED counts towards the minimum, as it does in EPANET.
+        if fields.len() < 6 {
+            return Err(invalid(
+                "CONTROLS",
+                format!(
+                    "need at least 6 fields (LINK id action AT TIME t, or \
+                     LINK id action IF NODE id ABOVE value), got {}",
+                    fields.len()
+                ),
+            ));
+        }
         // EPANET 2.3: a control line may end in DISABLED, parsing the control
         // but leaving it inactive until enabled (e.g. via the API).
-        let mut enabled = true;
-        if fields
-            .last()
-            .is_some_and(|f| f.eq_ignore_ascii_case("DISABLED"))
-        {
-            enabled = false;
+        let enabled = !fields.last().is_some_and(|f| is_word(f, "DISABLED"));
+        if !enabled {
             fields.pop();
         }
-        if fields.len() < 6 {
-            return Ok(());
-        }
-        // LINK <link_id> <status_or_setting> ...
-        if !fields[0].eq_ignore_ascii_case("LINK") {
-            return Ok(());
-        }
-        let link_idx = resolve_link(link_map, fields[1])? + 1; // 1-based
-        let (action_status, action_setting) = parse_control_action(fields[2])?;
 
-        // Determine trigger type from the rest.
-        let rest: Vec<String> = fields[3..].iter().map(|s| s.to_ascii_uppercase()).collect();
-
-        if rest.len() >= 4 && rest[0] == "IF" && rest[1] == "NODE" {
-            // IF NODE <node_id> ABOVE/BELOW <value>
-            let node_id_str = fields[3 + 2]; // original case for ID
-            let node_idx = resolve_node(node_map, node_id_str)? + 1;
-            let trigger = match rest[3].as_str() {
-                "ABOVE" => TriggerType::HiLevel,
-                "BELOW" => TriggerType::LowLevel,
-                other => {
-                    return Err(ReadError::InvalidField {
-                        field: "CONTROLS".into(),
-                        reason: format!("expected ABOVE or BELOW, got '{other}'"),
-                    });
+        let link_idx = resolve_link(link_map, fields[1])?;
+        let (action_status, action_setting) = match parse_link_value(fields[2], "CONTROLS.action")?
+        {
+            LinkValue::Status(status) => (Some(status), None),
+            LinkValue::Setting(v) => {
+                if !matches!(links[link_idx].kind, LinkKind::Valve(_)) {
+                    require_non_negative(v, "CONTROLS.action")?;
                 }
+                (None, Some(v))
+            }
+        };
+        let mut control = SimpleControl {
+            link: link_idx + 1, // 1-based
+            trigger_type: TriggerType::Timer,
+            trigger_time: None,
+            trigger_node: None,
+            trigger_grade: None,
+            action_status,
+            action_setting,
+            enabled,
+        };
+
+        let clock = is_word(fields[4], "CLOCKTIME");
+        if clock || is_word(fields[4], "TIME") {
+            // Only a removed DISABLED leaves no time here; EPANET fires at 0.
+            let t = match fields.get(5) {
+                Some(value) => parse_time(value, fields.get(6).copied(), "CONTROLS.time")?,
+                None => 0.0,
             };
-            let Some(value) = fields.get(3 + 4) else {
-                return Err(ReadError::InvalidField {
-                    field: "CONTROLS.grade".into(),
-                    reason: format!("no value after {}", rest[3]),
-                });
+            if clock {
+                control.trigger_type = TriggerType::TimeOfDay;
+                control.trigger_time = Some(t.rem_euclid(SECONDS_PER_DAY));
+            } else {
+                control.trigger_time = Some(t);
+            }
+        } else {
+            let (Some(node), Some(direction)) = (fields.get(5), fields.get(6)) else {
+                return Err(invalid(
+                    "CONTROLS",
+                    "expected AT TIME, AT CLOCKTIME, or IF NODE id ABOVE|BELOW value",
+                ));
             };
-            let grade = parse_f64(value, "CONTROLS.grade")?;
-            controls.push(SimpleControl {
-                link: link_idx,
-                trigger_type: trigger,
-                trigger_time: None,
-                trigger_node: Some(node_idx),
-                trigger_grade: Some(grade),
-                action_status,
-                action_setting,
-                enabled,
-            });
-        } else if rest.len() >= 3 && rest[0] == "AT" && rest[1] == "TIME" {
-            // AT TIME <value>
-            // parse_time_value already converts plain numbers to seconds (hours → s).
-            let t = parse_time_value(&fields[5..], "CONTROLS.time")?;
-            controls.push(SimpleControl {
-                link: link_idx,
-                trigger_type: TriggerType::Timer,
-                trigger_time: Some(t),
-                trigger_node: None,
-                trigger_grade: None,
-                action_status,
-                action_setting,
-                enabled,
-            });
-        } else if rest.len() >= 3 && rest[0] == "AT" && rest[1] == "CLOCKTIME" {
-            // AT CLOCKTIME <value> [AM|PM]
-            let ct = parse_clocktime(&fields[5..]);
-            controls.push(SimpleControl {
-                link: link_idx,
-                trigger_type: TriggerType::TimeOfDay,
-                trigger_time: Some(ct),
-                trigger_node: None,
-                trigger_grade: None,
-                action_status,
-                action_setting,
-                enabled,
-            });
+            control.trigger_node = Some(resolve_node(node_map, node)? + 1);
+            control.trigger_type = if is_word(direction, "BELOW") {
+                TriggerType::LowLevel
+            } else if is_word(direction, "ABOVE") {
+                TriggerType::HiLevel
+            } else {
+                return Err(invalid(
+                    "CONTROLS",
+                    format!("expected ABOVE or BELOW, got '{direction}'"),
+                ));
+            };
+            let Some(value) = fields.get(7) else {
+                return Err(invalid(
+                    "CONTROLS.grade",
+                    format!("no value after {}", direction.to_ascii_uppercase()),
+                ));
+            };
+            control.trigger_grade = Some(parse_f64(value, "CONTROLS.grade")?);
         }
+        controls.push(control);
         Ok(())
     })?;
 
     Ok(controls)
-}
-
-fn parse_control_action(s: &str) -> Result<(Option<LinkStatus>, Option<f64>), ReadError> {
-    match s.to_ascii_uppercase().as_str() {
-        "OPEN" => Ok((Some(LinkStatus::Open), None)),
-        "CLOSED" | "CLOSE" => Ok((Some(LinkStatus::Closed), None)),
-        _ => {
-            // Numeric setting.
-            let v = parse_f64(s, "CONTROLS.action")?;
-            Ok((None, Some(v)))
-        }
-    }
 }
 
 // ── Rules ─────────────────────────────────────────────────────────────────────
@@ -2179,271 +2250,311 @@ fn parse_control_action(s: &str) -> Result<(Option<LinkStatus>, Option<f64>), Re
 // THEN <action>
 // ELSE <action>
 // PRIORITY <value>
+// DISABLED
+
+/// The clause a rule was last given, which decides what may follow it.
+///
+/// §2.8.2: a continuation line belongs to the clause it continues. An `AND`
+/// after THEN is another action, never a premise; misreading it turns "open A
+/// and B" into "open A only if B is already open", which deadlocks every
+/// multi-action schedule.
+#[derive(Clone, Copy, PartialEq)]
+enum RulePhase {
+    NoRule,
+    Header,
+    Premises,
+    Then,
+    Else,
+    Priority,
+}
 
 fn parse_rules(
     lines: &[SecLine<'_>],
+    nodes: &[Node],
     node_map: &HashMap<String, usize>,
     link_map: &HashMap<String, usize>,
 ) -> Result<Vec<Rule>, ReadError> {
+    use RulePhase as P;
+    let new_rule = || Rule {
+        priority: 0.0,
+        premises: Vec::new(),
+        then_actions: Vec::new(),
+        else_actions: Vec::new(),
+    };
     let mut rules = Vec::new();
-    let mut current_premises: Vec<Premise> = Vec::new();
-    let mut current_then: Vec<RuleAction> = Vec::new();
-    let mut current_else: Vec<RuleAction> = Vec::new();
-    let mut current_priority = 0.0;
-    let mut in_rule = false;
-    // §2.8.2: a rule is read in phases, and a continuation line belongs
-    // to the clause it continues. An `AND` after THEN is another action,
-    // never a premise; misreading it turns "open A and B" into "open A
-    // only if B is already open", which deadlocks every multi-action
-    // schedule.
-    #[derive(Clone, Copy, PartialEq)]
-    enum RulePhase {
-        Premises,
-        Then,
-        Else,
-    }
-    let mut phase = RulePhase::Premises;
+    let mut rule = new_rule();
+    let mut phase = P::NoRule;
 
     for_each_line(lines, "RULES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() {
+        let fields = quoted_fields(line);
+        let Some((&word, body)) = fields.split_first() else {
+            return Ok(());
+        };
+        let misplaced = |rest: &str| Err(invalid("RULES", format!("misplaced {word}: {rest}")));
+
+        if is_word(word, "RULE") {
+            if body.len() != 1 {
+                return Err(invalid(
+                    "RULES",
+                    format!("RULE needs one ID, got {} fields after it", body.len()),
+                ));
+            }
+            // A rule with no premises can never act, so it is not kept.
+            let finished = std::mem::replace(&mut rule, new_rule());
+            if !finished.premises.is_empty() {
+                rules.push(finished);
+            }
+            phase = P::Header;
             return Ok(());
         }
-        let kw = fields[0].to_ascii_uppercase();
+        if phase == P::NoRule {
+            return misplaced("the section must begin with RULE");
+        }
 
-        match kw.as_str() {
-            "RULE" => {
-                // Finish previous rule if any.
-                if in_rule && (!current_premises.is_empty()) {
-                    rules.push(Rule {
-                        priority: current_priority,
-                        premises: std::mem::take(&mut current_premises),
-                        then_actions: std::mem::take(&mut current_then),
-                        else_actions: std::mem::take(&mut current_else),
-                    });
-                }
-                current_priority = 0.0;
-                in_rule = true;
-                phase = RulePhase::Premises;
+        let premise = |connective| parse_rule_premise(body, connective, nodes, node_map, link_map);
+        let action = || parse_rule_action(body, link_map);
+        if is_word(word, "IF") {
+            if phase != P::Header {
+                return misplaced("it must follow RULE");
             }
-            "IF" => {
-                phase = RulePhase::Premises;
-                let premise = parse_rule_premise(&fields[1..], None, node_map, link_map)?;
-                current_premises.push(premise);
+            phase = P::Premises;
+            rule.premises.push(premise(None)?);
+        } else if is_word(word, "AND") {
+            match phase {
+                P::Premises => rule.premises.push(premise(Some(LogicOp::And))?),
+                P::Then => rule.then_actions.extend(action()?),
+                P::Else => rule.else_actions.extend(action()?),
+                _ => return misplaced("it must follow a premise or an action"),
             }
-            "AND" => match phase {
-                RulePhase::Premises => {
-                    let premise =
-                        parse_rule_premise(&fields[1..], Some(LogicOp::And), node_map, link_map)?;
-                    current_premises.push(premise);
-                }
-                RulePhase::Then => {
-                    current_then.push(parse_rule_action(&fields[1..], link_map)?);
-                }
-                RulePhase::Else => {
-                    current_else.push(parse_rule_action(&fields[1..], link_map)?);
-                }
-            },
-            "OR" => match phase {
-                RulePhase::Premises => {
-                    let premise =
-                        parse_rule_premise(&fields[1..], Some(LogicOp::Or), node_map, link_map)?;
-                    current_premises.push(premise);
-                }
-                // §2.8.2: `OR` is a premise connective only; EPANET
-                // rejects it after THEN/ELSE and so does this reader.
-                RulePhase::Then | RulePhase::Else => {
-                    return Err(ReadError::InvalidField {
-                        field: "RULES".into(),
-                        reason: "OR cannot join actions; only AND may follow THEN or ELSE".into(),
-                    });
-                }
-            },
-            "THEN" => {
-                phase = RulePhase::Then;
-                let action = parse_rule_action(&fields[1..], link_map)?;
-                current_then.push(action);
+        } else if is_word(word, "OR") {
+            if phase != P::Premises {
+                // §2.8.2: `OR` is a premise connective only.
+                return misplaced("OR cannot join actions; only AND may follow THEN or ELSE");
             }
-            "ELSE" => {
-                phase = RulePhase::Else;
-                let action = parse_rule_action(&fields[1..], link_map)?;
-                current_else.push(action);
+            rule.premises.push(premise(Some(LogicOp::Or))?);
+        } else if is_word(word, "THEN") {
+            if !matches!(phase, P::Premises | P::Then) {
+                return misplaced("it must follow a premise");
             }
-            "PRIORITY" if fields.len() > 1 => {
-                current_priority = parse_f64(fields[1], "RULES.PRIORITY")?;
+            phase = P::Then;
+            rule.then_actions.extend(action()?);
+        } else if is_word(word, "ELSE") {
+            if !matches!(phase, P::Premises | P::Then | P::Else) {
+                return misplaced("it must follow a THEN action");
             }
-            "PRIORITY" => {}
-            _ => {}
+            phase = P::Else;
+            rule.else_actions.extend(action()?);
+        } else if is_word(word, "PRIO") {
+            if !matches!(phase, P::Premises | P::Then | P::Else) {
+                return misplaced("it must follow an action");
+            }
+            phase = P::Priority;
+            rule.priority = match body.first() {
+                Some(value) => parse_f64(value, "RULES.PRIORITY")?,
+                None => 0.0,
+            };
+        } else if is_word(word, "DISABLED") {
+            // Read but not acted on; see the DEVIATION note in spec §4.3.
+            if !matches!(phase, P::Then | P::Else | P::Priority) {
+                return misplaced("it must follow an action or a priority");
+            }
+        } else {
+            return Err(invalid(
+                "RULES",
+                format!("'{word}' does not begin a rule clause"),
+            ));
         }
         Ok(())
     })?;
 
-    // Finish last rule.
-    if in_rule && !current_premises.is_empty() {
-        rules.push(Rule {
-            priority: current_priority,
-            premises: current_premises,
-            then_actions: current_then,
-            else_actions: current_else,
-        });
+    if !rule.premises.is_empty() {
+        rules.push(rule);
     }
-
     Ok(rules)
 }
 
+/// Read a premise from the fields after its clause word:
+///   `NODE|LINK <id> <attribute> <op> <value>`
+///   `SYSTEM DEMAND|TIME|CLOCKTIME <op> <value> [unit]`
 fn parse_rule_premise(
     fields: &[&str],
     connective: Option<LogicOp>,
+    nodes: &[Node],
     node_map: &HashMap<String, usize>,
     link_map: &HashMap<String, usize>,
 ) -> Result<Premise, ReadError> {
-    // Forms:
-    //   NODE <id> <attribute> <op> <value>
-    //   LINK <id> <attribute> <op> <value>
-    //   SYSTEM CLOCKTIME <op> <value>
-    //   SYSTEM TIME <op> <value>
-    //   SYSTEM DEMAND <op> <value>
-    if fields.is_empty() {
-        return Err(ReadError::InvalidField {
-            field: "RULES premise".into(),
-            reason: "empty premise".into(),
-        });
+    const CTX: &str = "RULES premise";
+    use PremiseAttribute as A;
+
+    if !matches!(fields.len(), 4 | 5) {
+        return Err(invalid(
+            CTX,
+            "need NODE|LINK id attribute operator value, or SYSTEM attribute operator value",
+        ));
+    }
+    let word = fields[0];
+    let one_of = |names: &[&str]| names.iter().any(|name| is_word(word, name));
+
+    let (object, attribute, rest) = if is_word(word, "SYSTEM") {
+        (
+            PremiseObject::Clock,
+            parse_premise_attr(fields[1])?,
+            &fields[2..],
+        )
+    } else if one_of(&["NODE", "JUNC", "RESER", "TANK"]) {
+        let idx = resolve_node(node_map, fields[1])?;
+        (
+            PremiseObject::Node(idx + 1),
+            parse_premise_attr(fields[2])?,
+            &fields[3..],
+        )
+    } else if one_of(&["LINK", "PIPE", "PUMP", "VALVE"]) {
+        let idx = resolve_link(link_map, fields[1])?;
+        (
+            PremiseObject::Link(idx + 1),
+            parse_premise_attr(fields[2])?,
+            &fields[3..],
+        )
+    } else {
+        return Err(invalid(CTX, format!("unknown object type '{word}'")));
+    };
+    let on_link = matches!(object, PremiseObject::Link(_));
+    let readable = match object {
+        PremiseObject::Clock => matches!(attribute, A::Demand | A::Time | A::ClockTime),
+        PremiseObject::Node(idx) => match attribute {
+            A::Demand | A::Head | A::Level | A::Pressure => true,
+            A::FillTime | A::DrainTime => !matches!(nodes[idx - 1].kind, NodeKind::Junction(_)),
+            _ => false,
+        },
+        PremiseObject::Link(_) => {
+            matches!(attribute, A::Flow | A::Status | A::Setting | A::Power)
+        }
+    };
+    if !readable {
+        return Err(invalid(
+            CTX,
+            format!(
+                "{word} has no such attribute to compare: {}",
+                fields.join(" ")
+            ),
+        ));
     }
 
-    let obj_type = fields[0].to_ascii_uppercase();
-    match obj_type.as_str() {
-        "NODE" | "JUNC" | "JUNCTION" | "RESERV" | "RESERVOIR" | "TANK" => {
-            if fields.len() < 5 {
-                return Err(ReadError::InvalidField {
-                    field: "RULES premise".into(),
-                    reason: "need: NODE <id> <attr> <op> <value>".into(),
-                });
-            }
-            let idx = resolve_node(node_map, fields[1])? + 1;
-            let attribute = parse_premise_attr(fields[2])?;
-            let operator = parse_premise_op(fields[3])?;
-            let value = parse_premise_value(fields[4], &attribute)?;
-            Ok(Premise {
-                object: PremiseObject::Node(idx),
-                attribute,
-                operator,
-                value,
-                connective,
-            })
+    let [op, values @ ..] = rest else {
+        return Err(invalid(CTX, "missing operator"));
+    };
+    let operator = parse_premise_op(op)?;
+    let (Some(first), Some(last)) = (values.first(), values.last()) else {
+        return Err(invalid(CTX, "missing value"));
+    };
+    let link_status = if !on_link {
+        None
+    } else if is_word(last, "OPEN") {
+        Some(1.0)
+    } else if is_closed(last) {
+        Some(0.0)
+    } else if is_word(last, "ACTIVE") {
+        Some(2.0)
+    } else {
+        None
+    };
+    let (attribute, value) = match (attribute, link_status) {
+        (A::Time | A::ClockTime, _) => {
+            let unit = values.get(1).copied();
+            (attribute, parse_time(first, unit, "premise time value")?)
         }
-        "LINK" | "PIPE" | "PUMP" | "VALVE" => {
-            if fields.len() < 5 {
-                return Err(ReadError::InvalidField {
-                    field: "RULES premise".into(),
-                    reason: "need: LINK <id> <attr> <op> <value>".into(),
-                });
-            }
-            let idx = resolve_link(link_map, fields[1])? + 1;
-            let attribute = parse_premise_attr(fields[2])?;
-            let operator = parse_premise_op(fields[3])?;
-            let value = parse_premise_value(fields[4], &attribute)?;
-            Ok(Premise {
-                object: PremiseObject::Link(idx),
-                attribute,
-                operator,
-                value,
-                connective,
-            })
-        }
-        "SYSTEM" => {
-            if fields.len() < 4 {
-                return Err(ReadError::InvalidField {
-                    field: "RULES premise".into(),
-                    reason: "need: SYSTEM <attr> <op> <value>".into(),
-                });
-            }
-            let attribute = parse_premise_attr(fields[1])?;
-            let operator = parse_premise_op(fields[2])?;
-            // CLOCKTIME may carry an AM/PM suffix in fields[4] (e.g. `CLOCKTIME < 8 PM`).
-            // parse_clocktime consumes the whole `<value> [AM|PM]` slice and applies the
-            // 12-hour adjustment; parse_premise_value only sees a single token and would
-            // silently drop the suffix. Elapsed TIME never takes a suffix, so it stays on
-            // the ordinary value parser.
-            let value = match attribute {
-                PremiseAttribute::ClockTime => parse_clocktime(&fields[3..]),
-                _ => parse_premise_value(fields[3], &attribute)?,
-            };
-            Ok(Premise {
-                object: PremiseObject::Clock,
-                attribute,
-                operator,
-                value,
-                connective,
-            })
-        }
-        _ => Err(ReadError::InvalidField {
-            field: "RULES premise".into(),
-            reason: format!("unknown object type '{obj_type}'"),
-        }),
-    }
+        // A status word compares the status, whatever attribute was named.
+        (_, Some(code)) => (A::Status, code),
+        _ => (attribute, parse_f64(last, "premise value")?),
+    };
+    Ok(Premise {
+        object,
+        attribute,
+        operator,
+        value,
+        connective,
+    })
 }
 
+/// Read an action from the fields after its clause word:
+/// `LINK <id> STATUS|SETTING = <value>`. Only the ID and the value are read
+/// (spec §4.3). `None` is an `ACTIVE` action, which has no effect.
 fn parse_rule_action(
     fields: &[&str],
     link_map: &HashMap<String, usize>,
-) -> Result<RuleAction, ReadError> {
-    // Forms:
-    //   LINK <id> <status_or_setting> = <value>
-    //   LINK <id> STATUS = OPEN/CLOSED
-    //   LINK <id> SETTING = <value>
-    //   PUMP <id> STATUS = OPEN/CLOSED
-    //   PUMP <id> SPEED = <value>
-    //   PIPE <id> STATUS = OPEN/CLOSED
-    //   VALVE <id> SETTING = <value>
-    if fields.len() < 4 {
-        return Err(ReadError::InvalidField {
-            field: "RULES action".into(),
-            reason: "need: LINK <id> <property> = <value>".into(),
-        });
-    }
-    // fields[0] is object type keyword (LINK/PIPE/PUMP/VALVE).
-    let idx = resolve_link(link_map, fields[1])? + 1;
-    let prop = fields[2].to_ascii_uppercase();
-    // fields[3] should be "=" — skip it.
-    let val_str = if fields.len() > 4 {
-        fields[4]
-    } else {
-        fields[3]
+) -> Result<Option<RuleAction>, ReadError> {
+    const CTX: &str = "RULES action";
+    let &[_, id, _, _, value] = fields else {
+        return Err(invalid(
+            CTX,
+            format!(
+                "need 5 fields after the clause word (LINK id STATUS = value), got {}",
+                fields.len()
+            ),
+        ));
     };
-
-    let value = match prop.as_str() {
-        "STATUS" => {
-            let s = val_str.to_ascii_uppercase();
-            match s.as_str() {
-                "OPEN" => ActionValue::Status(LinkStatus::Open),
-                "CLOSED" | "CLOSE" => ActionValue::Status(LinkStatus::Closed),
-                _ => ActionValue::Status(LinkStatus::Open),
-            }
-        }
-        "SETTING" | "SPEED" => {
-            let v = parse_f64(val_str, "RULES action value")?;
+    let link = resolve_link(link_map, id)? + 1;
+    if is_word(value, "ACTIVE") {
+        return Ok(None);
+    }
+    let value = match parse_link_value(value, CTX)? {
+        LinkValue::Status(status) => ActionValue::Status(status),
+        LinkValue::Setting(v) => {
+            require_non_negative(v, CTX)?;
             ActionValue::Setting(v)
         }
-        _ => {
-            return Err(ReadError::InvalidField {
-                field: "RULES action".into(),
-                reason: format!("unknown property '{prop}'"),
-            });
-        }
     };
-
-    Ok(RuleAction { link: idx, value })
+    Ok(Some(RuleAction { link, value }))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════════════
 
+fn invalid(field: &str, reason: impl Into<String>) -> ReadError {
+    ReadError::InvalidField {
+        field: field.to_string(),
+        reason: reason.into(),
+    }
+}
+
+/// Whether `field` matches a keyword as EPANET matches one: ignoring case, and
+/// by beginning with it (spec §4.3).
+fn is_word(field: &str, keyword: &str) -> bool {
+    field
+        .get(..keyword.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(keyword))
+}
+
+/// `CLOSED…`, or the `CLOSE` this reader also accepts.
+fn is_closed(field: &str) -> bool {
+    is_word(field, "CLOSED") || field.eq_ignore_ascii_case("CLOSE")
+}
+
+/// Split a line into fields, taking text in double quotes as one field
+/// without its quotes (spec §4.3).
+fn quoted_fields(line: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        let (field, after) = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+            None => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
+        };
+        fields.push(field);
+        rest = after.trim_start();
+    }
+    fields
+}
+
+/// A finite number, or `None`. Not-a-number, infinities and decimals too
+/// large for a double are not numbers a model can hold (spec §4.3).
+fn finite(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 fn parse_f64(s: &str, ctx: &str) -> Result<f64, ReadError> {
-    s.parse::<f64>().map_err(|_| ReadError::InvalidField {
-        field: ctx.to_string(),
-        reason: format!("cannot parse '{s}' as a number"),
-    })
+    finite(s).ok_or_else(|| invalid(ctx, format!("cannot parse '{s}' as a finite number")))
 }
 
 // ── Timestep adjustment (EPANET adjustdata equivalent) ────────────────────────
@@ -2501,15 +2612,23 @@ fn opt_f64(fields: &[&str], idx: usize, ctx: &str) -> Result<f64, ReadError> {
         .and_then(|s| parse_f64(s, ctx))
 }
 
+/// Look an ID up. The object sections keep the quotes of a quoted ID while
+/// [`quoted_fields`] drops them, so a miss is retried with them.
+fn lookup(map: &HashMap<String, usize>, id: &str) -> Option<usize> {
+    map.get(id)
+        .or_else(|| map.get(&format!("\"{id}\"")))
+        .copied()
+}
+
 fn resolve_node(map: &HashMap<String, usize>, id: &str) -> Result<usize, ReadError> {
-    map.get(id).copied().ok_or_else(|| ReadError::InvalidField {
+    lookup(map, id).ok_or_else(|| ReadError::InvalidField {
         field: "node reference".into(),
         reason: format!("unknown node ID '{id}'"),
     })
 }
 
 fn resolve_link(map: &HashMap<String, usize>, id: &str) -> Result<usize, ReadError> {
-    map.get(id).copied().ok_or_else(|| ReadError::InvalidField {
+    lookup(map, id).ok_or_else(|| ReadError::InvalidField {
         field: "link reference".into(),
         reason: format!("unknown link ID '{id}'"),
     })
@@ -2563,148 +2682,124 @@ fn parse_valve_type_inp(s: &str) -> Result<ValveType, ReadError> {
     }
 }
 
-/// Parse an EPANET time value. Accepts:
-///   `H:MM`, `H:MM:SS`, or decimal hours, or decimal seconds.
-fn parse_time_value(fields: &[&str], ctx: &str) -> Result<f64, ReadError> {
-    if fields.is_empty() {
-        return Err(ReadError::InvalidField {
-            field: ctx.to_string(),
-            reason: "missing time value".into(),
-        });
-    }
-    let s = fields[0];
-    if let Some(colon_pos) = s.find(':') {
-        // H:MM or H:MM:SS
-        let hours: f64 = s[..colon_pos]
-            .parse()
-            .map_err(|_| ReadError::InvalidField {
-                field: ctx.to_string(),
-                reason: format!("invalid hours in '{s}'"),
-            })?;
-        let rest = &s[colon_pos + 1..];
-        let (minutes, seconds) = if let Some(pos2) = rest.find(':') {
-            let m: f64 = rest[..pos2].parse().map_err(|_| ReadError::InvalidField {
-                field: ctx.to_string(),
-                reason: format!("invalid minutes in '{s}'"),
-            })?;
-            let sec: f64 = rest[pos2 + 1..]
-                .parse()
-                .map_err(|_| ReadError::InvalidField {
-                    field: ctx.to_string(),
-                    reason: format!("invalid seconds in '{s}'"),
-                })?;
-            (m, sec)
-        } else {
-            let m: f64 = rest.parse().map_err(|_| ReadError::InvalidField {
-                field: ctx.to_string(),
-                reason: format!("invalid minutes in '{s}'"),
-            })?;
-            (m, 0.0)
-        };
-        Ok(hours * 3600.0 + minutes * 60.0 + seconds)
-    } else {
-        // Plain number — EPANET treats this as hours by default.
-        // An optional second token may specify units: SECONDS, MINUTES, HOURS, DAYS.
-        let value = parse_f64(s, ctx)?;
-        if fields.len() > 1 {
-            match fields[1].to_ascii_uppercase().as_str() {
-                "SEC" | "SECONDS" => Ok(value),
-                "MIN" | "MINUTES" => Ok(value * 60.0),
-                "HOUR" | "HOURS" => Ok(value * 3600.0),
-                "DAY" | "DAYS" => Ok(value * 86400.0),
-                _ => Ok(value * 3600.0), // unknown unit → default hours
-            }
-        } else {
-            Ok(value * 3600.0)
-        }
-    }
-}
+const SECONDS_PER_DAY: f64 = 86400.0;
 
-/// Parse a clocktime value like "12 am", "2:30 pm", or "13:00".
-fn parse_clocktime(fields: &[&str]) -> f64 {
-    if fields.is_empty() {
-        return 0.0;
-    }
-    let s = fields[0];
-    let base = if s.contains(':') {
-        // H:MM or H:MM:SS — parse each colon-separated component independently
-        // (the previous single-split form parsed "6:30:00" as 6:00, dropping the
-        // seconds and mis-reading the minutes).
-        let mut parts = s.split(':');
-        let h: f64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0.0);
-        let m: f64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0.0);
-        let sec: f64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0.0);
-        h * 3600.0 + m * 60.0 + sec
-    } else {
-        s.parse::<f64>().unwrap_or(0.0) * 3600.0
+/// The first count of seconds a signed 64-bit integer cannot hold.
+const MAX_SECONDS: f64 = 9_223_372_036_854_775_808.0;
+
+/// Read a time as seconds (spec §4.3): a number of hours or of a named unit,
+/// or `H:MM[:SS]`, either with an optional AM or PM.
+fn parse_time(value: &str, word: Option<&str>, ctx: &str) -> Result<f64, ReadError> {
+    let unreadable = |reason: &str| {
+        let text = word.map_or_else(|| value.to_string(), |w| format!("{value} {w}"));
+        invalid(ctx, format!("cannot read '{text}' as a time: {reason}"))
     };
-
-    // Check for AM/PM.
-    if let Some(&suffix) = fields.get(1) {
-        let u = suffix.to_ascii_uppercase();
-        if u == "PM" && base < 12.0 * 3600.0 {
-            return base + 12.0 * 3600.0;
-        }
-        if u == "AM" && base >= 12.0 * 3600.0 {
-            return base - 12.0 * 3600.0;
-        }
+    let mut parts = [0.0; 3];
+    let mut count = 0;
+    for part in value.split(':').filter(|p| !p.is_empty()) {
+        let slot = parts
+            .get_mut(count)
+            .ok_or_else(|| unreadable("more than hours, minutes and seconds"))?;
+        *slot = finite(part).ok_or_else(|| unreadable("not a finite number"))?;
+        count += 1;
     }
-    base
-}
 
-fn parse_premise_attr(s: &str) -> Result<PremiseAttribute, ReadError> {
-    match s.to_ascii_uppercase().as_str() {
-        "HEAD" | "GRADE" => Ok(PremiseAttribute::Head),
-        "PRESSURE" => Ok(PremiseAttribute::Pressure),
-        "DEMAND" => Ok(PremiseAttribute::Demand),
-        "LEVEL" => Ok(PremiseAttribute::Level),
-        "FLOW" => Ok(PremiseAttribute::Flow),
-        "STATUS" => Ok(PremiseAttribute::Status),
-        "SETTING" => Ok(PremiseAttribute::Setting),
-        "POWER" => Ok(PremiseAttribute::Power),
-        "FILLTIME" | "FILL_TIME" => Ok(PremiseAttribute::FillTime),
-        "DRAINTIME" | "DRAIN_TIME" => Ok(PremiseAttribute::DrainTime),
-        "CLOCKTIME" | "CLOCK_TIME" => Ok(PremiseAttribute::ClockTime),
-        "TIME" => Ok(PremiseAttribute::Time),
-        _ => Err(ReadError::InvalidField {
-            field: "premise attribute".into(),
-            reason: format!("unknown attribute '{s}'"),
-        }),
-    }
-}
-
-fn parse_premise_op(s: &str) -> Result<PremiseOperator, ReadError> {
-    match s.to_ascii_uppercase().as_str() {
-        "=" | "==" | "IS" | "EQUALS" => Ok(PremiseOperator::Eq),
-        "<>" | "!=" | "NOT" => Ok(PremiseOperator::Neq),
-        "<" | "BELOW" => Ok(PremiseOperator::Lt),
-        ">" | "ABOVE" => Ok(PremiseOperator::Gt),
-        "<=" => Ok(PremiseOperator::Le),
-        ">=" => Ok(PremiseOperator::Ge),
-        _ => Err(ReadError::InvalidField {
-            field: "premise operator".into(),
-            reason: format!("unknown operator '{s}'"),
-        }),
-    }
-}
-
-fn parse_premise_value(s: &str, attr: &PremiseAttribute) -> Result<f64, ReadError> {
-    match attr {
-        PremiseAttribute::Status => {
-            // STATUS can be OPEN, CLOSED, or ACTIVE.
-            match s.to_ascii_uppercase().as_str() {
-                "OPEN" => Ok(1.0),
-                "CLOSED" | "CLOSE" => Ok(0.0),
-                "ACTIVE" => Ok(2.0),
-                _ => parse_f64(s, "premise value"),
+    let clock = parts[0] * 3600.0 + parts[1] * 60.0 + parts[2];
+    let noon = 12.0 * 3600.0;
+    let seconds = match word {
+        None => clock,
+        Some(w) if count == 1 && is_word(w, "SEC") => parts[0],
+        Some(w) if count == 1 && is_word(w, "MIN") => parts[0] * 60.0,
+        Some(w) if count == 1 && is_word(w, "HOU") => clock,
+        Some(w) if count == 1 && is_word(w, "DAY") => parts[0] * SECONDS_PER_DAY,
+        Some(w) if is_word(w, "AM") || is_word(w, "PM") => {
+            if clock >= noon + 3600.0 {
+                return Err(unreadable("AM and PM need a time before 13:00"));
+            }
+            match (is_word(w, "AM"), clock >= noon) {
+                (true, true) => clock - noon,
+                (false, false) => clock + noon,
+                _ => clock,
             }
         }
-        PremiseAttribute::Time | PremiseAttribute::ClockTime => {
-            // Time values may be in H:MM format.
-            parse_time_value(&[s], "premise time value")
-        }
-        _ => parse_f64(s, "premise value"),
+        Some(_) => return Err(unreadable("unknown unit")),
+    };
+    if seconds < 0.0 {
+        return Err(unreadable("it is negative"));
     }
+    if seconds >= MAX_SECONDS {
+        return Err(unreadable("it is too large"));
+    }
+    Ok(seconds)
+}
+
+/// Read a `[TIMES]` value from the end of its line, as EPANET does: the last
+/// field when it is a time by itself, otherwise the last two (spec §4.3).
+fn parse_time_setting(fields: &[&str], ctx: &str) -> Result<f64, ReadError> {
+    let Some((&last, before)) = fields.split_last() else {
+        return Err(invalid(ctx, "missing time value"));
+    };
+    // Only a plain number of hours may be negative.
+    if let Some(hours) = finite(last).filter(|h| (h * 3600.0).abs() < MAX_SECONDS) {
+        return Ok(hours * 3600.0);
+    }
+    match (parse_time(last, None, ctx), before.last()) {
+        (Err(_), Some(value)) => parse_time(value, Some(last), ctx),
+        (alone, _) => alone,
+    }
+}
+
+/// An attribute by EPANET's prefix match, plus the spellings kept in §4.3.
+fn parse_premise_attr(s: &str) -> Result<PremiseAttribute, ReadError> {
+    use PremiseAttribute as A;
+    const WORDS: &[(&str, PremiseAttribute)] = &[
+        ("DEMAND", A::Demand),
+        ("HEAD", A::Head),
+        ("GRADE", A::Head),
+        ("LEVEL", A::Level),
+        ("PRESSURE", A::Pressure),
+        ("FLOW", A::Flow),
+        ("STATUS", A::Status),
+        ("SETTING", A::Setting),
+        ("POWER", A::Power),
+        ("TIME", A::Time),
+        ("CLOCKTIME", A::ClockTime),
+        ("CLOCK_TIME", A::ClockTime),
+        ("FILLTIME", A::FillTime),
+        ("FILL_TIME", A::FillTime),
+        ("DRAINTIME", A::DrainTime),
+        ("DRAIN_TIME", A::DrainTime),
+    ];
+    WORDS
+        .iter()
+        .find(|(word, _)| is_word(s, word))
+        .map(|&(_, attribute)| attribute)
+        .ok_or_else(|| invalid("premise attribute", format!("unknown attribute '{s}'")))
+}
+
+/// An operator by EPANET's prefix match, plus the spellings kept in §4.3. The
+/// two-character forms come first so that `<` cannot claim them.
+fn parse_premise_op(s: &str) -> Result<PremiseOperator, ReadError> {
+    use PremiseOperator as O;
+    const WORDS: &[(&str, PremiseOperator)] = &[
+        ("=", O::Eq),
+        ("<>", O::Neq),
+        ("!=", O::Neq),
+        ("<=", O::Le),
+        (">=", O::Ge),
+        ("<", O::Lt),
+        (">", O::Gt),
+        ("IS", O::Eq),
+        ("EQUALS", O::Eq),
+        ("NOT", O::Neq),
+        ("BELOW", O::Lt),
+        ("ABOVE", O::Gt),
+    ];
+    WORDS
+        .iter()
+        .find(|(word, _)| is_word(s, word))
+        .map(|&(_, operator)| operator)
+        .ok_or_else(|| invalid("premise operator", format!("unknown operator '{s}'")))
 }
 
 // ── Coordinates ───────────────────────────────────────────────────────────────
@@ -2831,9 +2926,9 @@ fn parse_report(lines: &[SecLine<'_>]) -> Result<ReportOptions, ReadError> {
         match key.as_str() {
             "PAGE" | "PAGESIZE" => {
                 if let Some(val) = fields.get(1) {
-                    if let Ok(n) = val.parse::<u32>() {
-                        report.page_size = n;
-                    }
+                    let n = parse_f64(val, "REPORT.Pagesize")?;
+                    require_non_negative(n, "REPORT.Pagesize")?;
+                    report.page_size = n as u32;
                 }
             }
             "STATUS" => {
@@ -2918,18 +3013,19 @@ fn parse_report(lines: &[SecLine<'_>]) -> Result<ReportOptions, ReadError> {
                             "YES" => entry.enabled = true,
                             "NO" => entry.enabled = false,
                             "PRECISION" => {
-                                if let Some(n) = fields.get(2).and_then(|s| s.parse::<u32>().ok()) {
-                                    entry.precision = Some(n);
+                                if let Some(val) = fields.get(2) {
+                                    let n = parse_f64(val, "REPORT.Precision")?;
+                                    entry.precision = Some(n.round().max(0.0) as u32);
                                 }
                             }
                             "BELOW" => {
-                                if let Some(v) = fields.get(2).and_then(|s| s.parse::<f64>().ok()) {
-                                    entry.below = Some(v);
+                                if let Some(val) = fields.get(2) {
+                                    entry.below = Some(parse_f64(val, "REPORT.Below")?);
                                 }
                             }
                             "ABOVE" => {
-                                if let Some(v) = fields.get(2).and_then(|s| s.parse::<f64>().ok()) {
-                                    entry.above = Some(v);
+                                if let Some(val) = fields.get(2) {
+                                    entry.above = Some(parse_f64(val, "REPORT.Above")?);
                                 }
                             }
                             _ => {}

@@ -10,6 +10,8 @@ pub mod digest;
 pub mod inp_reader;
 /// INP (EPANET input file) writer — public entry point is [`write_inp`].
 pub mod inp_writer;
+#[cfg(test)]
+mod line_form_tests;
 /// Binary `.out` result file reader.
 pub mod out_reader;
 /// Binary `.out` result file writer (used during simulation).
