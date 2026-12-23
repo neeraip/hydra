@@ -95,7 +95,9 @@ pub(crate) fn set_uds_contents(
                 .find(|c| c.id.eq_ignore_ascii_case(id))
                 .ok_or_else(|| format!("no curve '{id}'"))?;
             ascending(&points)?;
-            curve.points = points;
+            // Back through the same unit the read served.
+            let per_unit = super::uds_attrs::curve_x_unit(curve.kind);
+            curve.points = points.into_iter().map(|(x, y)| (x * per_unit, y)).collect();
             Ok(())
         }
         "transect" => {
@@ -343,6 +345,45 @@ TS1 1:00 0.5
         )
         .expect("set");
         assert_eq!(network.curves[0].points.len(), 3);
+    }
+
+    /// A tidal curve's first column is headed "Hour of day" and the model
+    /// holds seconds. Asserted against the model's own value on each side,
+    /// because a round trip cancels the error.
+    #[test]
+    fn a_tidal_curve_is_read_and_written_in_hours() {
+        let (mut net, _) = hydra::swmm::objects::parse_network(
+            "[OPTIONS]\nFLOW_UNITS CMS\n[CURVES]\nTC1 TIDAL 0 1.5\nTC1 6 2.5\n",
+        );
+        assert_eq!(net.curves[0].points, vec![(0.0, 1.5), (21_600.0, 2.5)]);
+        let served = super::super::uds_attrs::collection_detail(&net, "curve", "TC1");
+        assert_eq!(served.columns[0], "Hour of day");
+        assert_eq!(served.rows, vec![vec![0.0, 1.5], vec![6.0, 2.5]]);
+
+        set_uds_contents(&mut net, "curve", "TC1", &[vec![0.0, 1.0], vec![12.5, 3.0]])
+            .expect("set");
+        assert_eq!(net.curves[0].points, vec![(0.0, 1.0), (45_000.0, 3.0)]);
+    }
+
+    /// The served numbers survive a change of role: a 6 in a curve that is
+    /// then called tidal is hour 6.
+    #[test]
+    fn a_curve_keeps_its_shown_numbers_when_its_role_changes() {
+        let mut net = uds();
+        let rows = |net: &_| super::super::uds_attrs::collection_detail(net, "curve", "ST1").rows;
+        let before = rows(&net);
+        for role in ["TIDAL", "STORAGE"] {
+            super::super::uds_attrs::set_attribute(
+                &mut net,
+                "ST1",
+                "curveType",
+                &serde_json::json!(role),
+            )
+            .expect("role");
+            assert_eq!(rows(&net), before, "{role}");
+            let end = if role == "TIDAL" { 3600.0 } else { 1.0 };
+            assert_eq!(net.curves[0].points[1].0, end, "{role}");
+        }
     }
 
     /// A pump curve's flows are litres per second on the way out, so they
