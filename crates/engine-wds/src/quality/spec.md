@@ -259,6 +259,8 @@ The effective source value at time $t$ is `base_value` × $F_{\text{pattern}}(t)
 
 A tank's stored volume is advanced here from the period's tank net flow $\bar{Q}_{\text{net}}$ (§6.2), not copied from the hydraulic state, so that every change of volume carries its mass. For a tank that took its corrected volume the two agree to rounding. Where the hydraulic step clamped a tank at its minimum or maximum level, the clamp moves the hydraulic volume by up to one second of flow ([simulation spec](../simulation/spec.md) §5.2) with no water behind it, and the quality volume does not follow.
 
+A tank that reaches its maximum level keeps all it took in. Only a tank with `overflow = true` spills, and only the volume above $V_{\max}$. An emptied tank reports the concentration of the last water it held, and water entering it later does not mix with that.
+
 #### 6.7.1 Complete Mix (CSTR)
 
 The tank is a single well-mixed compartment; concentration is uniform throughout volume $V$. Mixing and reaction are applied as **two separate steps** within each sub-step (matching EPANET's `tankmix1`), not as a single combined ODE update.
@@ -319,6 +321,8 @@ The tank is treated as a perfectly ordered pipe. Its contents are represented as
 
 Outflow concentration = the concentration of the oldest (outlet-end) segment, consuming it at rate $Q_{\text{out}}$.
 
+**Overflow**: when `overflow = true` and the segments hold more than $V_{\max}$ after the outflow is taken, the surplus spills from the outlet end, the oldest water first, and its mass is charged to $M_{\text{demand}}$ (§6.9).
+
 The tank node's **reported** concentration is the same outlet-end value: the water the tank would deliver to the network at that instant.
 
 > **DEVIATION from EPANET:** EPANET reports a net-filling FIFO tank's node quality as approximately the current **inflow** concentration — empirically, a tank full of initial water at one concentration reports the fresh inflow's concentration from the first period of a fill, regardless of its contents. Hydra reports the outlet-end (oldest) segment instead, because "tank quality" should describe the water the tank holds at its outlet and would deliver, not the water that just arrived at its inlet. During a long fill of a tank whose initial water differs from the inflow, the two conventions diverge by the full concentration difference until the old water is flushed through; downstream transport is unaffected in both tools, since actual outflow always draws the oldest segments. This is an intentional reporting improvement, not an oversight.
@@ -329,6 +333,8 @@ Inflow and outflow both occur at the **same end** (top). Each sub-step processes
 
 1. **Outflow**: pop the gross outflow volume $v_{\text{out}}$ from the top of the stack, consuming segments (the top segment partially, if needed) until $v_{\text{out}}$ is exhausted or the stack is empty.
 2. **Inflow**: push the gross inflow volume $v_{\text{in}}$ as a new top segment at the inflow concentration $c_{\text{in}}$, merging with the existing top segment when the concentrations are within $C_{\text{tol}}$ (§6.3.3).
+
+**Overflow**: when `overflow = true` and the segments then hold more than $V_{\max}$, the surplus spills from the top, the newest water first, and its mass is charged to $M_{\text{demand}}$ (§6.9).
 
 Reactions apply segment-by-segment.
 
@@ -363,7 +369,7 @@ $$\rho_m = \frac{M_{\text{demand}} + \max(M_{\text{reacted}},\, 0) + M_{\text{fi
 
 where $M_{\text{reacted}} > 0$ represents net decay (mass removed from the water) and $M_{\text{reacted}} < 0$ represents net growth (mass added to the water). Decay contributes to the output side of the ledger; growth contributes to the input side. A value of $\rho_m \approx 1$ confirms conservation. A significant deviation indicates a numerical error or inconsistent reaction parameterisation.
 
-> **Tank overflow**: for **CSTR** and **two-compartment** tanks, water spilled by an overflowing tank is charged to $M_{\text{demand}}$ — the CSTR stored volume is clamped at $V_{\max}$ and its spill priced at the mixed concentration; the two-compartment model charges its stagnant-zone surplus at the stagnant concentration — so the balance closes. For **FIFO** and **LIFO** plug-flow tanks this is not yet done: their overflow is folded into the pass-through outflow, so a network that loses mass through a FIFO/LIFO overflow may still show a small residual in $\rho_m$.
+> **Tank overflow**: water spilled by an overflowing tank is charged to $M_{\text{demand}}$ at the concentration its mixing model gives the spill (§6.7), so the balance closes.
 
 #### 6.9.1 Disaggregated Reaction Rate Accumulators
 

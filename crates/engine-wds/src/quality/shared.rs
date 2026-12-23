@@ -78,7 +78,6 @@ pub struct QualityState {
     pub(super) needs_topo: bool,
     pub mass_balance: MassBalance,
     pub pipe_rate_coeff: Vec<f64>,
-    pub(super) tank_overflows: Vec<bool>,
     /// 0-based index of the node held at 100 % (§6.1); `None` outside TRACE mode.
     pub(super) trace_node: Option<usize>,
 }

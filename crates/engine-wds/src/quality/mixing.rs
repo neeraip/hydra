@@ -136,6 +136,7 @@ pub(super) fn update_tank_mix(
         TankQuality::Fifo { segments } => {
             // Inflow: push new segment at the back (newest/inlet end).
             if v_in > 0.0 {
+                segments.retain(|s| s.volume > 0.0);
                 push_segment_merge(
                     segments,
                     Segment {
@@ -151,14 +152,12 @@ pub(super) fn update_tank_mix(
             let mut vsum = 0.0_f64;
             let mut wsum = 0.0_f64;
             while vol_out > 0.0 {
-                if segments.is_empty() {
-                    break;
-                }
                 let is_last = segments.len() == 1;
                 let Some(seg) = segments.front_mut() else {
                     break;
                 };
-                // EPANET: if seg == LastSeg, vseg = vout (last seg absorbs all)
+                // The last segment supplies whatever is asked of it, and
+                // stays, empty, to report what the tank held (§6.7).
                 let vseg = if is_last {
                     vol_out
                 } else {
@@ -167,10 +166,26 @@ pub(super) fn update_tank_mix(
                 vsum += vseg;
                 wsum += seg.concentration * vseg;
                 vol_out -= vseg;
-                if vseg >= seg.volume {
+                seg.volume = (seg.volume - vseg).max(0.0);
+                if seg.volume <= 0.0 && !is_last {
                     segments.pop_front();
-                } else {
+                }
+            }
+            // Overflow: the oldest water spills (§6.7.3).
+            if tank.overflow {
+                let stored: f64 = segments.iter().map(|s| s.volume).sum();
+                let mut spill = stored - v_max;
+                while spill > 0.0 {
+                    let Some(seg) = segments.front_mut() else {
+                        break;
+                    };
+                    let vseg = spill.min(seg.volume);
+                    mb.demand += seg.concentration * vseg;
+                    spill -= vseg;
                     seg.volume -= vseg;
+                    if seg.volume <= 0.0 {
+                        segments.pop_front();
+                    }
                 }
             }
             // EPANET: tank->C = wsum/vsum (withdrawn avg), or first seg, or 0
@@ -185,38 +200,53 @@ pub(super) fn update_tank_mix(
 
         // ── §6.7.4 LIFO stacked layers ───────────────────────────────────────
         TankQuality::Lifo { segments } => {
-            // Outflow: consume from top (newest end) first.
+            // Outflow: consume from top (newest end) first. The last segment
+            // stays when it is empty, to report what the tank held (§6.7).
             let mut vol_out = v_out;
             while vol_out > 0.0 {
-                match segments.last_mut() {
-                    None => break,
-                    Some(seg) => {
-                        let rem = vol_out.min(seg.volume);
-                        vol_out -= rem;
-                        seg.volume -= rem;
-                        if seg.volume <= 0.0 {
-                            segments.pop();
-                        }
-                    }
+                let is_last = segments.len() == 1;
+                let Some(seg) = segments.last_mut() else {
+                    break;
+                };
+                let rem = vol_out.min(seg.volume);
+                vol_out -= rem;
+                seg.volume -= rem;
+                if is_last {
+                    break;
+                }
+                if seg.volume <= 0.0 {
+                    segments.pop();
                 }
             }
             // Inflow: push new segment at the top.
             if v_in > 0.0 {
-                if let Some(top) = segments.last_mut() {
-                    let tol = network.options.quality_tolerance;
-                    if tol > 0.0 && (top.concentration - c_in).abs() <= tol {
+                segments.retain(|s| s.volume > 0.0);
+                let tol = network.options.quality_tolerance;
+                match segments.last_mut() {
+                    Some(top) if tol > 0.0 && (top.concentration - c_in).abs() <= tol => {
                         top.volume += v_in; // merge
-                    } else {
-                        segments.push(Segment {
-                            volume: v_in,
-                            concentration: c_in,
-                        });
                     }
-                } else {
-                    segments.push(Segment {
+                    _ => segments.push(Segment {
                         volume: v_in,
                         concentration: c_in,
-                    });
+                    }),
+                }
+            }
+            // Overflow: the newest water spills (§6.7.4).
+            if tank.overflow {
+                let stored: f64 = segments.iter().map(|s| s.volume).sum();
+                let mut spill = stored - v_max;
+                while spill > 0.0 {
+                    let Some(seg) = segments.last_mut() else {
+                        break;
+                    };
+                    let vseg = spill.min(seg.volume);
+                    mb.demand += seg.concentration * vseg;
+                    spill -= vseg;
+                    seg.volume -= vseg;
+                    if seg.volume <= 0.0 {
+                        segments.pop();
+                    }
                 }
             }
             segments.last().map_or(0.0, |s| s.concentration)

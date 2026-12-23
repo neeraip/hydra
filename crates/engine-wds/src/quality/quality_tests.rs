@@ -368,6 +368,97 @@ fn two_compartment_tank_overflow_conserves_mass() {
     assert_abs_diff_eq!(state.mass_balance.ratio(), 1.0, epsilon = 1e-6);
 }
 
+/// Volume of water in a FIFO or LIFO tank's segments.
+fn stored_volume(state: &crate::quality::QualityState, node: usize) -> f64 {
+    use crate::quality::shared::TankQuality;
+    match state.tank_quality[node].as_ref() {
+        Some(TankQuality::Fifo { segments }) => segments.iter().map(|s| s.volume).sum(),
+        Some(TankQuality::Lifo { segments }) => segments.iter().map(|s| s.volume).sum(),
+        _ => panic!("expected a segment tank"),
+    }
+}
+
+/// §6.7.3, §6.7.4: a segment tank spills over its rim as the others do.
+#[test]
+fn a_segment_tank_spills_only_what_is_over_its_rim() {
+    // The tank holds 10 and takes in 72 m³, all of it at 0 but the 2.2 m³ that
+    // stood in the pipe at 10. FIFO spills the old water, LIFO the new.
+    for (mix, spilled) in [(MixModel::Fifo, 720.0), (MixModel::Lifo, 22.24)] {
+        let (state, v_max) = overflowing_tank_state(mix, 1.0);
+        assert_abs_diff_eq!(stored_volume(&state, 1), v_max, epsilon = 1e-9);
+        let ratio = state.mass_balance.ratio();
+        assert!((ratio - 1.0).abs() < 1e-9, "{mix:?}: ratio {ratio}");
+        assert_abs_diff_eq!(state.mass_balance.demand, spilled, epsilon = 0.01);
+    }
+}
+
+/// §6.7: a tank that fills to its rim within a period keeps all it took in,
+/// and one that then runs dry still reports the water it last held.
+#[test]
+fn a_segment_tank_that_fills_and_empties_keeps_its_water() {
+    for mix in [MixModel::Fifo, MixModel::Lifo] {
+        let builder = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Chemical,
+                qual_step: 300.0,
+                ..SimulationOptions::default()
+            })
+            .reservoir("R1", 100.0)
+            .node_quality("R1", 1.0)
+            .tank_with_mixing("T1", 0.0, 5.0, 0.0, 10.0, 20.0, mix, 1.0)
+            .node_quality("T1", 1.0)
+            .hw_pipe("P1", "R1", "T1", 100.0, 12.0, 100.0);
+        let (net, mut ns, mut ls, _) = builder.build_with_favad();
+        let crate::NodeKind::Tank(tank) = &net.nodes[1].kind else {
+            unreachable!()
+        };
+        let v_max = tank.volume_from_level(tank.max_level, &net.curves);
+        let v0 = ns[1].volume;
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        state.mass_balance.init = crate::quality::shared::total_mass(&state);
+
+        let mut period = |from: f64, to: f64, t: f64| {
+            let flow = (to - from) / 3600.0;
+            (ns[1].volume, ns[1].net_flow, ls[0].flow) = (from, flow, flow);
+            advance_quality(&mut state, &net, &ns, &ls, 3600.0, t);
+            assert_abs_diff_eq!(stored_volume(&state, 1), to, epsilon = 1e-9);
+            assert_abs_diff_eq!(state.node_conc[1], 1.0, epsilon = 1e-9);
+        };
+        period(v0, v_max, 0.0);
+        period(v_max, 0.0, 3600.0);
+        period(0.0, v0, 7200.0);
+        let ratio = state.mass_balance.ratio();
+        assert!((ratio - 1.0).abs() < 1e-9, "{mix:?}: ratio {ratio}");
+    }
+}
+
+/// §6.7: water entering an empty tank does not mix with what it last held.
+#[test]
+fn an_empty_segment_tank_takes_the_quality_of_its_inflow() {
+    for mix in [MixModel::Fifo, MixModel::Lifo] {
+        let builder = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Chemical,
+                qual_step: 300.0,
+                // Wide enough to merge anything with anything.
+                quality_tolerance: 10.0,
+                ..SimulationOptions::default()
+            })
+            .reservoir("R1", 100.0)
+            .node_quality("R1", 1.0)
+            .tank_with_mixing("T1", 0.0, 0.0, 0.0, 10.0, 20.0, mix, 1.0)
+            .node_quality("T1", 5.0)
+            .hw_pipe("P1", "R1", "T1", 1.0, 12.0, 100.0);
+        let (net, mut ns, mut ls, _) = builder.build_with_favad();
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        (ns[1].net_flow, ls[0].flow) = (0.01, 0.01);
+        advance_quality(&mut state, &net, &ns, &ls, 3600.0, 0.0);
+        // The pipe's own 0.02 m³ arrives first, at 5.
+        let c = state.node_conc[1];
+        assert!((1.0..1.1).contains(&c), "{mix:?}: {c}");
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Trace mode — source node propagation
 // ═══════════════════════════════════════════════════════════════════════════════

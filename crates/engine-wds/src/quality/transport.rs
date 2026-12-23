@@ -217,16 +217,7 @@ pub(super) fn transport_step(
                     state.node_conc[node_0]
                 };
                 let v_net = node_state.net_flow * dt;
-                let mut v_out = (volin - v_net).max(0.0);
-
-                // EPANET tankmix3/4: if tank is full and still filling,
-                // all inflow passes through (overflow).
-                // Uses pre-computed overflow flag (see advance_quality) to
-                // match EPANET's two-phase architecture where the quality
-                // engine always sees tank->V from the final hydraulic state.
-                if state.tank_overflows[node_0] && v_net > 0.0 {
-                    v_out = volin;
-                }
+                let v_out = (volin - v_net).max(0.0);
 
                 let kb = if tank.bulk_coeff != 0.0 {
                     tank.bulk_coeff
