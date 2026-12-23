@@ -11,7 +11,7 @@
 //! to interpret them.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::dialect::options::FlowUnits;
@@ -112,13 +112,13 @@ pub struct ElementSeries {
     pub vars: Vec<Vec<f32>>,
 }
 
-fn read_i32(f: &mut File) -> Result<i32, String> {
+fn read_i32(f: &mut impl Read) -> Result<i32, String> {
     let mut b = [0u8; 4];
     f.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(i32::from_le_bytes(b))
 }
 
-fn read_f64(f: &mut File) -> Result<f64, String> {
+fn read_f64(f: &mut impl Read) -> Result<f64, String> {
     let mut b = [0u8; 8];
     f.read_exact(&mut b).map_err(|e| e.to_string())?;
     Ok(f64::from_le_bytes(b))
@@ -133,7 +133,7 @@ fn read_f32_vec(f: &mut File, n: usize) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-fn read_id(f: &mut File) -> Result<String, String> {
+fn read_id(f: &mut impl Read) -> Result<String, String> {
     let len = read_i32(f)?;
     if !(0..=MAX_ID_LEN).contains(&len) {
         return Err(format!("implausible identifier length {len}"));
@@ -149,8 +149,17 @@ fn read_id(f: &mut File) -> Result<String, String> {
 /// numbers, version, or error code are wrong, or whose epilog geometry
 /// does not tile the actual file length.
 pub fn read_metadata(path: &Path) -> Result<OutMetadata, String> {
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
+    metadata_from(f, len)
+}
+
+/// [`read_metadata`] over any source `len` bytes long.
+///
+/// Buffered: the identifier tables are two short reads per element, and a
+/// system call for each took 56 ms on a 46,000-node file.
+fn metadata_from(source: impl Read + Seek, len: u64) -> Result<OutMetadata, String> {
+    let mut f = BufReader::new(source);
     if len < 24 + 28 {
         return Err(format!(
             "file is too short ({len} bytes) to be a results file"
@@ -262,7 +271,7 @@ pub fn read_metadata(path: &Path) -> Result<OutMetadata, String> {
     })
 }
 
-fn read_count(f: &mut File, what: &str) -> Result<usize, String> {
+fn read_count(f: &mut impl Read, what: &str) -> Result<usize, String> {
     let n = read_i32(f)?;
     if !(0..=10_000_000).contains(&n) {
         return Err(format!("implausible {what} count {n}"));
@@ -270,7 +279,7 @@ fn read_count(f: &mut File, what: &str) -> Result<usize, String> {
     Ok(n as usize)
 }
 
-fn read_ids(f: &mut File, n: usize) -> Result<Vec<String>, String> {
+fn read_ids(f: &mut impl Read, n: usize) -> Result<Vec<String>, String> {
     let mut ids = Vec::with_capacity(n);
     for _ in 0..n {
         ids.push(read_id(f)?);
@@ -713,6 +722,64 @@ mod format_identifier_tests {
         }
         let offset = days_from_civil(1970, 1, 1) - days_from_civil(1899, 12, 30);
         assert_eq!(offset as f64, EPOCH_OFFSET_DAYS);
+    }
+}
+
+#[cfg(test)]
+mod metadata_read_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A source that counts the reads made of it.
+    struct Counting<'a> {
+        inner: Cursor<&'a [u8]>,
+        reads: &'a mut usize,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            *self.reads += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for Counting<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// §14.9: reading the metadata does not cost a file read per
+    /// identifier, and what it returns is what the file holds.
+    #[test]
+    fn metadata_is_not_read_one_field_at_a_time() {
+        let ids: Vec<String> = (0..5_000).map(|i| format!("N{i}")).collect();
+        let mut b: Vec<u8> = Vec::new();
+        for v in [MAGIC, VERSION, 0, 0, ids.len() as i32, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for id in &ids {
+            b.extend_from_slice(&(id.len() as i32).to_le_bytes());
+            b.extend_from_slice(id.as_bytes());
+        }
+        let input_start = b.len() as i32;
+        b.extend_from_slice(&EPOCH_OFFSET_DAYS.to_le_bytes());
+        b.extend_from_slice(&300i32.to_le_bytes());
+        let output_start = b.len() as i32;
+        for v in [28, input_start, output_start, 0, 0, MAGIC] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut reads = 0;
+        let source = Counting {
+            inner: Cursor::new(&b),
+            reads: &mut reads,
+        };
+        let meta = metadata_from(source, b.len() as u64).expect("a valid file");
+        assert_eq!(meta.node_ids, ids);
+        assert_eq!(meta.report_step_s, 300);
+        assert_eq!(meta.start_epoch_s, 300.0);
+        assert!(reads < 100, "{reads} reads for {} bytes", b.len());
     }
 }
 
