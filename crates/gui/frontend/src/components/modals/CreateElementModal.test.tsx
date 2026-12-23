@@ -4,7 +4,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ElementKindInfo } from "../../hooks";
+import { createElement, type ElementKindInfo } from "../../hooks";
 import { clearAllStacks, getUndoStacks, stackKey } from "../../hooks/undoStack";
 import { CreateElementModal, offeredKinds } from "./CreateElementModal";
 
@@ -139,7 +139,15 @@ const SCHEMA: Record<string, unknown[]> = {
     },
   ],
   pipe: [{ key: "length", label: "Length", editable: true, kind: NUMBER }],
-  pump: [{ key: "power", label: "Power", editable: true, kind: NUMBER }],
+  pump: [
+    { key: "power", label: "Power", editable: true, kind: NUMBER },
+    {
+      key: "speed",
+      label: "Speed",
+      editable: true,
+      kind: { ...NUMBER, default: 1.5 },
+    },
+  ],
 };
 
 const showToast = vi.fn();
@@ -515,6 +523,28 @@ describe("pressing Add", () => {
     expect(undo[0].undo.ops).toEqual([
       { op: "remove", kind: "junction", id: "J1" },
     ]);
+  });
+
+  it("sends the engine's own value for a number nobody typed", async () => {
+    // Shown and sent are two reads of one default. A field showing it
+    // while the create left it out would add an element holding a number
+    // the reader never saw.
+    render(
+      <CreateElementModal
+        {...props}
+        klass="polyline"
+        kind="pump"
+        fromNodeId="J1"
+        toNodeId="J2"
+      />,
+    );
+    expect(screen.getByLabelText<HTMLInputElement>("Speed").value).toBe("1.5");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await act(async () => {});
+    expect(createElement).toHaveBeenLastCalledWith(
+      "p1",
+      expect.objectContaining({ kind: "pump", fields: { speed: 1.5 } }),
+    );
   });
 
   it("tells the surface what was added, so it can be selected", async () => {

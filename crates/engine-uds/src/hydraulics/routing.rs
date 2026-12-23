@@ -762,6 +762,10 @@ pub struct Router {
     /// two thirds of all snapshot time on a thousand-link network — and
     /// the same scan again for every §9 rule evaluation.
     link_map: Vec<LinkSlot>,
+    /// Vertex index -> the lowest-numbered channel touching it, `u32::MAX`
+    /// where none does. The outfall conditions read it for every outfall on
+    /// every iterate, so a search here costs O(outfalls x channels).
+    first_chan: Vec<u32>,
 }
 
 /// Per-vertex §11.2 statistics, accumulated on accepted steps after
@@ -1492,6 +1496,15 @@ impl Router {
         // ~a thousand channels per worker to break even and still lost
         // on a 1,044-channel network), but a worker with only a few
         // dozen channels is still contention, not help.
+        let first_chan = {
+            let mut m = vec![u32::MAX; nv];
+            // Reversed, so that the lowest index is the one left standing.
+            for (ci, c) in chans.iter().enumerate().rev() {
+                m[c.from] = ci as u32;
+                m[c.to] = ci as u32;
+            }
+            m
+        };
         let link_map = {
             let mut m = vec![LinkSlot::None; net.links.len()];
             for (ci, c) in chans.iter().enumerate() {
@@ -1580,6 +1593,7 @@ impl Router {
             worst_counts: vec![0; nv],
             stats_start: 0.0,
             link_map,
+            first_chan,
             evap_rate: 0.0,
             report: RoutingReport::default(),
         };
@@ -1741,7 +1755,7 @@ impl Router {
     }
 
     /// Model link `li`'s channel index, through the O(1) map.
-    fn chan_of(&self, li: usize) -> Option<usize> {
+    pub(crate) fn chan_of(&self, li: usize) -> Option<usize> {
         match self.link_map.get(li)? {
             LinkSlot::Chan(ci) => Some(*ci as usize),
             _ => None,
@@ -1916,6 +1930,15 @@ impl Router {
             .enumerate()
             .map(|(si, st)| (st.link, st.from, st.to, self.sq[si]))
             .collect()
+    }
+
+    /// The one entry of [`Router::structure_transport`] belonging to model
+    /// link `li`: (from-vertex, to-vertex, flow m³/s).
+    pub(crate) fn structure_ends(&self, li: usize) -> Option<(usize, usize, f64)> {
+        self.struct_of(li).map(|si| {
+            let st = &self.structs[si];
+            (st.from, st.to, self.sq[si])
+        })
     }
 
     /// Vertex `vi`'s flooding rate at the last accepted step (m³/s).
@@ -4288,6 +4311,12 @@ impl Router {
         y_std
     }
 
+    /// The lowest-numbered channel touching vertex `vi`, with its index.
+    fn first_chan_at(&self, vi: usize) -> Option<(usize, &Chan)> {
+        let ci = self.first_chan[vi] as usize;
+        self.chans.get(ci).map(|c| (ci, c))
+    }
+
     fn outfall_depth_standard(&self, vi: usize, b: &Boundary, q: &[f64]) -> f64 {
         match b {
             // §2.6: a staged condition governs only where it exceeds the
@@ -4295,32 +4324,22 @@ impl Router {
             // exactly as for a free outfall.
             Boundary::Fixed(stage) => {
                 let staged = (stage - self.verts[vi].invert).max(0.0);
-                let yc = self
-                    .chans
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.from == vi || c.to == vi)
-                    .map_or(0.0, |(ci, c)| {
-                        let per_barrel = (q[ci] / c.barrels).abs();
-                        if per_barrel <= Q_DRY {
-                            0.0
-                        } else {
-                            c.geom
-                                .sec
-                                .critical_depth(per_barrel)
-                                .min(c.geom.sec.y_full())
-                        }
-                    });
+                let yc = self.first_chan_at(vi).map_or(0.0, |(ci, c)| {
+                    let per_barrel = (q[ci] / c.barrels).abs();
+                    if per_barrel <= Q_DRY {
+                        0.0
+                    } else {
+                        c.geom
+                            .sec
+                            .critical_depth(per_barrel)
+                            .min(c.geom.sec.y_full())
+                    }
+                });
                 staged.max(yc)
             }
             Boundary::Free | Boundary::Normal => {
                 // The single connecting channel governs.
-                let Some((ci, c)) = self
-                    .chans
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.from == vi || c.to == vi)
-                else {
+                let Some((ci, c)) = self.first_chan_at(vi) else {
                     return 0.0;
                 };
                 let per_barrel = (q[ci] / c.barrels).abs();
@@ -5108,6 +5127,77 @@ TS1  1:00  0
         });
         assert!(r.report.accepted > 0, "no step was taken at all");
         assert_eq!(lat.len(), 0);
+    }
+
+    /// The channel governing an outfall's depth is the lowest-numbered one
+    /// touching it, at whichever end, and an outfall no channel reaches
+    /// takes no depth from one. Every vertex is held to the search the map
+    /// replaced, and the depth is held to the channel the search picks.
+    #[test]
+    fn an_outfall_takes_its_depth_from_its_lowest_numbered_channel() {
+        let inp = "\
+[OPTIONS]
+FLOW_UNITS    CMS
+ROUTING_STEP  5
+
+[JUNCTIONS]
+J1  101  3
+J2  101  3
+J3  101  3
+
+[OUTFALLS]
+O1  100  FREE
+O2  100  FREE
+O3  100  FREE
+
+[CONDUITS]
+CA  J1  J2  200  0.013  0  0
+CB  J1  O2  200  0.013  0  0
+CC  O1  J2  200  0.013  0  0
+CD  J3  O1  200  0.013  0  0
+
+[WEIRS]
+W1  J3  O3  TRANSVERSE  0.5  1.8  NO
+
+[XSECTIONS]
+CA  RECT_OPEN  2  1  0  0
+CB  RECT_OPEN  2  2  0  0
+CC  RECT_OPEN  2  3  0  0
+CD  RECT_OPEN  2  4  0  0
+W1  RECT_OPEN  1  1  0  0
+";
+        let (_, r) = build(inp);
+        assert_eq!(4, r.chans.len());
+
+        for vi in 0..r.verts.len() {
+            let searched = r.chans.iter().position(|c| c.from == vi || c.to == vi);
+            assert_eq!(
+                searched,
+                r.first_chan_at(vi).map(|(ci, _)| ci),
+                "vertex {vi}"
+            );
+        }
+
+        let q = [1.0, 2.0, 1.5, 1.0];
+        let brink = |ci: usize| r.chans[ci].geom.sec.critical_depth(q[ci]);
+        let normal = |ci: usize| {
+            let c = &r.chans[ci];
+            c.geom
+                .sec
+                .normal_depth(c.n * q[ci] / c.slope.sqrt())
+                .expect("within capacity")
+        };
+        // O1 (vertex 3) has channels 2 and 3, O2 (4) has 1, O3 (5) none.
+        assert_ne!(brink(2), brink(3), "the two channels must be told apart");
+        for (vi, want) in [(3, Some(2)), (4, Some(1)), (5, None)] {
+            let depth = |b: &Boundary| r.outfall_depth_standard(vi, b, &q);
+            assert_eq!(want.map_or(0.0, brink), depth(&Boundary::Fixed(0.0)));
+            assert_eq!(want.map_or(0.0, normal), depth(&Boundary::Normal));
+            assert_eq!(
+                want.map_or(0.0, |ci| brink(ci).min(normal(ci))),
+                depth(&Boundary::Free)
+            );
+        }
     }
 
     /// A pipe surcharged at both ends carries Manning's flow, to the
@@ -6626,6 +6716,7 @@ impl Router {
             worst_counts,
             stats_start,
             link_map: _,
+            first_chan: _,
         } = self;
         put_f(w, *t)?;
         for vs in [y, q, sq, sett, sett_cur, struct_flip_t, chan_flip_t] {
