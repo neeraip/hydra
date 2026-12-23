@@ -1,19 +1,19 @@
 {
-  "version": "4.0.1",
-  "notes": "Hydra GUI 4.0.1 \u2014 release notes: https://github.com/neeraip/hydra/releases/tag/gui-v4.0.1",
-  "pub_date": "2026-11-11T00:01:21Z",
+  "version": "4.0.2",
+  "notes": "Hydra GUI 4.0.2 \u2014 release notes: https://github.com/neeraip/hydra/releases/tag/gui-v4.0.2",
+  "pub_date": "2026-12-23T06:07:13Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSQ2ZZY0l5ZXpXV3FpNzBBSzBVemxaUlFUb2xJMVBPSThoNFp0VmF0VERzWVdCQ3FUQndDeFl0LzZpaUs0ODkzZzA5a1ZobjdOUkpvVmhCTXU3eCtUQVhYOGhSVkIyZmdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0MTk0OTQwCWZpbGU6SHlkcmEuYXBwLnRhci5negozbEFxSUFaZnNKV3JIMnRKWjlYYWpjYnRCdW1nakc0NUNFTTIvQS8zaUlTcjJBMnNBb1lEMi9NVUpCdG1wUUFuTWYwMlBvbjRsTGo5SXZDV3U0MHlCQT09Cg==",
-      "url": "https://github.com/neeraip/hydra/releases/download/gui-v4.0.1/hydra-gui-4.0.1-aarch64-apple-darwin.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSQ2ZZY0l5ZXpXV2pzQmlGWjZHMnNqSHhjUFMxUGwwelJkQW5CS09vSWVEMVdXODhEOW9JVmwrVmx0d2JjRDZyZlRjdzQ3VVBZa3VEbVU5aUhyMVp3QXFNOHgzbnFPK3dJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDA1OTk1CWZpbGU6SHlkcmEuYXBwLnRhci5negoraDNpN0ZiV0ZzQkIybmM5eGxDazRkVmE2Nm9VekkrUnpVZTBwUXRyWjA1V05PRnJML05IRHU3VFRkeHZRUjV1SGx2YS9RYk1VSmZjQ1BmUjNYK0NCdz09Cg==",
+      "url": "https://github.com/neeraip/hydra/releases/download/gui-v4.0.2/hydra-gui-4.0.2-aarch64-apple-darwin.app.tar.gz"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSQ2ZZY0l5ZXpXV2hPd2h2Tk5iLzEvQjFqNkovUklpb2tKV0Vkc1V4ZWszc3NDVUNzVTZtQUpzbUNGWFhwcExRSFBCYkkwc2x1SlROYjhQd0lCWGhEOTVKWGp2alpmVmdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0MTk1MDU3CWZpbGU6SHlkcmFfNC4wLjFfeDY0LXNldHVwLmV4ZQo4alJlRmRnSTAxMGZCbXRFQ09seXBrOUFvMWpQR3l6NjRkSWlpZ3BvSm9Ua2VuM3p6cTFYTXRaV2wzOHhsYVJCLzM2dmhsVnJIaGJPdytoMTYwb1VDZz09Cg==",
-      "url": "https://github.com/neeraip/hydra/releases/download/gui-v4.0.1/hydra-gui-4.0.1-x86_64-pc-windows-msvc.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSQ2ZZY0l5ZXpXV2xUVVhmTjhrM1dNU2N3QktyNmQ3dDk4U2VHbW9GTXF1cTJ5L1IwUm40TlEvcGMzMC9QRnVYNC84a2tCODNyd1loV1FSMVZGdTE4NmFXNEl3WExNcndrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDA1ODkyCWZpbGU6SHlkcmFfNC4wLjJfeDY0LXNldHVwLmV4ZQpKWGwvWkFZTFVLUTVIRUM3RU5NOEY5RmcxOHZydk1nN2Vtak9jZ0FjNDYyeHVKRVNNNzhxclhGU3FleW1XOXhDTnIvLzlXQXhIVmU0c082N3QxNkREdz09Cg==",
+      "url": "https://github.com/neeraip/hydra/releases/download/gui-v4.0.2/hydra-gui-4.0.2-x86_64-pc-windows-msvc.exe"
     },
     "linux-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSQ2ZZY0l5ZXpXV2hlUEMvQXJnUk1YY2IxTDJpRStxc21wK0g0L0tHN0VwaG5uaFdlOGlNWDV6RC9FU1d1YXRNRzlENnNsK0lqTVExVUo3Z3d4elVzK1MwQnlTRWhJdkFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0MTk0NjQwCWZpbGU6SHlkcmFfNC4wLjFfYW1kNjQuQXBwSW1hZ2UKcHJKVmJCWkVYdk9SRnNYdzBOVVB5TFFabUZZeE1yKytQOG5wMUNlWE96TVMvUXB4VUd0UWd1RW81ZGN3Ri91bU5peTRsY0ZtZlgrWGE2b1JGY2RLRFE9PQo=",
-      "url": "https://github.com/neeraip/hydra/releases/download/gui-v4.0.1/hydra-gui-4.0.1-x86_64-unknown-linux-gnu.AppImage"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSQ2ZZY0l5ZXpXV25BcjdhUUVQTGZmbXdaU2RNbnN4bndzWkE4c2w1T0RMaDMzUVdob1NRM2dJd01hQms3dDhML214VTBGR1A4WmlUV0NDTll5Q0NCUEhsNEhiTUZNMVFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDA1NjAxCWZpbGU6SHlkcmFfNC4wLjJfYW1kNjQuQXBwSW1hZ2UKNEZMMnc1RTdEbmVWd1BuVzhpNW1USGw4N21nSWJ6TXVGTEp3NnVZcFYwR1VabmdwYWQxQmg4Sm9BQjEwdURzZVhtRmRXbWE0NlU1cHZSeFVWVmVVQVE9PQo=",
+      "url": "https://github.com/neeraip/hydra/releases/download/gui-v4.0.2/hydra-gui-4.0.2-x86_64-unknown-linux-gnu.AppImage"
     }
   }
 }
