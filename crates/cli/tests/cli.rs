@@ -704,7 +704,7 @@ fn checkpointing_a_distribution_model_is_refused() {
 /// junction, reporting every minute: a sidecar whose records far outgrow
 /// both its own header and the network results.
 #[cfg(unix)]
-fn mesh_model(side: usize) -> String {
+fn square_mesh_model(side: usize) -> String {
     use std::fmt::Write as _;
     let mut m = String::from(
         "[OPTIONS]\nFLOW_UNITS CMS\nSTART_DATE 06/01/2024\nSTART_TIME 00:00\n\
@@ -742,7 +742,7 @@ fn mesh_model(side: usize) -> String {
 fn a_failed_surface_write_keeps_the_network_results_and_exits_3() {
     let dir = tempfile::tempdir().expect("temp dir");
     let at = |name: &str| dir.path().join(name);
-    std::fs::write(at("mesh.inp"), mesh_model(30)).expect("write");
+    std::fs::write(at("mesh.inp"), square_mesh_model(30)).expect("write");
 
     let run = |stem: &str, limit: &str| {
         Command::new("sh")
