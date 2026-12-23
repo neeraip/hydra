@@ -26,6 +26,15 @@ describe("inpIdError", () => {
     }
   });
 
+  it("rejects what the model file reads as a section or as no value", () => {
+    expect(inpIdError("[A]")).toBe("ID must not begin with [");
+    expect(inpIdError(" [A")).toBe("ID must not begin with [");
+    expect(inpIdError("*")).toMatch(/^ID must not be \*/);
+    // Only there do they mean that.
+    expect(inpIdError("A[1]")).toBeNull();
+    expect(inpIdError("*A")).toBeNull();
+  });
+
   it("matches the backend rules the dialogs rely on", () => {
     // Trimming is the backend's behaviour too: a padded id is accepted and
     // stored trimmed, not rejected.
