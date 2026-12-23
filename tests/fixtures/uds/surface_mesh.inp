@@ -1,0 +1,102 @@
+; A two-cell surface carrying every kind of mesh row, with names that
+; need quoting and options away from their defaults.
+;; UNITS: SI (m)
+[OPTIONS]
+FLOW_UNITS    CFS
+INFILTRATION  HORTON
+
+[RAINGAGES]
+G1  INTENSITY  0:15  1.0  TIMESERIES  RAIN1
+
+[SUBCATCHMENTS]
+S1  G1  S1  0.7  23.3  57  0.53  0
+
+[SUBAREAS]
+S1  0.012  0.1  0.05  0.07  23  OUTLET
+
+[INFILTRATION]
+S1  3.1  0.53  4.3  6.7  0
+
+[JUNCTIONS]
+"J 1"  28.7  4.3
+J2     28.1  4.1
+
+[OUTFALLS]
+O1  26.3  FREE
+
+[CONDUITS]
+C1  "J 1"  O1  97.3  0.013  0  0
+C2  J2     O1  93.1  0.013  0  0
+
+[XSECTIONS]
+C1  CIRCULAR  1.5  0  0  0
+C2  CIRCULAR  1.5  0  0  0
+
+[INLETS]
+"I 1"  GRATE  2.3  1.7  P_BAR-50
+
+[CURVES]
+"R 1"  RATING  0.1  0.3
+"R 1"          1.3  2.7
+
+[TIMESERIES]
+RAIN1     0:00  0.7
+RAIN1     1:00  0.0
+"Tide 1"  0:00  10.1
+"Tide 1"  1:00  10.3
+
+[2D_OPTIONS]
+CFL_NUMBER           0.37
+MAX_TIMESTEP         7.3
+THETA                0.83
+FROUDE_MAX           3.7
+LTS_TIERS            2
+H_MOVE               0.0013
+DRY_DEPTH            0.00017
+CELL_CLOSURE         VFR
+FACE_RECONSTRUCTION  VFR_FACE
+VFR_MIN_WET_FRAC     0.013
+ADVECTION            YES
+RAINFALL_MODE        SYSTEM
+COUPLING_CD          0.57
+COUPLING_SYNC        1.7
+REPORT_2D            NO
+OUTPUT_FILE          "surface results.2d.out"
+
+[2D_VERTICES]
+0.1   0.3   10.1
+13.7  0.1   10.3  "V A"
+13.3  12.9  10.7
+0.3   13.1  10.9  VD
+
+[2D_TRIANGLES]
+0  1  2  0.021
+0  2  3  0.033  0.053  "T B"
+
+[2D_INITIAL_VELOCITY]
+1  0.13  -0.07
+
+[2D_VERTEX_NODE_MAP]
+"V A"  "J 1"  0.61  0.37
+
+[2D_TRIANGLE_NODE_MAP]
+"T B"  J2
+
+[2D_INLETS]
+VERTEX  "V A"  "I 1"  2  13.7  1.9  0.03  0.61
+
+[2D_RUNOFF_MAP]
+S1  TRIANGLE  "T B"
+
+[2D_BOUNDARY_CONDITIONS]
+0  0  NORMAL_FLOW     0.013
+0  1  SPECIFIED_FLOW  0.17      *  "North side"
+1  1  TS_STAGE        "Tide 1"
+1  2  RATING_CURVE    "R 1"     *  West
+
+[2D_EDGE_CONVEYANCE]
+0  2  0.37
+
+[2D_INFILTRATION]
+0      3.7  7.3
+"T B"  1.3  2.9

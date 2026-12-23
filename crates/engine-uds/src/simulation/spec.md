@@ -159,7 +159,10 @@ boundary passed is then serviced.
 Hydrology steps truncate to end exactly at any gage's recording-interval
 boundary and at evaporation-change dates, so forcing is constant within a
 step; a wet step longer than a series-fed gage's recording interval is
-reduced to it, with a warning. Interpolation of hydrology outputs admits the
+reduced to it, with a warning. The evaporation-change dates are each midnight
+for the daily sources of §3.1, each entry of a supplied series that alters the
+rate, and each month boundary across which a monthly average or adjustment
+alters it. Interpolation of hydrology outputs admits the
 predecessor's stated exceptions, adopted as the reporting contract:
 infiltration and evaporation rates hold piecewise-constant within a
 hydrology step; subsurface elevation and moisture report end-of-step values.
@@ -194,7 +197,9 @@ vertex's concentration.
 **Partial models** (§2.1) re-time the loop rather than emptying it: with no
 conveyance compartment the clock advances on the smaller of the wet
 hydrology and reporting steps; with no surface compartment, climate state
-still advances so evaporation continues to apply.
+still advances so evaporation continues to apply. A surface replayed from a
+runoff interface file (§14.8.2) computes nothing either, and its climate
+state advances the same way.
 
 ### 10.2 Transactions
 

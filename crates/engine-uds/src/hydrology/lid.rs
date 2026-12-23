@@ -749,12 +749,10 @@ impl LidUnit {
             // Infiltration trench: one end-limited surface-to-storage flux.
             f64::MAX
         };
-        f1 = f1.min(avail).max(0.0);
-
-        // Evapotranspiration cascades top-down.
-        let e1 = evap
-            .min(self.d1 * self.surf_void / dt + inflow - f1)
-            .max(0.0);
+        // Evapotranspiration cascades top-down, and has the first claim on
+        // the surface water: intake is limited to what it leaves (§3.4).
+        let e1 = evap.min(avail).max(0.0);
+        f1 = f1.min(avail - e1).max(0.0);
         // §3.4: the predecessor's suppression rules — sub-surface ET
         // scales by the pervious paver fraction under pavement, and a
         // green roof's mat still evaporates.
@@ -774,7 +772,7 @@ impl LidUnit {
                 .min((self.theta2 - self.soil_wp).max(0.0) * self.soil_thick / dt)
                 .max(0.0);
         }
-        let e3 = ((evap - e1) * perv - ep - e2)
+        let mut e3 = ((evap - e1) * perv - ep - e2)
             .min(self.d3 * stor_void / dt)
             .max(0.0);
 
@@ -787,11 +785,12 @@ impl LidUnit {
         } else {
             f1
         };
-        // Soil percolation, clipped by drainable water.
+        // Soil percolation, clipped by the drainable water evaporation
+        // leaves.
         let mut f2 = if has_soil {
             if self.theta2 > self.soil_fc {
                 let k = self.soil_ksat * (-(self.soil_por - self.theta2) * self.soil_kslope).exp();
-                k.min((self.theta2 - self.soil_fc) * self.soil_thick / dt)
+                k.min(((self.theta2 - self.soil_fc) * self.soil_thick / dt - e2).max(0.0))
             } else {
                 0.0
             }
@@ -880,6 +879,19 @@ impl LidUnit {
                 // by the standing water plus this step's percolation.
                 q3 = self.mat_alpha * self.d3.powf(5.0 / 3.0) * self.width_per_area * stor_void;
                 q3 = q3.min((self.d3 * stor_void / dt + f2 - f3).max(0.0));
+            }
+            // §3.4: exfiltration and the drain were clipped to the whole
+            // store, which evaporation draws on too. Where the three ask
+            // for more than it holds they share it in proportion.
+            if e3 > 0.0 {
+                let asked = e3 + f3 + q3;
+                let supply = self.d3 * stor_void / dt + f2;
+                if asked > supply {
+                    let share = supply / asked;
+                    e3 *= share;
+                    f3 *= share;
+                    q3 *= share;
+                }
             }
             // Percolation re-capped by storage freeboard plus outflow.
             f2 = f2.min((stor_thick - self.d3).max(0.0) * stor_void / dt + f3 + q3);
@@ -1473,6 +1485,200 @@ mod tests {
             vegetated > 0.03,
             "a half-vegetated berm held water in space its vegetation occupies: shed {vegetated} m"
         );
+    }
+
+    /// One step of `control` from the given soil moisture and storage
+    /// depth, with the unit's books checked to close over it.
+    fn one_step(control: &LidControl, theta2: f64, d3: f64, inflow: f64, evap: f64) -> LidUnit {
+        let mut u = LidUnit::build(
+            control,
+            &swale_usage(),
+            None,
+            InfiltrationModel::Horton,
+            &[],
+            false,
+        )
+        .expect("build");
+        u.theta2 = theta2;
+        u.d3 = d3;
+        u.balance.initial = u.stored_depth();
+        let f = LidForcing {
+            evap,
+            ..forcing(inflow)
+        };
+        u.step(&f, 1000.0);
+        let out = u.balance.evap + u.balance.infil + u.balance.surface + u.balance.drain;
+        let held = u.stored_depth() - u.balance.initial;
+        assert!(
+            (u.balance.inflow - out - held).abs() < 1e-12,
+            "the unit leaked: in {} out {out} held {held}",
+            u.balance.inflow
+        );
+        u
+    }
+
+    fn near(got: f64, want: f64) -> bool {
+        (got - want).abs() < 1e-15
+    }
+
+    /// A trench one metre deep at half voids, exfiltrating 2e-6 m/s, with
+    /// a drain that will take whatever it is allowed.
+    fn trench_control() -> LidControl {
+        LidControl {
+            kind: Some(LidKind::InfiltrationTrench),
+            pavement: None,
+            storage: Some(LidStorage {
+                thickness: 1.0,
+                void_frac: 0.5,
+                k_sat: 2.0e-6,
+                clog_factor: 0.0,
+                covered: false,
+            }),
+            drain: Some(LidDrain {
+                coeff: 1.0,
+                exponent: 0.5,
+                offset: 0.0,
+                delay: 0.0,
+                h_open: 0.0,
+                h_close: 0.0,
+                curve: None,
+            }),
+            ..buffered_pavement_control()
+        }
+    }
+
+    #[test]
+    fn storage_draws_scale_down_together_to_the_water_stored() {
+        // §3.4: 5 mm stored over 1000 s is 5e-6 m/s of supply. Exfiltration
+        // asks 2e-6 and the drain the 3e-6 behind it, and evaporation's 1e-6
+        // used to come out of a store the other two had already emptied.
+        let u = one_step(&trench_control(), 0.0, 0.01, 0.0, 1.0e-6);
+        assert!(near(u.evap_used, 1.0e-6 / 1.2), "{}", u.evap_used);
+        assert!(near(u.exfiltration, 2.0e-6 / 1.2), "{}", u.exfiltration);
+        assert!(near(u.drain_flow, 3.0e-6 / 1.2), "{}", u.drain_flow);
+        assert!(u.d3.abs() < 1e-15);
+
+        // Draws the store can meet are left alone.
+        let mut undrained = trench_control();
+        undrained.drain = None;
+        let u = one_step(&undrained, 0.0, 0.01, 0.0, 1.0e-6);
+        assert_eq!((u.evap_used, u.exfiltration), (1.0e-6, 2.0e-6));
+
+        // Without evaporation there is nothing to share.
+        let u = one_step(&trench_control(), 0.0, 0.01, 0.0, 0.0);
+        assert_eq!((u.evap_used, u.exfiltration), (0.0, 2.0e-6));
+        assert!(near(u.drain_flow, 3.0e-6), "{}", u.drain_flow);
+    }
+
+    /// A soil layer 100 mm thick, porosity 0.5, field capacity 0.2 and
+    /// wilting point 0.1, that percolates as fast as it is allowed.
+    fn bioretention_control() -> LidControl {
+        LidControl {
+            kind: Some(LidKind::BioRetention),
+            soil: Some(LidSoil {
+                thickness: 0.1,
+                porosity: 0.5,
+                field_capacity: 0.2,
+                wilting_point: 0.1,
+                k_sat: 1.0e-3,
+                k_slope: 0.0,
+                suction: 0.1,
+            }),
+            drain: None,
+            ..trench_control()
+        }
+    }
+
+    #[test]
+    fn soil_percolates_only_what_evaporation_leaves() {
+        // §3.4: 2 mm stands above field capacity. Evaporation takes 1 mm of
+        // it, so 1 mm percolates and the soil stops at field capacity.
+        let u = one_step(&bioretention_control(), 0.22, 0.0, 0.0, 1.0e-6);
+        assert!(near(u.evap_used, 1.0e-6), "{}", u.evap_used);
+        assert!(
+            (u.soil_perc_step - 1.0e-6).abs() < 1e-14,
+            "{}",
+            u.soil_perc_step
+        );
+        assert!((u.theta2 - 0.2).abs() < 1e-12, "{}", u.theta2);
+
+        // Evaporation reaching below field capacity leaves none to drain.
+        // The two used to take 50 mm from a layer holding 40.
+        let u = one_step(&bioretention_control(), 0.4, 0.0, 0.0, 3.0e-5);
+        assert_eq!(u.soil_perc_step, 0.0);
+        assert!((u.theta2 - 0.1).abs() < 1e-12, "{}", u.theta2);
+    }
+
+    #[test]
+    fn soil_percolation_falls_off_below_saturation() {
+        // §3.4: K·exp(−k_slope·(φ − θ)), here a tenth below saturation on a
+        // slope of ten, with far more drainable water than it can pass.
+        let mut control = bioretention_control();
+        let soil = control.soil.as_mut().expect("soil");
+        soil.k_sat = 1.0e-6;
+        soil.k_slope = 10.0;
+        let u = one_step(&control, 0.4, 0.0, 0.0, 0.0);
+        let want = 1.0e-6 * (-1.0_f64).exp();
+        assert!(near(u.soil_perc_step, want), "{}", u.soil_perc_step);
+    }
+
+    #[test]
+    fn storage_evaporates_only_what_the_layers_above_left_unmet() {
+        // §3.4: half the plan area is pavers, so 5e-6 m/s of demand is
+        // 2.5e-6 below the surface. The course and the soil hold 1 mm each,
+        // a thousand seconds of 1e-6, and storage has plenty for the rest.
+        let control = LidControl {
+            kind: Some(LidKind::PermeablePavement),
+            pavement: buffered_pavement_control().pavement,
+            ..bioretention_control()
+        };
+        let mut u = LidUnit::build(
+            &control,
+            &swale_usage(),
+            None,
+            InfiltrationModel::Horton,
+            &[],
+            false,
+        )
+        .expect("build");
+        u.pave_perv_frac = 0.5;
+        u.d_pave = 1.0e-3 / u.pave_void;
+        u.theta2 = u.soil_wp + 1.0e-3 / u.soil_thick;
+        u.d3 = 0.5;
+        let before = u.d3 * u.stor_void;
+        let f = LidForcing {
+            evap: 5.0e-6,
+            ..forcing(0.0)
+        };
+        u.step(&f, 1000.0);
+        assert!(near(u.evap_used, 2.5e-6), "{}", u.evap_used);
+        // Storage lost its 5e-7 and the 2e-6 it exfiltrates.
+        let lost = (before - u.d3 * u.stor_void) / 1000.0;
+        assert!((lost - 2.5e-6).abs() < 1e-14, "{lost}");
+    }
+
+    #[test]
+    fn surface_evaporation_comes_before_intake() {
+        // §3.4: each template could pass all 3e-6 m/s of the rain to the
+        // layer below. Evaporation takes its 1e-6 first.
+        for control in [
+            trench_control(),
+            bioretention_control(),
+            buffered_pavement_control(),
+        ] {
+            let theta2 = control.soil.as_ref().map_or(0.0, |s| s.wilting_point);
+            let u = one_step(&control, theta2, 0.0, 3.0e-6, 1.0e-6);
+            assert!(near(u.evap_used, 1.0e-6), "{:?} {}", u.kind, u.evap_used);
+            assert!(
+                near(u.surf_infil_step, 2.0e-6),
+                "{:?} {}",
+                u.kind,
+                u.surf_infil_step
+            );
+            // A rain that evaporation can take whole leaves no intake.
+            let u = one_step(&control, theta2, 0.0, 1.0e-6, 3.0e-6);
+            assert_eq!(u.surf_infil_step, 0.0, "{:?}", u.kind);
+        }
     }
 
     fn barrel_control() -> LidControl {

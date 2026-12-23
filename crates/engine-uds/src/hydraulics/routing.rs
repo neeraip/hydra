@@ -2057,12 +2057,28 @@ impl Router {
     /// Stored volume at vertex `vi` (m³): storage geometry, else depth
     /// times the assembled surface area of the last accepted step.
     pub fn vertex_volume_now(&self, vi: usize) -> f64 {
+        self.volume_at_depth(vi, self.y[vi])
+    }
+
+    fn volume_at_depth(&self, vi: usize, y: f64) -> f64 {
         match &self.verts[vi].class {
-            VertClass::Storage(g) => g.volume(self.y[vi]),
+            VertClass::Storage(g) => g.volume(y),
             _ => {
                 // Junctions hold the §6.3 nominal store.
-                self.y[vi].max(0.0) * self.min_surface_area
+                y.max(0.0) * self.min_surface_area
             }
+        }
+    }
+
+    /// The water an aquifer can draw from vertex `vi` (m³, §4.1): the
+    /// stored volume, plus the pond over the rim where the vertex ponds.
+    pub fn vertex_standing_volume(&self, vi: usize) -> f64 {
+        let v = &self.verts[vi];
+        let y = self.y[vi];
+        if (self.allow_ponding || v.coupled) && v.ponded_area > 0.0 && y > v.y_max {
+            self.volume_at_depth(vi, v.y_max) + (y - v.y_max) * v.ponded_area
+        } else {
+            self.vertex_volume_now(vi)
         }
     }
 
@@ -5673,6 +5689,52 @@ C1  CIRCULAR  0.3  0  0  0
             led.outflow,
             led.flooding
         );
+    }
+
+    /// §4.1: what an aquifer may draw from is the stored volume, and the
+    /// pond over the rim as well where the vertex ponds.
+    #[test]
+    fn standing_volume_counts_a_pond_where_the_vertex_ponds() {
+        let inp = "\
+[OPTIONS]
+FLOW_UNITS      CMS
+ALLOW_PONDING   YES
+
+[JUNCTIONS]
+J1  100.0  2  0  0  500
+J2  100.0  2  0  0  0
+
+[OUTFALLS]
+O1  98.0  FREE
+
+[CONDUITS]
+C1  J1  J2  100  0.013  0  0
+C2  J2  O1  100  0.013  0  0
+
+[XSECTIONS]
+C1  CIRCULAR  0.5  0  0  0
+C2  CIRCULAR  0.5  0  0  0
+";
+        let (_, mut r) = build(inp);
+        let nominal = r.min_surface_area;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // Below the rim: the ledger's own volume.
+        r.y[0] = 1.5;
+        assert!(close(r.vertex_standing_volume(0), 1.5 * nominal));
+        assert!(close(r.vertex_standing_volume(0), r.vertex_volume_now(0)));
+        // Above it: full to the rim, and 0.5 m over the ponded area.
+        r.y[0] = 2.5;
+        assert!(close(r.vertex_standing_volume(0), 2.0 * nominal + 250.0));
+        // A vertex with no ponded area has none to count,
+        r.y[1] = 2.5;
+        assert!(close(r.vertex_standing_volume(1), 2.5 * nominal));
+        // and neither has any with ponding switched off, unless the mesh
+        // supplies the pond.
+        let (_, mut r) = build(&inp.replace("ALLOW_PONDING   YES", "ALLOW_PONDING   NO"));
+        r.y[0] = 2.5;
+        assert!(close(r.vertex_standing_volume(0), 2.5 * nominal));
+        r.set_coupled(0, 40.0);
+        assert!(close(r.vertex_standing_volume(0), 2.0 * nominal + 20.0));
     }
 
     /// §15.6: a coupled vertex ponds over its mesh footprint regardless

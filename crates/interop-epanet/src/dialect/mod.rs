@@ -14,6 +14,8 @@ pub mod inp_writer;
 pub mod out_reader;
 /// Binary `.out` result file writer (used during simulation).
 pub mod out_writer;
+#[cfg(test)]
+mod robustness_tests;
 /// `.rpt` plain-text report writer.
 pub mod rpt_writer;
 /// EPANET unit conversion factors: model semantics, hosted with the
@@ -234,10 +236,16 @@ pub fn recognize(bytes: &[u8]) -> Recognition {
     }
 }
 
+/// A file's bytes without the byte-order mark an editor may have opened it
+/// with (§4.1): exactly one, and only at the very start.
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
 /// Content-based format detection (§4.1): `Some(())` when the bytes look like
 /// an INP file. Shared so both parse modes sniff identically.
 fn detect_format(bytes: &[u8]) -> Option<()> {
-    let first = bytes
+    let first = strip_bom(bytes)
         .iter()
         .find(|&&b| !b.is_ascii_whitespace())
         .copied()
