@@ -27,6 +27,10 @@ export interface SurfaceMeta {
   periods: number;
   reportStepS: number;
   firstReportTS: number;
+  /** Network reporting periods before the first surface record: a resumed
+   * run's surface holds only what came after the resume. Record `i` shows
+   * network period `leadingPeriods + i`. */
+  leadingPeriods: number;
   /** The engine's surface catalog with this run's SI ranges, in
    * presentation order — the period payload's column order. */
   variables: GenericVariable[];
@@ -283,7 +287,8 @@ export async function getSurfaceGeometry(
   }
 }
 
-/** One instant's surface values, by period index. */
+/** One instant's surface values, by the surface's own record index. That is
+ * not the timeline's index on a resumed run: see `leadingPeriods`. */
 export async function getSurfacePeriod(
   projectId: string,
   period: number,
