@@ -93,6 +93,29 @@ where $Q_{\text{net}}$ is the net inflow (positive = filling, m³/s) and $V$, $V
 
 **Units**: premise threshold values are stored in the internal unit system (see data model spec §3), with two exceptions kept in their on-disk units: `TIME`/`CLOCKTIME` thresholds are seconds, and `FILLTIME`/`DRAINTIME` thresholds are **hours** — they are stored exactly as written in the input (which keeps input round-trips lossless), and the evaluator produces an hours-valued left-hand side as defined above so the comparison is hours-to-hours. All other thresholds are converted to internal units at load time so that premise evaluation operates with no per-evaluation conversion.
 
+**Comparison**: every premise other than one on `TIME` or `CLOCKTIME` is compared with a tolerance $\varepsilon$, where $x$ is the attribute's current value and $c$ the threshold:
+
+| Operator | Holds when |
+|---|---|
+| $=$ | $\lvert x - c \rvert \leq \varepsilon$ |
+| $\neq$ | $\lvert x - c \rvert \geq \varepsilon$ |
+| $<$ | $x \leq c + \varepsilon$ |
+| $\leq$ | $x \leq c - \varepsilon$ |
+| $>$ | $x \geq c - \varepsilon$ |
+| $\geq$ | $x \geq c + \varepsilon$ |
+
+$\varepsilon$ is $0.001$ **in the unit the model file states the threshold in**: 0.001 gal/min for a flow in a gal/min model, 0.001 L/s in an L/s model, 0.001 psi or 0.001 m for a pressure. It is divided by the same factor as the threshold (data model spec §3) before it is compared with internal values. A valve's `SETTING` takes the tolerance of its own quantity, a pressure or a flow by the valve's type. An attribute that is not converted takes $0.001$ as it stands. The system's total `DEMAND` is a flow like any other. As in EPANET, $<$ and $>$ hold at the threshold itself, while $\leq$ and $\geq$ do not.
+
+A tolerance fixed in internal units would not do: 0.001 m³/s is almost 16 gal/min, enough to fire a low-flow cut-off at more than twice its threshold.
+
+> **DEVIATION from EPANET:** `FILLTIME` and `DRAINTIME` are compared in hours, the unit the file states them in, so their tolerance is 0.001 h (3.6 s). EPANET converts the threshold to seconds first, and its tolerance is 0.001 s.
+
+`TIME` and `CLOCKTIME` have no tolerance. The inequalities compare the time at which the rules are being checked. Equality cannot: the rules are checked only at sub-step boundaries, and a time between two of them would never be equal to either. So $=$ holds at a check when the clock read the threshold at some instant after the previous check, up to and including this one, and $\neq$ holds when it did not. With $t'$ and $t$ the times of the previous check and this one, the instants are those of the half-open interval $(t',\, t]$. The first sub-step of a hydraulic period has the start of that period as its $t'$, so the intervals leave no gap and no instant falls in two of them. A clock time recurs every day, so an interval across midnight is no different from any other, and one a day long contains every clock time. The run's opening instant belongs to no interval: `TIME = 0` never holds, and a `CLOCKTIME` equal to the starting clock time first holds a day later.
+
+The action still takes effect at the end of the sub-step that contains the threshold, like that of any other rule, so a rule for 2:35 with a 6-minute rule step acts at 2:36.
+
+*Source: `rules.c` `checkvalue`, `checktime`.*
+
 **Logical combination**: consecutive premises within a rule are joined by `AND` or `OR`, evaluated **left to right with a single accumulated boolean** — `acc = acc AND next` or `acc = acc OR next` — exactly as EPANET evaluates them. There is no operator precedence: "A OR B AND C" is (A OR B) AND C.
 
 > **CORRESPONDENCE:** this engine once applied true precedence here, on the
@@ -113,7 +136,7 @@ where $Q_{\text{net}}$ is the net inflow (positive = filling, m³/s) and $V$, $V
 
 #### 4.2.3 Action Application and Conflict Resolution
 
-A rule whose premise is satisfied contributes its THEN actions; a rule whose premise is not satisfied contributes its ELSE actions (if any). At each sub-step these contributions form one pending set, in which THEN and ELSE actions stand on equal terms.
+A disabled rule contributes nothing, neither its THEN nor its ELSE actions, and takes no part in what follows. Of the enabled rules, a rule whose premise is satisfied contributes its THEN actions; a rule whose premise is not satisfied contributes its ELSE actions (if any). At each sub-step these contributions form one pending set, in which THEN and ELSE actions stand on equal terms.
 
 **Conflicts are per link.** Two pending actions conflict when they name the same link, whether each assigns a status or a setting: a numeric setting also determines a link's status, and a status also determines a pump's or valve's setting, so the two cannot be applied independently. Each link takes exactly one action:
 

@@ -579,6 +579,37 @@ impl Surface {
             })
     }
 
+    /// Whether any control measure is draining: the part of the §10.1
+    /// wet-step condition that [`Self::is_wet`] does not see.
+    pub(crate) fn measures_draining(
+        &self,
+        epoch: f64,
+        fac: InfilFactors,
+        pattern: &dyn Fn(Option<usize>) -> f64,
+        dry_step: f64,
+    ) -> bool {
+        let elapsed_days = (epoch - self.start_epoch) / 86_400.0;
+        self.parcels.iter().any(|p| {
+            if p.lids.is_empty() {
+                return false;
+            }
+            let fac = InfilFactors {
+                conductivity: fac.conductivity * pattern(p.infil_pattern),
+                recovery: fac.recovery,
+            };
+            // The rate a swale without its own infiltration state borrows.
+            let native_infil = match &p.infil {
+                Some(state) if p.sub[2].area > 0.0 => {
+                    state.clone().step(dry_step, 0.0, p.sub[2].depth, fac)
+                }
+                _ => 0.0,
+            };
+            p.lids
+                .iter()
+                .any(|u| u.area > 0.0 && u.is_draining(native_infil, fac, elapsed_days, dry_step))
+        })
+    }
+
     /// The earliest gage interval boundary after `epoch` (§10.1 step
     /// truncation).
     pub fn next_gage_boundary(&self, epoch: f64) -> Option<f64> {

@@ -7,8 +7,8 @@
 
 use crate::{
     ActionValue, Curve, CurveKind, DemandModel, FlowUnits, HeadLossFormula, Link, LinkKind, Node,
-    NodeKind, PremiseAttribute, PremiseObject, Rule, SimpleControl, SimulationOptions, ValveType,
-    WallOrder,
+    NodeKind, Premise, PremiseAttribute, PremiseObject, Rule, SimpleControl, SimulationOptions,
+    ValveType, WallOrder,
 };
 
 /// Unit conversion factors: `value_internal = value_user / factor`.
@@ -333,46 +333,7 @@ pub fn apply_unit_conversion(
     // ── Rule premises: convert threshold values to internal units ────────────
     for rule in rules.iter_mut() {
         for premise in rule.premises.iter_mut() {
-            match premise.attribute {
-                PremiseAttribute::Demand | PremiseAttribute::Flow => {
-                    premise.value /= ucf.flow;
-                }
-                PremiseAttribute::Head | PremiseAttribute::Level => {
-                    premise.value /= ucf.elev;
-                }
-                PremiseAttribute::Pressure => {
-                    premise.value /= ucf.pressure;
-                }
-                PremiseAttribute::Setting => {
-                    // Setting conversion depends on whether the premise refers
-                    // to a pressure valve or a flow control valve.
-                    if let PremiseObject::Link(link_1based) = premise.object {
-                        let link_idx = link_1based.wrapping_sub(1);
-                        if let Some(link) = links.get(link_idx) {
-                            if let LinkKind::Valve(ref v) = link.kind {
-                                match v.valve_type {
-                                    ValveType::Prv | ValveType::Psv | ValveType::Pbv => {
-                                        premise.value /= ucf.pressure;
-                                    }
-                                    ValveType::Fcv => {
-                                        premise.value /= ucf.flow;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                // Power is in kW both user-side and internally (EPANET does
-                // not convert power premises). Status, time attributes, and
-                // fill/drain time need no conversion.
-                PremiseAttribute::Power
-                | PremiseAttribute::Status
-                | PremiseAttribute::FillTime
-                | PremiseAttribute::DrainTime
-                | PremiseAttribute::Time
-                | PremiseAttribute::ClockTime => {}
-            }
+            premise.value /= premise_factor(premise, links, &ucf);
         }
     }
 
@@ -395,6 +356,39 @@ pub fn apply_unit_conversion(
             options.roughness_reaction_factor =
                 options.roughness_reaction_factor / 86400.0 * ucf.elev.powi(2);
         }
+    }
+}
+
+/// User units per internal unit of the quantity a premise compares: 1 for
+/// one that is never converted.
+pub(crate) fn premise_factor(premise: &Premise, links: &[Link], ucf: &Ucf) -> f64 {
+    match premise.attribute {
+        PremiseAttribute::Demand | PremiseAttribute::Flow => ucf.flow,
+        PremiseAttribute::Head | PremiseAttribute::Level => ucf.elev,
+        PremiseAttribute::Pressure => ucf.pressure,
+        // A pressure or a flow for the valves that hold one.
+        PremiseAttribute::Setting => {
+            let PremiseObject::Link(link_1based) = premise.object else {
+                return 1.0;
+            };
+            match links.get(link_1based.wrapping_sub(1)).map(|l| &l.kind) {
+                Some(LinkKind::Valve(v)) => match v.valve_type {
+                    ValveType::Prv | ValveType::Psv | ValveType::Pbv => ucf.pressure,
+                    ValveType::Fcv => ucf.flow,
+                    _ => 1.0,
+                },
+                _ => 1.0,
+            }
+        }
+        // Power is in kW both user-side and internally (EPANET does not
+        // convert power premises). Status, time attributes, and fill/drain
+        // time need no conversion.
+        PremiseAttribute::Power
+        | PremiseAttribute::Status
+        | PremiseAttribute::FillTime
+        | PremiseAttribute::DrainTime
+        | PremiseAttribute::Time
+        | PremiseAttribute::ClockTime => 1.0,
     }
 }
 

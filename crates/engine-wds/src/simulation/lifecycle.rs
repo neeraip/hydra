@@ -453,6 +453,9 @@ impl Simulation {
             if !network.rules.is_empty() {
                 let rule_step = network.options.rule_timestep;
                 let mut elapsed = 0.0;
+                // When the rules were last checked. A threshold on the clock
+                // is met by the interval since then (§4.2.2).
+                let mut checked = t;
 
                 // First sub-step aligned to even multiples of rule_step from t=0
                 // (§4.2.1): δ = rule_step − (t mod rule_step), may be < rule_step.
@@ -484,9 +487,15 @@ impl Simulation {
 
                     // Evaluate rules at the sub-stepped time (t + elapsed).
                     let sub_t = t + elapsed;
-                    if let Some((actions, _then_fired)) =
-                        controls::eval_rules(network, &self.node_states, &self.link_states, sub_t)
-                    {
+                    let outcome = controls::eval_rules(
+                        network,
+                        &self.node_states,
+                        &self.link_states,
+                        checked,
+                        sub_t,
+                    );
+                    checked = sub_t;
+                    if let Some((actions, _then_fired)) = outcome {
                         let any_changed =
                             controls::apply_link_actions(&mut self.link_states, &actions, network);
                         if any_changed {

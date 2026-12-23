@@ -534,6 +534,7 @@ mod tests {
                 value: ActionValue::Status(LinkStatus::Open),
             }],
             else_actions: vec![],
+            enabled: true,
         });
         let errs = net.validate().unwrap_err();
         assert!(contains(&errs, |e| matches!(

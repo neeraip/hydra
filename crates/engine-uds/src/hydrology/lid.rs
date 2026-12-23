@@ -10,7 +10,11 @@ use super::infiltration::{InfilFactors, InfilState};
 use crate::model::options::InfiltrationModel;
 use crate::model::{Infiltration, LidControl, LidKind, LidUsage};
 
+/// The predecessor's minimum runoff rate (m/s): 0.001 in/hr.
+const MIN_RUNOFF: f64 = 7.055_6e-9;
+
 /// One deployed unit's state (depths m, moisture as content).
+#[derive(Clone)]
 pub struct LidUnit {
     kind: LidKind,
     /// Total deployed area (count × unit area, m²).
@@ -128,6 +132,7 @@ struct SwaleGeom {
     len: f64,
 }
 
+#[derive(Clone)]
 struct DrainParams {
     coeff: f64,
     exponent: f64,
@@ -471,7 +476,17 @@ impl LidUnit {
         surface
             + self.d_pave * self.pave_void
             + self.theta2 * self.soil_thick
-            + self.d3 * self.stor_void
+            + self.d3 * self.bed().1
+    }
+
+    /// Thickness and void fraction of the layer `d3` stands in: a green
+    /// roof's drainage mat, or else the storage layer (§3.4).
+    fn bed(&self) -> (f64, f64) {
+        if self.mat_thick > 0.0 {
+            (self.mat_thick, self.mat_void)
+        } else {
+            (self.stor_thick, self.stor_void)
+        }
     }
 
     /// Advance one hydrology step under the shared parcel forcing.
@@ -500,6 +515,42 @@ impl LidUnit {
         self.balance.infil += self.exfiltration * dt;
         self.balance.surface += self.overflow * dt;
         self.balance.drain += self.drain_flow * dt;
+    }
+
+    /// Whether water would still move through or out of the unit over a
+    /// `dry_step` with nothing arriving and nothing evaporating (§10.1).
+    ///
+    /// Asked of the present state by advancing a copy, so the answer needs
+    /// nothing a checkpoint does not carry.
+    pub(crate) fn is_draining(
+        &self,
+        native_infil: f64,
+        fac: InfilFactors,
+        elapsed_days: f64,
+        dry_step: f64,
+    ) -> bool {
+        let mut probe = self.clone();
+        probe.step(
+            &LidForcing {
+                inflow: 0.0,
+                rain: 0.0,
+                evap: 0.0,
+                native_infil,
+                fac,
+                elapsed_days,
+            },
+            dry_step,
+        );
+        [
+            probe.overflow,
+            probe.surf_infil_step,
+            probe.pave_perc_step,
+            probe.soil_perc_step,
+            probe.exfiltration,
+            probe.drain_flow,
+        ]
+        .iter()
+        .any(|q| *q >= MIN_RUNOFF)
     }
 
     /// Rooftop disconnection: a lone surface whose gutter-capacity drain
@@ -551,7 +602,7 @@ impl LidUnit {
         // Dryness is judged by the parcel's rainfall alone against the
         // 0.001 in/hr minimum-runoff rate (§3.4) — captured tributary
         // runoff's Manning tail must not hold the drain shut.
-        let wet = rain > 7.055_6e-9;
+        let wet = rain > MIN_RUNOFF;
         let mut q3 = 0.0;
         if let Some(d) = &self.drain {
             if d.delay <= 0.0 {
@@ -573,7 +624,7 @@ impl LidUnit {
                 if !self.drain_curve.is_empty() {
                     q3 *= curve_multiplier(&self.drain_curve, h_rel / self.head_unit);
                 }
-                q3 = q3.min(self.d3 * self.stor_void / dt);
+                q3 = q3.min(h_rel * self.stor_void / dt);
             }
         }
         let intake = inflow.min((h - self.d3).max(0.0) * self.stor_void / dt + q3);
@@ -697,17 +748,8 @@ impl LidUnit {
     fn step_layered(&mut self, forcing: &LidForcing, dt: f64) {
         let (inflow, evap) = (forcing.inflow, forcing.evap);
         let has_soil = self.soil_thick > 0.0;
-        let has_stor = self.stor_thick > 0.0 || self.mat_thick > 0.0;
-        let stor_thick = if self.mat_thick > 0.0 {
-            self.mat_thick
-        } else {
-            self.stor_thick
-        };
-        let stor_void = if self.mat_thick > 0.0 {
-            self.mat_void
-        } else {
-            self.stor_void
-        };
+        let (stor_thick, stor_void) = self.bed();
+        let has_stor = stor_thick > 0.0;
 
         // ── Nominal fluxes, then the cascade's clips in order ───────────
         // Surface intake: modified Green–Ampt on the soil parameters, the
@@ -831,6 +873,28 @@ impl LidUnit {
         // full pavement course, and, with everything above saturated,
         // the ponded surface (§3.4).
         let mut q3 = 0.0;
+        let bed_full = self.d3 >= stor_thick;
+        let above_full = if has_soil {
+            self.theta2 >= self.soil_por
+        } else {
+            paved && self.d_pave >= self.pave_thick
+        };
+        // §3.4: under a full layer a full bed gives out only what that layer
+        // passes, to the ground first, so it stays full.
+        if has_stor && bed_full && above_full {
+            f3 = f3.min(f2);
+        }
+        // §3.4: a drain takes the water above its outlet, and this step's
+        // percolation only once the bed is full.
+        let drainable = |outlet: f64| {
+            let above = (self.d3 - outlet).max(0.0) * stor_void / dt;
+            let supply = match (bed_full, above_full) {
+                (true, true) => f2,
+                (true, false) => above + f2,
+                (false, _) => above,
+            };
+            (supply - f3).max(0.0)
+        };
         if has_stor {
             if let Some(d) = &self.drain {
                 let mut head = self.d3;
@@ -870,15 +934,18 @@ impl LidUnit {
                     if !self.drain_curve.is_empty() {
                         q3 *= curve_multiplier(&self.drain_curve, h_rel / self.head_unit);
                     }
-                    q3 = q3.min((self.d3 * stor_void / dt + f2 - f3).max(0.0));
+                    q3 = q3.min(drainable(d.offset));
                 }
+                // §3.4: a drain that ran out has closed, and waits for its
+                // opening level again.
+                self.drain_open = q3 > 0.0;
             } else if mat_pass {
                 q3 = f2;
             } else if self.mat_thick > 0.0 {
-                // Manning flow through the drainage mat (§3.4), clipped
-                // by the standing water plus this step's percolation.
+                // Manning flow through the drainage mat (§3.4), held to the
+                // same limit as an underdrain.
                 q3 = self.mat_alpha * self.d3.powf(5.0 / 3.0) * self.width_per_area * stor_void;
-                q3 = q3.min((self.d3 * stor_void / dt + f2 - f3).max(0.0));
+                q3 = q3.min(drainable(0.0));
             }
             // §3.4: exfiltration and the drain were clipped to the whole
             // store, which evaporation draws on too. Where the three ask
@@ -2019,5 +2086,223 @@ mod tests {
             (q_stack - 1.0e-6 * (0.3 + 0.4 + 0.2)).abs() < 1e-10,
             "stacked {q_stack}"
         );
+    }
+
+    /// A bed 1 m deep, a tenth of it below a drain strong enough to empty
+    /// all of it in the step.
+    fn raised_drain(mut control: LidControl) -> LidControl {
+        control.storage.as_mut().expect("storage").k_sat = 0.0;
+        control.drain = trench_control().drain;
+        control.drain.as_mut().expect("drain").offset = 0.1;
+        control
+    }
+
+    #[test]
+    fn a_strong_drain_stops_at_its_own_height() {
+        // §3.4: the drain takes the water standing above it and no more. It
+        // used to take the bed's whole store.
+        let u = one_step(&raised_drain(trench_control()), 0.0, 0.3, 0.0, 0.0);
+        assert!(near(u.drain_flow, 0.2 * 0.5 / 1000.0), "{}", u.drain_flow);
+        assert!(near(u.d3, 0.1), "{}", u.d3);
+
+        let mut barrel = barrel_control();
+        let drain = barrel.drain.as_mut().expect("drain");
+        drain.coeff = 1.0;
+        drain.offset = 0.1;
+        let u = one_step(&barrel, 0.0, 0.3, 0.0, 0.0);
+        assert!(near(u.drain_flow, 0.2 / 1000.0), "{}", u.drain_flow);
+        assert!(near(u.d3, 0.1), "{}", u.d3);
+    }
+
+    #[test]
+    fn a_drain_takes_the_steps_delivery_only_from_a_full_bed() {
+        // §3.4: water percolating into a bed with room joins its store and
+        // drains from the next step on. Here 2 mm percolates.
+        let control = raised_drain(bioretention_control());
+        let delivered = 0.02 * 0.1 / 1000.0;
+        let u = one_step(&control, 0.22, 0.3, 0.0, 0.0);
+        assert!(near(u.soil_perc_step, delivered), "{}", u.soil_perc_step);
+        assert!(near(u.drain_flow, 1.0e-4), "{}", u.drain_flow);
+
+        let u = one_step(&control, 0.22, 1.0, 0.0, 0.0);
+        assert!(near(u.drain_flow, 4.5e-4 + delivered), "{}", u.drain_flow);
+
+        // With no soil above, a full trench passes on its whole intake.
+        let u = one_step(&raised_drain(trench_control()), 0.0, 1.0, 1.0e-5, 0.0);
+        assert!(near(u.drain_flow, 4.6e-4), "{}", u.drain_flow);
+    }
+
+    #[test]
+    fn a_full_column_drains_no_faster_than_the_layer_above_passes() {
+        // §3.4: with the bed and the soil on it both full, the drain takes
+        // what the soil passes and the bed stays full.
+        let mut cell = raised_drain(bioretention_control());
+        cell.soil.as_mut().expect("soil").k_sat = 1.0e-6;
+        let u = one_step(&cell, 0.5, 1.0, 0.0, 0.0);
+        assert!(near(u.drain_flow, 1.0e-6), "{}", u.drain_flow);
+        assert!(near(u.d3, 1.0), "{}", u.d3);
+
+        // Ground that could take more than the soil passes takes no more
+        // than that. The bed used to slip below full, and then empty.
+        cell.storage.as_mut().expect("storage").k_sat = 2.0e-6;
+        let mut u = one_step(&cell, 0.5, 1.0, 1.0e-5, 0.0);
+        for _ in 0..5 {
+            assert!(near(u.exfiltration, 1.0e-6), "{}", u.exfiltration);
+            assert_eq!(u.drain_flow, 0.0);
+            u.step(&forcing(1.0e-5), 1000.0);
+        }
+        assert!(near(u.d3, 1.0), "{}", u.d3);
+
+        // The same holds under a full pavement course laid on the bed.
+        let mut u = LidUnit::build(
+            &raised_drain(LidControl {
+                pavement: buffered_pavement_control()
+                    .pavement
+                    .map(|p| LidPavement { k_sat: 1.0e-6, ..p }),
+                kind: Some(LidKind::PermeablePavement),
+                ..trench_control()
+            }),
+            &swale_usage(),
+            None,
+            InfiltrationModel::Horton,
+            &[],
+            false,
+        )
+        .expect("build");
+        (u.d3, u.d_pave) = (1.0, 0.15);
+        u.step(&forcing(0.0), 1000.0);
+        assert!(near(u.drain_flow, 1.0e-6), "{}", u.drain_flow);
+        assert!(near(u.d3, 1.0), "{}", u.d3);
+    }
+
+    #[test]
+    fn a_drain_that_runs_out_waits_for_its_opening_level() {
+        // §3.4: the drain stops at its offset, 0.1 m, above the 0.05 m it is
+        // told to close at. It must still wait for 0.3 m to open again.
+        for h_close in [0.0, 0.05] {
+            let mut control = raised_drain(trench_control());
+            let drain = control.drain.as_mut().expect("drain");
+            (drain.h_open, drain.h_close) = (0.3, h_close);
+            let mut u = one_step(&control, 0.0, 0.5, 0.0, 0.0);
+            assert!(u.drain_flow > 0.0);
+            u.step(&forcing(0.0), 1000.0);
+            assert_eq!(u.drain_flow, 0.0);
+            for _ in 0..5 {
+                u.step(&forcing(1.0e-5), 1000.0);
+                assert_eq!(u.drain_flow, 0.0, "open again at {} m", u.d3);
+            }
+            u.step(&forcing(1.0e-4), 1000.0);
+            u.step(&forcing(0.0), 1000.0);
+            assert!(u.drain_flow > 0.0, "still shut from {} m", u.d3);
+        }
+    }
+
+    #[test]
+    fn a_drainage_mat_holds_the_steps_percolation_until_it_is_full() {
+        // §3.4: the mat drains the 1 mm it holds. The 2 mm percolating into
+        // it drains from the next step on.
+        let roof = LidControl {
+            kind: Some(LidKind::GreenRoof),
+            storage: None,
+            drain_mat: Some(crate::model::LidDrainMat {
+                thickness: 0.025,
+                void_frac: 0.5,
+                roughness: 1.0e-6,
+            }),
+            ..bioretention_control()
+        };
+        let u = one_step(&roof, 0.22, 0.002, 0.0, 0.0);
+        assert!(near(u.soil_perc_step, 2.0e-6), "{}", u.soil_perc_step);
+        assert!(near(u.drain_flow, 1.0e-6), "{}", u.drain_flow);
+
+        let u = one_step(&roof, 0.22, 0.025, 0.0, 0.0);
+        assert!(near(u.drain_flow, 1.25e-5 + 2.0e-6), "{}", u.drain_flow);
+    }
+
+    /// Whether `control`, left holding `[d1, d_pave, theta2, d3]`, drains
+    /// over a dry hour.
+    fn drains(control: &LidControl, held: [f64; 4], native_infil: f64) -> bool {
+        let mut u = LidUnit::build(
+            control,
+            &swale_usage(),
+            None,
+            InfiltrationModel::Horton,
+            &[],
+            false,
+        )
+        .expect("build");
+        [u.d1, u.d_pave, u.theta2, u.d3] = held;
+        let before = u.stored_depth();
+        let answer = u.is_draining(native_infil, InfilFactors::default(), 0.0, 3600.0);
+        assert_eq!(u.stored_depth(), before, "asking moved water");
+        answer
+    }
+
+    #[test]
+    fn a_measure_drains_while_any_one_flux_moves() {
+        // §10.1: each unit here is left with one flux able to move, so
+        // each stands for its own part of the condition.
+        let sealed = |mut c: LidControl| {
+            c.storage.as_mut().expect("storage").k_sat = 0.0;
+            c.drain = None;
+            c
+        };
+        let roof = roof_control(0.0, None);
+        assert!(drains(&roof, [0.16, 0.0, 0.0, 0.0], 0.0), "overflow");
+        assert!(!drains(&roof, [0.15, 0.0, 0.0, 0.0], 0.0));
+
+        let mut swale = swale_control();
+        swale.surface.as_mut().expect("surface").slope = 0.0;
+        assert!(
+            drains(&swale, [0.01, 0.0, 0.0, 0.0], 1.0e-6),
+            "infiltration"
+        );
+        assert!(!drains(&swale, [0.01, 0.0, 0.0, 0.0], 0.0));
+
+        let pavement = sealed(buffered_pavement_control());
+        assert!(
+            drains(&pavement, [0.0, 0.01, 0.0, 0.0], 0.0),
+            "pavement percolation"
+        );
+        assert!(!drains(&pavement, [0.0, 0.0, 0.0, 0.01], 0.0));
+
+        let trench = trench_control();
+        assert!(
+            drains(
+                &LidControl {
+                    drain: None,
+                    ..trench
+                },
+                [0.0, 0.0, 0.0, 0.01],
+                0.0
+            ),
+            "exfiltration"
+        );
+
+        let barrel = barrel_control();
+        assert!(drains(&barrel, [0.0, 0.0, 0.0, 0.5], 0.0), "drain flow");
+        assert!(!drains(&barrel, [0.0; 4], 0.0));
+
+        // Taken in by a course whose full bed lets nothing on.
+        assert!(drains(&pavement, [0.01, 0.0, 0.0, 0.02], 0.0), "intake");
+        assert!(!drains(&pavement, [0.0, 0.0, 0.0, 0.02], 0.0));
+
+        // Soil above field capacity percolates. Soil at or below it is moist
+        // for good, and holds the clock to nothing.
+        let cell = sealed(bioretention_control());
+        assert!(drains(&cell, [0.0, 0.0, 0.3, 0.0], 0.0), "soil percolation");
+        assert!(!drains(&cell, [0.0, 0.0, 0.2, 0.0], 0.0));
+    }
+
+    #[test]
+    fn a_flux_below_the_minimum_runoff_rate_is_not_draining() {
+        // §10.1: 0.001 in/hr is the line, from either side.
+        let mut trench = trench_control();
+        trench.drain = None;
+        let held = [0.0, 0.0, 0.0, 0.5];
+        trench.storage.as_mut().expect("storage").k_sat = 7.0e-9;
+        assert!(!drains(&trench, held, 0.0));
+        trench.storage.as_mut().expect("storage").k_sat = 7.1e-9;
+        assert!(drains(&trench, held, 0.0));
     }
 }

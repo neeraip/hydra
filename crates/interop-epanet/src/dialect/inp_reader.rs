@@ -1142,9 +1142,9 @@ fn apply_reactions(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Resul
 }
 
 // ── Per-element reaction coefficients (post-processing) ───────────────────────
-// Format:  BULK  <pipe_id>  <value>
-//          WALL  <pipe_id>  <value>
-//          TANK  <tank_id>  <value>
+// Format:  BULK  <pipe_id>  [<last_pipe_id>]  <value>
+//          WALL  <pipe_id>  [<last_pipe_id>]  <value>
+//          TANK  <tank_id>  [<last_tank_id>]  <value>
 
 fn apply_per_element_reactions(
     lines: &[SecLine<'_>],
@@ -1155,36 +1155,42 @@ fn apply_per_element_reactions(
 ) -> Result<(), ReadError> {
     for_each_line(lines, "REACTIONS", |line| {
         let fields = quoted_fields(line);
-        if fields.len() < 3 {
+        let [key, first, rest @ .., last] = fields.as_slice() else {
             return Ok(());
-        }
-        let key = fields[0].to_ascii_uppercase();
-        match key.as_str() {
-            "BULK" => {
-                if let Some(idx) = lookup(link_map, fields[1]) {
-                    let val = parse_f64(fields[2], "REACTIONS.Bulk")?;
-                    if let LinkKind::Pipe(ref mut p) = links[idx].kind {
-                        p.bulk_coeff = Some(val);
-                    }
+        };
+        let key = key.to_ascii_uppercase();
+        let (field, map) = match key.as_str() {
+            "BULK" => ("REACTIONS.Bulk", link_map),
+            "WALL" => ("REACTIONS.Wall", link_map),
+            "TANK" => ("REACTIONS.Tank", node_map),
+            _ => return Ok(()),
+        };
+        let mut set = |idx: usize, val: f64| {
+            if key == "TANK" {
+                if let NodeKind::Tank(ref mut t) = nodes[idx].kind {
+                    t.bulk_coeff = val;
+                }
+            } else if let LinkKind::Pipe(ref mut p) = links[idx].kind {
+                if key == "BULK" {
+                    p.bulk_coeff = Some(val);
+                } else {
+                    p.wall_coeff = Some(val);
                 }
             }
-            "WALL" => {
-                if let Some(idx) = lookup(link_map, fields[1]) {
-                    let val = parse_f64(fields[2], "REACTIONS.Wall")?;
-                    if let LinkKind::Pipe(ref mut p) = links[idx].kind {
-                        p.wall_coeff = Some(val);
-                    }
-                }
+        };
+
+        let Some(end) = rest.first() else {
+            if let Some(idx) = lookup(map, first) {
+                set(idx, parse_f64(last, field)?);
             }
-            "TANK" => {
-                if let Some(idx) = lookup(node_map, fields[1]) {
-                    let val = parse_f64(fields[2], "REACTIONS.Tank")?;
-                    if let NodeKind::Tank(ref mut t) = nodes[idx].kind {
-                        t.bulk_coeff = val;
-                    }
-                }
+            return Ok(());
+        };
+        let val = parse_f64(last, field)?;
+        let within = id_range(first, end);
+        for (id, &idx) in map {
+            if within(id) {
+                set(idx, val);
             }
-            _ => {}
         }
         Ok(())
     })
@@ -2029,7 +2035,21 @@ fn is_gpv(link: &Link) -> bool {
     matches!(&link.kind, LinkKind::Valve(v) if v.valve_type == ValveType::Gpv)
 }
 
-/// The positive whole number an ID begins with, for `[STATUS]` ranges.
+/// Whether an ID lies in the range `first` to `end`, as `[STATUS]` and
+/// `[REACTIONS]` read one (spec §4.3): by the whole numbers the IDs begin
+/// with when both ends have one, otherwise in character order.
+fn id_range<'a>(first: &'a str, end: &'a str) -> impl Fn(&str) -> bool + 'a {
+    let numbers = leading_number(first).zip(leading_number(end));
+    move |id| {
+        let id = id.trim_matches('"');
+        match numbers {
+            Some((lo, hi)) => leading_number(id).is_some_and(|n| lo <= n && n <= hi),
+            None => first <= id && id <= end,
+        }
+    }
+}
+
+/// The positive whole number an ID begins with, for [`id_range`].
 fn leading_number(id: &str) -> Option<u64> {
     let digits = id.strip_prefix('+').unwrap_or(id);
     let end = digits
@@ -2071,17 +2091,12 @@ fn apply_status(
             return Ok(());
         };
 
-        let numbers = leading_number(first).zip(leading_number(end));
+        let within = id_range(first, end);
         for link in links.iter_mut() {
             if matches!(&link.kind, LinkKind::Pipe(p) if p.check_valve) {
                 continue;
             }
-            let id = link.base.id.trim_matches('"');
-            let within = match numbers {
-                Some((lo, hi)) => leading_number(id).is_some_and(|n| lo <= n && n <= hi),
-                None => *first <= id && id <= *end,
-            };
-            if within {
+            if within(&link.base.id) {
                 set_initial_status(link, value);
             }
         }
@@ -2289,6 +2304,7 @@ fn parse_rules(
         premises: Vec::new(),
         then_actions: Vec::new(),
         else_actions: Vec::new(),
+        enabled: true,
     };
     let mut rules = Vec::new();
     let mut rule = new_rule();
@@ -2363,10 +2379,10 @@ fn parse_rules(
                 None => 0.0,
             };
         } else if is_word(word, "DISABLED") {
-            // Read but not acted on; see the DEVIATION note in spec §4.3.
             if !matches!(phase, P::Then | P::Else | P::Priority) {
                 return misplaced("it must follow an action or a priority");
             }
+            rule.enabled = false;
         } else {
             return Err(invalid(
                 "RULES",

@@ -94,3 +94,33 @@ PRIORITY 1",
         "pump must never cycle off, online {online} h of 6"
     );
 }
+
+/// §4.2.2: a rule for a time the rule steps straddle acts at the end of the
+/// step that contains it, and only then.
+#[test]
+fn a_rule_for_an_exact_time_acts_between_rule_steps() {
+    // Off at 1:06, in the first rule step of an hour; on again at 3:42.
+    let sim = run_with_rules(
+        "RULE OFF
+IF SYSTEM CLOCKTIME = 1:03 AM
+THEN PUMP PU1 STATUS = CLOSED
+RULE ON
+IF SYSTEM TIME = 3:38
+THEN PUMP PU1 STATUS = OPEN",
+    );
+    let online = hours_online(&sim);
+    assert!((online - 3.4).abs() < 1e-9, "online {online} h");
+
+    // HOLD wins the 2:36 check and no other, so OFF acts at 2:48.
+    let sim = run_with_rules(
+        "RULE HOLD
+IF SYSTEM TIME = 2:35
+THEN PUMP PU1 STATUS = OPEN
+PRIORITY 5
+RULE OFF
+IF SYSTEM TIME >= 2:45
+THEN PUMP PU1 STATUS = CLOSED",
+    );
+    let online = hours_online(&sim);
+    assert!((online - 2.8).abs() < 1e-9, "online {online} h");
+}
