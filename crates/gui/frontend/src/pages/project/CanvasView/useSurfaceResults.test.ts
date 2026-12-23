@@ -29,8 +29,42 @@ import type {
 import {
   answerFor,
   shownSurface,
+  surfaceRecordAt,
   surfaceVariableList,
 } from "./useSurfaceResults";
+
+/**
+ * Which surface record a period of the timeline shows. A resumed run's
+ * network results hold every period and its surface only those after the
+ * resume, so the two do not share an index.
+ */
+describe("surfaceRecordAt", () => {
+  const recordAt = (periods: number, leadingPeriods: number, period: number) =>
+    surfaceRecordAt({ periods, leadingPeriods }, period);
+
+  it("is the period itself on a run that was never resumed", () => {
+    expect([0, 1, 2, 3].map((p) => recordAt(4, 0, p))).toEqual([0, 1, 2, 3]);
+  });
+
+  it("holds the last record past the end of an interrupted surface", () => {
+    expect(recordAt(4, 0, 9)).toBe(3);
+    expect(recordAt(4, 6, 12)).toBe(3);
+  });
+
+  it("counts from the first period a resumed run wrote", () => {
+    expect([6, 7, 9].map((p) => recordAt(4, 6, p))).toEqual([0, 1, 3]);
+  });
+
+  it("has no record before the resume", () => {
+    expect(recordAt(4, 6, 0)).toBeNull();
+    expect(recordAt(4, 6, 5)).toBeNull();
+  });
+
+  it("has no record in a surface that holds none", () => {
+    expect(recordAt(0, 0, 0)).toBeNull();
+    expect(recordAt(0, 0, 9)).toBeNull();
+  });
+});
 
 const variable = (id: string): GenericVariable => ({
   id,
@@ -73,6 +107,7 @@ const meta = (nCells: number, nVertices = 3 * nCells): SurfaceMeta => ({
   periods: 4,
   reportStepS: 300,
   firstReportTS: 300,
+  leadingPeriods: 0,
   // The catalog and an instant's columns are one list in one order,
   // so a fixture that names fewer than it carries would address the
   // wrong column (hydra-common §6.4).
