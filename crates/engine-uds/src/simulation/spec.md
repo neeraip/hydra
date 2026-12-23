@@ -158,6 +158,27 @@ hour and ended at five past lasts 240 seconds.
 > RoutingDuration` in `swmm5.c:473`.*
 
 
+A control measure is **draining** when, over one dry step with nothing
+arriving and nothing evaporating, any flux within it or out of it would
+reach the minimum-runoff rate of 0.001 in/hr ($7.0556\times10^{-9}$ m/s):
+surface outflow, intake, pavement or soil percolation, exfiltration, or
+drain flow. It is judged from the measure's present state, so a run resumed
+from a checkpoint steps as an unbroken one does, a drain that will open
+within the coming dry step counts already, and a measure holding water that
+no longer moves does not hold the clock to its wet step.
+
+> **CORRESPONDENCE:** the predecessor asks the same question of the step
+> just taken, its inflow and its total evaporation included, and calls a
+> measure with initial saturation draining at the start. Evaporation is left
+> out here: it is a rate held constant over the step and is limited to the
+> water present, so a longer step loses little by it, where counting it
+> would hold the whole surface to the wet step for as long as any measure's
+> soil stayed moist. The two engines step alike while water moves through a
+> measure and differ only after it has stopped.
+>
+> *Source: `lidproc.c:432–441` (`HasWetLids`), `lid.c:1277`, and
+> `runoff.c:322`.*
+
 Every calendar quantity a forcing reads from these clocks, the hour of the
 day behind an interpolated daily temperature (§3.1) and the day of the year
 behind the sweeping season (§8.2) among them, is taken as §9.1 takes a
