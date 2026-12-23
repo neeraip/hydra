@@ -578,6 +578,7 @@ pub(crate) fn scan_archive_file(path: &std::path::Path) -> Result<ArchiveScan, S
         !is_archive_junk(file_name) && extensions.contains(&ext)
     };
     let walked = walk_archive(path, &mut |p| wanted(p))?;
+    let paths: Vec<String> = walked.iter().map(|(p, _)| p.clone()).collect();
 
     let mut models = Vec::new();
     let mut others = Vec::new();
@@ -603,11 +604,9 @@ pub(crate) fn scan_archive_file(path: &std::path::Path) -> Result<ArchiveScan, S
             }),
         }
     }
-    // A referenced auxiliary file counts as carried when the archive holds
-    // an entry with the same trailing file name — the create step copies
-    // it into the project by exactly this match.
-    // Resolved the same way the create step resolves it: against the
-    // model's own directory, never by bare name across the archive.
+    // A referenced auxiliary file counts as carried when the create step
+    // will find it, so it is resolved the way that step does, over every
+    // path in the archive.
     for model in &mut models {
         let model_dir = entry_dir(&model.path);
         let run_files: Vec<String> = model
@@ -618,7 +617,7 @@ pub(crate) fn scan_archive_file(path: &std::path::Path) -> Result<ArchiveScan, S
             .collect();
         for sidecar in &mut model.sidecars {
             let want = AuxWant::new("", &model_dir, &sidecar.file, &run_files);
-            sidecar.carried = sidecar.supported && others.iter().any(|entry| want.matches(entry));
+            sidecar.carried = sidecar.supported && want.resolve(&paths).is_some();
         }
     }
     Ok(ArchiveScan {
@@ -1315,6 +1314,12 @@ C1  CIRCULAR  1.0  0  0  0
             ("models/drainage.inp", UDS_INP.as_bytes()),
             ("data/rain.dat", b"sta1 2020 1 1 0 0 4.0\n"),
         ]);
+        // The review step's answer, which must be what creating then does.
+        let promised = |archive: &std::path::Path| {
+            let scan = scan_archive_file(archive).expect("scan");
+            scan.models[0].sidecars[0].carried
+        };
+        assert!(promised(unique.path()), "data/rain.dat will be carried");
         let app_data = tempfile::tempdir().expect("app data");
         create_projects_from_archive_at(
             app_data.path(),
@@ -1341,6 +1346,7 @@ C1  CIRCULAR  1.0  0  0  0
             ("a/rain.dat", b"sta1 2020 1 1 0 0 1.0\n"),
             ("b/rain.dat", b"sta1 2020 1 1 0 0 9.0\n"),
         ]);
+        assert!(!promised(ambiguous.path()), "neither will be carried");
         let app2 = tempfile::tempdir().expect("app data");
         create_projects_from_archive_at(
             app2.path(),
