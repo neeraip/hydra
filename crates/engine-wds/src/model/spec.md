@@ -355,7 +355,7 @@ already open" — every multi-action rule then requires its own outcome
 before it can fire, and a scheduled pump can deadlock closed for an
 entire simulation.
 
-**Conflict resolution**: when two rules fire at the same rule time step and their THEN/ELSE actions assign different values to the same link attribute, the rule with the **numerically higher priority value** wins.
+**Conflict resolution**: when two or more of the THEN and ELSE actions due at a rule time step name the same link, the one from the rule with the **numerically higher priority value** wins, whether each assigns a status or a setting. Ties are settled in [simulation spec](../simulation/spec.md) §4.2.3.
 
 ### 2.9 Graph Topology Constraints
 

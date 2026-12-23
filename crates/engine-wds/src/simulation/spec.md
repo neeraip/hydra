@@ -56,11 +56,11 @@ $\delta t_r$ is a user-settable parameter (`rule_timestep`; default: $\Delta t_h
 
 1. Advance the clock by the next sub-step interval $\delta$; update tank levels by $\delta$ (§5.3).
 2. Evaluate all rules against the **most recent hydraulic solution** (the one computed at the start of this hydraulic period).
-3. For every rule whose premise is satisfied and whose action differs from the current link state: add the action to the pending action set. Mark all conflicting actions by priority.
-4. If any actions were collected: apply them (highest-priority wins; all non-conflicting actions are applied together), then **terminate** the rule sub-step loop.
+3. Collect the THEN actions of every rule whose premise is satisfied and the ELSE actions of every rule whose premise is not, and resolve them to at most one winning action per link (§4.2.3).
+4. Drop every winning action that changes nothing (§4.2.3). If any remain: apply them together, then **terminate** the rule sub-step loop.
 5. Otherwise: continue to the next sub-step.
 
-The rule sub-step loop runs until either a rule fires or the full $\Delta t_h$ is consumed.
+The rule sub-step loop runs until either a winning action, THEN or ELSE, changes a link or the full $\Delta t_h$ is consumed. Below, a rule "fires" when one of its actions does so.
 
 **How rule firing interacts with hydraulic solving**: when the loop terminates due to a rule firing after $\delta$ seconds, the hydraulic period is **shortened** to $\delta$ seconds. Tank levels have already been advanced by $\delta$; the rule actions are in force from $t + \delta$, and held at no instant before it, so the §5.3 corrector that closes the shortened period evaluates it without them. The outer time stepper then begins the next hydraulic period — a fresh hydraulic solve at time $t + \delta$ with the new settings applied. There is no nested re-solve within the remainder of the original period; the step simply ends at the firing point.
 
@@ -113,9 +113,21 @@ where $Q_{\text{net}}$ is the net inflow (positive = filling, m³/s) and $V$, $V
 
 #### 4.2.3 Action Application and Conflict Resolution
 
-When a rule fires, its THEN actions are applied; when it does not fire (any premise false), its ELSE actions are applied (if any).
+A rule whose premise is satisfied contributes its THEN actions; a rule whose premise is not satisfied contributes its ELSE actions (if any). At each sub-step these contributions form one pending set, in which THEN and ELSE actions stand on equal terms.
 
-If two or more rules fire at the same sub-step and assign conflicting values to the same `(link, attribute)` pair, the rule with the **numerically highest priority value** wins. All non-conflicting actions are applied regardless.
+**Conflicts are per link.** Two pending actions conflict when they name the same link, whether each assigns a status or a setting: a numeric setting also determines a link's status, and a status also determines a pump's or valve's setting, so the two cannot be applied independently. Each link takes exactly one action:
+
+1. The action from the rule with the **numerically highest priority value** wins. A rule that states no priority has priority 0.
+2. Between equal priorities, the action listed **first** wins: rules in input order, then actions in the order written within the rule.
+
+Actions on different links never conflict, and all of them stand.
+
+**Winners that change nothing are dropped after conflicts are resolved, never before.** A high-priority action that agrees with the link's current state therefore still holds the link against a lower-priority one. A winning action changes nothing when:
+
+- it assigns a status equal to the link's current status; or
+- it assigns a setting equal to the link's current setting and, for a pipe, whose setting only means closed (zero) or open (non-zero), that status is also the current one.
+
+*Source: `rules.c` `updateactionlist`, `onactionlist`, `takeactions` — one list entry per link, replaced only by a strictly higher priority, and compared with the link's state only once the list is complete.*
 
 Actions take effect immediately and persist until changed by a subsequent control event.
 
