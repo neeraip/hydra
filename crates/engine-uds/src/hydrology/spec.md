@@ -376,8 +376,9 @@ together, by one factor, where the three sum to more than the storage
 layer's store plus delivery, percolation re-capped by storage freeboard plus
 outflow, intake last by soil voids plus soil outflow — and the
 saturated-saturated case collapses to the equal-flux rule: with storage full
-and the layer resting on it full too, the drain takes what that layer passes
-less exfiltration, and none of the store. This ordering is
+and the layer resting on it full too, exfiltration takes no more than that
+layer passes, the drain takes what remains of it, and neither draws on the
+store. This ordering is
 part of the model: it is what stops a saturated cell draining faster than
 its media pass water.
 

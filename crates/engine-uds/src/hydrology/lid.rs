@@ -873,15 +873,19 @@ impl LidUnit {
         // full pavement course, and, with everything above saturated,
         // the ponded surface (§3.4).
         let mut q3 = 0.0;
-        // §3.4: a drain takes the water above its outlet, and this step's
-        // percolation only once the bed is full. Under a full layer it takes
-        // that percolation alone, so the bed stays full.
         let bed_full = self.d3 >= stor_thick;
         let above_full = if has_soil {
             self.theta2 >= self.soil_por
         } else {
             paved && self.d_pave >= self.pave_thick
         };
+        // §3.4: under a full layer a full bed gives out only what that layer
+        // passes, to the ground first, so it stays full.
+        if has_stor && bed_full && above_full {
+            f3 = f3.min(f2);
+        }
+        // §3.4: a drain takes the water above its outlet, and this step's
+        // percolation only once the bed is full.
         let drainable = |outlet: f64| {
             let above = (self.d3 - outlet).max(0.0) * stor_void / dt;
             let supply = match (bed_full, above_full) {
@@ -2136,6 +2140,17 @@ mod tests {
         cell.soil.as_mut().expect("soil").k_sat = 1.0e-6;
         let u = one_step(&cell, 0.5, 1.0, 0.0, 0.0);
         assert!(near(u.drain_flow, 1.0e-6), "{}", u.drain_flow);
+        assert!(near(u.d3, 1.0), "{}", u.d3);
+
+        // Ground that could take more than the soil passes takes no more
+        // than that. The bed used to slip below full, and then empty.
+        cell.storage.as_mut().expect("storage").k_sat = 2.0e-6;
+        let mut u = one_step(&cell, 0.5, 1.0, 1.0e-5, 0.0);
+        for _ in 0..5 {
+            assert!(near(u.exfiltration, 1.0e-6), "{}", u.exfiltration);
+            assert_eq!(u.drain_flow, 0.0);
+            u.step(&forcing(1.0e-5), 1000.0);
+        }
         assert!(near(u.d3, 1.0), "{}", u.d3);
 
         // The same holds under a full pavement course laid on the bed.
