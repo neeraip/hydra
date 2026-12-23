@@ -93,6 +93,27 @@ where $Q_{\text{net}}$ is the net inflow (positive = filling, m³/s) and $V$, $V
 
 **Units**: premise threshold values are stored in the internal unit system (see data model spec §3), with two exceptions kept in their on-disk units: `TIME`/`CLOCKTIME` thresholds are seconds, and `FILLTIME`/`DRAINTIME` thresholds are **hours** — they are stored exactly as written in the input (which keeps input round-trips lossless), and the evaluator produces an hours-valued left-hand side as defined above so the comparison is hours-to-hours. All other thresholds are converted to internal units at load time so that premise evaluation operates with no per-evaluation conversion.
 
+**Comparison**: every premise other than one on `TIME` or `CLOCKTIME` is compared with a tolerance $\varepsilon$, where $x$ is the attribute's current value and $c$ the threshold:
+
+| Operator | Holds when |
+|---|---|
+| $=$ | $\lvert x - c \rvert \leq \varepsilon$ |
+| $\neq$ | $\lvert x - c \rvert \geq \varepsilon$ |
+| $<$ | $x \leq c + \varepsilon$ |
+| $\leq$ | $x \leq c - \varepsilon$ |
+| $>$ | $x \geq c - \varepsilon$ |
+| $\geq$ | $x \geq c + \varepsilon$ |
+
+$\varepsilon$ is $0.001$ **in the unit the model file states the threshold in**: 0.001 gal/min for a flow in a gal/min model, 0.001 L/s in an L/s model, 0.001 psi or 0.001 m for a pressure. It is divided by the same factor as the threshold (data model spec §3) before it is compared with internal values. A valve's `SETTING` takes the tolerance of its own quantity, a pressure or a flow by the valve's type. An attribute that is not converted takes $0.001$ as it stands. The system's total `DEMAND` is a flow like any other. As in EPANET, $<$ and $>$ hold at the threshold itself, while $\leq$ and $\geq$ do not.
+
+A tolerance fixed in internal units would not do: 0.001 m³/s is almost 16 gal/min, enough to fire a low-flow cut-off at more than twice its threshold.
+
+> **DEVIATION from EPANET:** `FILLTIME` and `DRAINTIME` are compared in hours, the unit the file states them in, so their tolerance is 0.001 h (3.6 s). EPANET converts the threshold to seconds first, and its tolerance is 0.001 s.
+
+`TIME` and `CLOCKTIME` are compared exactly.
+
+*Source: `rules.c` `checkvalue`.*
+
 **Logical combination**: consecutive premises within a rule are joined by `AND` or `OR`, evaluated **left to right with a single accumulated boolean** — `acc = acc AND next` or `acc = acc OR next` — exactly as EPANET evaluates them. There is no operator precedence: "A OR B AND C" is (A OR B) AND C.
 
 > **CORRESPONDENCE:** this engine once applied true precedence here, on the
