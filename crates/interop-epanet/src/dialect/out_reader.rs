@@ -561,7 +561,7 @@ pub fn check_results_match_model(
     meta: &OutMetadata,
     network: &crate::engine_api::Network,
 ) -> Result<(), String> {
-    use crate::engine_api::{LinkKind, NodeKind};
+    use crate::engine_api::{LinkKind, NodeKind, ValveType};
     use std::io::{Read, Seek, SeekFrom};
 
     let (nn, nl) = (meta.n_nodes, meta.n_links);
@@ -613,6 +613,13 @@ pub fn check_results_match_model(
         return Err(format!("the results do not match the model: {difference}"));
     }
 
+    // Older releases stored a PCV as a pipe, so that code may mean either.
+    let pcv_ids: std::collections::HashSet<String> = network
+        .links
+        .iter()
+        .filter(|l| matches!(&l.kind, LinkKind::Valve(v) if v.valve_type == ValveType::Pcv))
+        .map(|l| stored_id(l.base.id.as_bytes()))
+        .collect();
     let described = |kind: &str, from: &str, to: &str| format!("{kind} from '{from}' to '{to}'");
     let model_links = network
         .links
@@ -639,10 +646,11 @@ pub fn check_results_match_model(
                 .and_then(|i| node_ids.get(i.checked_sub(1)?))
                 .ok_or_else(|| format!("link '{id}' ends at node {index}, which does not exist"))
         };
-        file_links.push((
-            id.clone(),
-            described(kind_of_code(code(2, j)), end(0)?, end(1)?),
-        ));
+        let kind = match code(2, j) {
+            1 if pcv_ids.contains(id) => "valve",
+            other => kind_of_code(other),
+        };
+        file_links.push((id.clone(), described(kind, end(0)?, end(1)?)));
     }
     match first_difference("link", model_links, file_links) {
         Some(difference) => Err(format!("the results do not match the model: {difference}")),

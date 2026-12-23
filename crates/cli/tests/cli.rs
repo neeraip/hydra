@@ -763,6 +763,22 @@ fn results_that_belong_to_the_model_are_never_refused() {
     assert_eq!(report_against(&long, |_| {}, &long), None);
 }
 
+/// Releases before 2.0.0 stored a PCV with a pipe's code. The same code on
+/// any other valve is still a pipe.
+#[test]
+fn an_older_files_pcv_is_not_mistaken_for_a_pipe() {
+    // Past the names of 5 nodes and 4 links and both columns of link ends;
+    // the valve is the last link.
+    let as_pipe = |out: &mut Vec<u8>| {
+        let at = 884 + 32 * 9 + 4 * (2 * 4 + 3);
+        assert!(out[at] > 2, "not a valve");
+        out[at..at + 4].copy_from_slice(&1_i32.to_le_bytes());
+    };
+    let pcv = edited("200 TCV 1", "200 PCV 50 5 C1\n[CURVES]\nC1 0 0\nC1 100 1");
+    assert_eq!(report_against(&pcv, as_pipe, &pcv), None);
+    assert!(report_against(MATCH_MODEL, as_pipe, MATCH_MODEL).is_some());
+}
+
 /// A name in an older text encoding. EPANET stores its bytes as they are,
 /// and reading the model turns each into a replacement character three
 /// bytes long, which no longer fits the field.

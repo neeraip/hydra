@@ -821,6 +821,10 @@ Identifiers are compared as the file stores them: the first 31 bytes, up to
 the first zero byte, read as text the way a model's own identifiers are. Two
 elements whose stored identifiers coincide are compared as a pair.
 
+Files from releases before 2.0.0 store a positional control valve with the
+pipe code (1). A link the model has as such a valve therefore matches that
+code as well as its own.
+
 Nothing else is evidence. A model edited after its run without adding,
 removing, renaming or reconnecting an element (a changed diameter or demand)
 cannot be told from the one that was run, and is not refused.
