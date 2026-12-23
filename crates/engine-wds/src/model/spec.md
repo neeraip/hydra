@@ -340,7 +340,7 @@ with a single accumulated boolean and no operator precedence — the
 predecessor's evaluation, which is what a rule written for it means (see
 [simulation spec](../simulation/spec.md) §4.2.2).
 
-**Action**: `(link_index, attribute, value)` where `attribute` is `STATUS` or `SETTING`.
+**Action**: `(link_index, attribute, value)` where `attribute` is `STATUS` or `SETTING`. A `STATUS` action may be `OPEN`, `CLOSED` or `ACTIVE`. `ACTIVE` leaves the link as it is, but it still counts as that link's action when conflicts are resolved ([simulation spec](../simulation/spec.md) §4.2.3).
 
 **Continuation lines belong to the clause they continue.** A rule is read
 in phases: lines after `IF` are premises, lines after `THEN` are then
@@ -572,7 +572,7 @@ The INP format is the plain-text network description format used by EPANET. Supp
 
 **Supported version:** EPANET **2.x**. The format is specified against **EPANET 2.3**, whose complete section and keyword set is supported; 2.3 is the newest dialect understood, not a requirement the input must meet. Everything 2.3 added over earlier releases is optional — the `[LEAKAGE]` section (§2.6.2) and the `DISABLED` suffix on a control line — so an older 2.x file that uses none of them loads unchanged and runs.
 
-A construct the parse does not recognise is **skipped, never rejected**: unknown sections and unknown `[OPTIONS]` keywords are ignored (see the deviation notes at the end of this section), and a legacy section superseded by a later column — `[ROUGHNESS]`, whose values moved into the `[PIPES]` roughness column — is accepted as a no-op. Rejection is reserved for input that is not an EPANET model at all (§4.1.1), never for input that is merely older.
+An unknown section or an unknown `[OPTIONS]` keyword is **skipped, never rejected** (see the deviation notes at the end of this section), and a legacy section superseded by a later column — `[ROUGHNESS]`, whose values moved into the `[PIPES]` roughness column — is accepted as a no-op. A file is never rejected for being older. It is rejected when it is not an EPANET model at all (§4.1.1), or when a line in a section that is read cannot be understood (malformed data lines, below).
 
 **Supported sections:** all sections defined in the EPANET 2.3 input format — `[TITLE]`, `[JUNCTIONS]`, `[RESERVOIRS]`, `[TANKS]`, `[PIPES]`, `[PUMPS]`, `[VALVES]`, `[TAGS]`, `[DEMANDS]`, `[STATUS]`, `[PATTERNS]`, `[CURVES]`, `[CONTROLS]`, `[RULES]`, `[ENERGY]`, `[EMITTERS]`, `[QUALITY]`, `[REACTIONS]`, `[SOURCES]`, `[LEAKAGE]`, `[MIXING]`, `[OPTIONS]`, `[TIMES]`, `[REPORT]`, `[COORDINATES]`, `[VERTICES]`, `[LABELS]`, `[BACKDROP]`, `[END]`.
 
@@ -618,6 +618,48 @@ Conventions that are not obvious from the section column layouts:
 **Malformed data lines:** a data line in a recognised section that has fewer fields than the section's required columns, or a field that fails numeric conversion or range validation, must produce a parse error identifying the section, the 1-based source line number, and the offending field or value. This applies uniformly to the object-defining sections (`[JUNCTIONS]`, `[RESERVOIRS]`, `[TANKS]`, `[PIPES]`, `[PUMPS]`, `[VALVES]`) and the node/link property sections (`[DEMANDS]`, `[EMITTERS]`, `[QUALITY]`, `[MIXING]`, `[SOURCES]`, `[STATUS]`, `[LEAKAGE]`). It also applies to an `IF NODE … ABOVE` or `IF NODE … BELOW` line in `[CONTROLS]` that stops before its threshold value. Display/annotation sections (`[COORDINATES]`, `[VERTICES]`, `[TAGS]`, `[REPORT]`) remain lenient: under-length lines and unknown IDs there are skipped, matching EPANET.
 
 One shape is excepted, in a tolerant read only (§4.1.2): a `[PUMPS]` line of exactly three fields, naming the pump and its two nodes and no parameters. Earlier writers produced it for a pump whose definition had not been entered, so files holding it exist and must open. It is read as a pump at speed 1 with no curve and no power, which §2.9 then reports as missing its head curve. A strict read still refuses the line, as EPANET does.
+
+**Numbers must be finite.** A field that reads as not-a-number or as an infinity is refused wherever a number is expected, with its section and line. This covers the words (`nan`, `inf`, `infinity`, with or without a sign) and a decimal too large for a double, such as `1e999`. The one exception is the count after `UNBALANCED CONTINUE`, which is read as EPANET reads it: the whole number the field begins with, or 0 when it begins with none. So `10.5` is 10, and `inf` or any other word is 0.
+
+> **DEVIATION from EPANET:** EPANET's number conversion accepts all of these, and also hexadecimal notation. An infinite duration never ends and a not-a-number poisons every result it reaches, so neither describes a model. Hexadecimal is refused as any other non-decimal text is.
+
+**Times.** One reading serves `[TIMES]`, `[CONTROLS]` and `[RULES]`. A time is one value, optionally followed by one word:
+
+| Value | Word | Meaning |
+|---|---|---|
+| a decimal number | none | hours |
+| a decimal number | begins with `SEC`, `MIN`, `HOU` or `DAY` | that unit |
+| two or three numbers joined by `:` | none | hours, minutes, seconds |
+| either | begins with `AM` or `PM` | clock time: the time must be before 13:00, 12 AM is hour 0 and 12 PM is hour 12 |
+
+Empty parts around a `:` are skipped, so `24:` is 24 hours, and a `:` alone is 0. Anything else is refused, including a fourth part, a unit word after a `:` value and a time too large for a 64-bit count of seconds. A negative time is refused, except that `[TIMES]` takes a plain negative number of hours. `[TIMES]` reads the time from the end of its line: the last field when that is a time by itself, otherwise the last two. Controls and premises read it from the fields after their keyword. A clock time in `[TIMES]` or in a control is reduced modulo one day.
+
+**Fields and quotes.** Fields are separated by white space, and text in double quotes is one field without its quotes. This holds in every section, for IDs, keywords and numbers alike, so a definition and a reference name the same object whether or not either is quoted. An ID that is empty, contains white space or begins with `[` could not be written back without its quotes, so it keeps them as part of the stored ID.
+
+**Keywords of several words.** In `[OPTIONS]`, `[TIMES]` and `[REPORT]` a keyword is matched by how it begins, ignoring case, and the value is taken from where EPANET takes it:
+
+- `[TIMES]`: `DURA`, `HYDR`, `QUAL`, `RULE` and `STAR` are known by their first word alone. `PATT` and `REPO` also need a second word beginning with `TIME` or `STAR`. The value is at the end of the line, so `Hydraulic Time Step 1:00` and `Start Clock Time 6 AM` are read. `STAT` takes its word from the last field.
+- `[REPORT]`: `PAGE`, `STATUS`, `SUMM`, `MESS` and `ENER` take their value from the last field, so `Page Size 30` is a page of 30 lines. A word other than `YES`, `NO` (or, for `STATUS`, `FULL`) leaves the setting as it was. `NODES` and `LINKS` are `NONE` or `ALL` when the last field says so, and otherwise list IDs. A field's `YES`, `NO`, `BELOW`, `ABOVE` or `PREC` is the second field and its number the third; a field named alone is reported.
+- `[OPTIONS]`: `SPEC`, `EMIT`, `DEMAND`, `MINI`, `REQ` and `PRESSURE` take a number from the third field and do not check the second, except that `DEMAND MODEL` is a choice and `PRESSURE` is an exponent only when the second field begins with `EXP`. `BACK` needs a second word beginning with `ALLOW`. Every other option takes its value from the second field.
+
+**`[STATUS]`, `[CONTROLS]` and `[RULES]` accept what EPANET 2.3 accepts and refuse the rest**, with the line number. An unreadable line is never skipped and never replaced by a default. Keywords are matched as EPANET matches them: case is ignored, and a field matches a keyword when it begins with it (`OPENED` is `OPEN`).
+
+- `[STATUS]`, two fields: a link and a value. The value begins with `OPEN` or `CLOSED`, or is a number of at least 0. An unknown link is refused, and so is a number for a `GPV`. On a pump, `OPEN` also sets the speed to 1 and `CLOSED` to 0; a number is the speed, and closes the pump when it is 0 and opens it otherwise. On any other valve a number is the setting and makes the valve active. On a pipe a number has no effect.
+- `[STATUS]`, three or more fields: the first two are the ends of a range of link IDs and the last is the value. When both ends begin with a positive whole number, the range holds every link whose ID begins with a number between them; otherwise it holds every link whose ID lies between them in character order. The ends need not exist. Check valves in the range are left alone, and so is a `GPV` when the value is a number.
+- `[CONTROLS]` takes at least 6 fields: `LINK id action AT TIME t`, `LINK id action AT CLOCKTIME t`, or `LINK id action IF NODE id ABOVE|BELOW value`, the last needing 8. A final `DISABLED` is counted among the 6 and then removed; a time control left with no time by that fires at time 0. The action begins with `OPEN` or `CLOSED`, or is a number, which may not be negative for a pump or a pipe. The first and fourth fields and the word before the node ID are not checked, so `PUMP id …` and `VALVE id …` read the same. Fields after a complete control are ignored. An unknown link or node is refused.
+- `[RULES]` clause order: `RULE id` (exactly two fields) starts a rule, and nothing may precede the first one. `IF` follows `RULE`; `AND` follows a premise or an action; `OR` follows a premise; `THEN` follows a premise; `ELSE` follows a `THEN` action; `PRIORITY number` follows an action, and without its number is priority 0; `DISABLED` follows an action or a priority, and what may come next is the same as without it. Any other word is refused.
+- `[RULES]` premise, 5 or 6 fields with the clause word: `SYSTEM` with `DEMAND`, `TIME` or `CLOCKTIME`; a node (`NODE`, `JUNC`, `RESER`, `TANK`) with `DEMAND`, `HEAD`, `GRADE`, `LEVEL` or `PRESSURE`, and for a tank or reservoir also `FILLTIME` or `DRAINTIME`; or a link (`LINK`, `PIPE`, `PUMP`, `VALVE`) with `FLOW`, `STATUS` or `SETTING`. The operator is `=`, `<>`, `<`, `>`, `<=`, `>=`, `IS`, `NOT`, `BELOW` or `ABOVE`. The value is a time for `TIME` and `CLOCKTIME`. Otherwise it is the last field: a number, or for a link a word beginning with `OPEN`, `CLOSED` or `ACTIVE`, which compares the link's status whatever attribute was named.
+- `[RULES]` action, exactly 6 fields with the clause word: `THEN LINK id STATUS = value`. Only the link ID and the value are read. The value begins with `OPEN`, `CLOSED` or `ACTIVE`, or is a number of at least 0. On a pipe, 0 closes and any other number opens. An `ACTIVE` action changes nothing itself but takes the link's one action, so it can hold the link against a lower-priority rule (§2.8.2).
+
+Tolerances kept beyond EPANET: `CLOSE` for `CLOSED`; `!=` and `EQUALS` as operators; `FILL_TIME`, `DRAIN_TIME` and `CLOCK_TIME` as attributes; `POWER` as a link attribute; a number compared with a link's `STATUS` (0 closed, 1 open, 2 active); further `THEN` and `ELSE` lines within a rule, each adding an action, which is how the writer states several actions; and an `ELSE` or a `PRIORITY` directly after a premise, which the writer emits for a rule with no `THEN` action.
+
+> **DEVIATION from EPANET:** a control or rule action that names a check valve, a numeric control or rule action on a `GPV`, and a two-field `[STATUS]` line naming a check valve are readable and are accepted. EPANET refuses them. A model reaches these states through ordinary edits to a pipe or valve, and a saved model must open again.
+
+> **DEVIATION from EPANET:** `DISABLED` in a rule is accepted in its valid position but does not switch the rule off.
+> 
+> **DEVIATION from EPANET:** a status word compared with a node's attribute, such as `TANK T1 LEVEL IS OPEN`, is refused. EPANET opens it and then compares the status of an unrelated link.
+
+In `[PUMPS]`, the fields after the two nodes are read as keyword and value pairs. A keyword begins with `POWER`, `HEAD`, `PATT` or `SPEE`; any other with a value is refused. A final field with no value after it is ignored, as EPANET ignores it. The `EMITTER EXPONENT` option must be a positive number; without a value it is ignored, as EPANET ignores it. In `[REPORT]`, a number given to `PAGESIZE`, `PRECISION`, `ABOVE` or `BELOW` must be readable.
 
 **Duplicate identifiers:** defining two nodes with the same ID (across `[JUNCTIONS]`, `[RESERVOIRS]`, and `[TANKS]`) or two links with the same ID (across `[PIPES]`, `[PUMPS]`, and `[VALVES]`) is a parse error naming the duplicated ID. This matches EPANET, which treats a duplicate ID as a hard error (error 215). A node and a link may share the same ID.
 
