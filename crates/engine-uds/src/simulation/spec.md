@@ -472,6 +472,20 @@ in an output artifact. What the predecessor's report-selection section does
 to its binary file layout is a property of that file, handled at export
 (§14); it does not shape this interface.
 
+**Results streams fail apart.** A mesh run writes two results streams, the
+network results (§14.9) and the surface results (§14.16), and neither
+depends on the other. A write failure stops neither the run nor the other
+stream: the first failure of each is held until the caller finishes the
+results, and finishing seals every stream that met no failure. A stream
+that failed is left without its epilog, so its reader refuses it as
+unfinished.
+
+Finishing reports the outcome of each stream separately, so a caller can
+tell a failure of the surface results alone, where the network results are
+complete and usable, from a failure of the network results. A caller that
+asks only whether finishing succeeded is told of either failure, the
+network's first: a surface failure is never reported as success.
+
 ### 12.3 Checkpointing
 
 A checkpoint captures the **complete** state of §2.10 such that a run
@@ -543,6 +557,12 @@ size by the surface. A resumed run's sidecar therefore begins at the
 resume instant, and says so itself: its header's first-instant field is
 the resume's first reporting instant. A reader wanting the whole run
 reads both files.
+
+The §14.9 results of the same resumed run do hold every instant, so the
+two files number their records differently: a reader pairs them by time,
+never by index, and an instant before the sidecar's first has no surface
+record. A run resumed after its last reporting instant leaves a finished
+sidecar holding no records at all.
 
 **Supplied files are not in the checkpoint, and are checked against it.**
 An interface file's contents belong to the caller, who read them and handed

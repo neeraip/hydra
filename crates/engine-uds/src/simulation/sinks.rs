@@ -10,6 +10,18 @@
 use crate::overland::marcher::Marcher;
 use crate::simulation::engine::Snapshot;
 
+/// §12.2: how each results stream ended when the run's results were
+/// finished. The streams fail apart, so an error in `surface` alone means
+/// the network results are complete and usable.
+#[derive(Debug)]
+#[must_use = "a results stream may have failed"]
+pub struct FinishedResults {
+    /// The §14.9 network results. `Ok` when none were attached.
+    pub network: std::io::Result<()>,
+    /// The §14.16 surface results. `Ok` when none were attached.
+    pub surface: std::io::Result<()>,
+}
+
 /// §14.9: a destination for reporting instants.
 pub trait SnapshotSink: Send {
     /// One reporting instant, in recording order.

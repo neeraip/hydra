@@ -1764,7 +1764,9 @@ reader of them takes no constituents); the reporting clock (start epoch seconds,
 seconds, first instant's run time seconds) as floats; then the mesh
 geometry a viewer renders without the model: each vertex's $x, y, z$,
 then each cell's three vertex indices, then each coupling point's
-cell index.
+cell index. The first instant is that of the first record in this file,
+which on a resumed run is later than the §14.9 file's (§12.3); record $i$
+holds the instant $i$ report steps after it.
 
 **Records**, one per reporting instant, fixed size:
 

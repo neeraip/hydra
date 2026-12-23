@@ -4432,24 +4432,36 @@ impl Simulation {
         self.snapshots.first().map_or(self.next_report, |s| s.t)
     }
 
-    /// Close a streamed results file, reporting the first write failure
-    /// the run met if there was one. A no-op without one attached.
+    /// §14.16: the same datum for an overland destination. Restored
+    /// instants carry no overland record (§12.3), so on a resumed run it
+    /// is the resume's first instant and not the run's.
+    pub fn first_overland_report_instant(&self) -> f64 {
+        self.next_report
+    }
+
+    /// Close the streamed results files, reporting the first write failure
+    /// the run met if there was one. A no-op without any attached. The
+    /// network results are finished even when the error is the surface's;
+    /// [`Self::finish_results_each`] tells the two apart.
     pub fn finish_results(&mut self) -> std::io::Result<()> {
-        if let Some(e) = self.out_error.take() {
-            self.out = None;
-            return Err(e);
-        }
-        if let Some(e) = self.overland_out_error.take() {
-            self.overland_out = None;
-            self.out = None;
-            return Err(e);
-        }
-        if let Some(ov) = self.overland_out.take() {
-            ov.finish()?;
-        }
-        match self.out.take() {
-            Some(out) => out.finish().map(|_| ()),
-            None => Ok(()),
+        let ended = self.finish_results_each();
+        ended.network.and(ended.surface)
+    }
+
+    /// §12.2: close every streamed results file and report how each one
+    /// ended, so a failure of the surface results alone is
+    /// distinguishable from a failure of the network results.
+    pub fn finish_results_each(&mut self) -> crate::simulation::sinks::FinishedResults {
+        let (out, overland) = (self.out.take(), self.overland_out.take());
+        crate::simulation::sinks::FinishedResults {
+            network: match self.out_error.take() {
+                Some(e) => Err(e),
+                None => out.map_or(Ok(()), |o| o.finish()),
+            },
+            surface: match self.overland_out_error.take() {
+                Some(e) => Err(e),
+                None => overland.map_or(Ok(()), |o| o.finish()),
+            },
         }
     }
 
