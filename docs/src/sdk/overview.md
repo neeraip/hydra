@@ -88,8 +88,10 @@ The complete `hydra-engine-uds` crate, namespaced. The engine is
 format-blind: the session API is `uds::simulation::engine::Simulation`,
 built from a parsed model with `from_network`, stepped or run, then queried
 by element id. Everything between SWMM text or files and that session lives
-in the `swmm` dialect module: `swmm::session::open` (or
-`open_with_climate`) opens a session straight from model text, and
+in the `swmm` dialect module: `swmm::session::open` opens a session
+straight from model text, `swmm::session::open_with_auxiliaries` opens it
+with any combination of the climate records, rain records, rainfall
+interface file and external 2D mesh the model declares, and
 `swmm::session::write_out` / `write_report` persist a finished run. The
 engine performs no file I/O: model text and any auxiliary file contents
 (climate records, hotstart bytes, routing interface files) are supplied in

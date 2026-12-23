@@ -61,6 +61,10 @@ fn extract(
 /// too slow.
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
+/// Millimetres per hour in one metre per second: the schema's unit for a
+/// seepage rate against the model's.
+const MM_PER_HOUR: f64 = 3.6e6;
+
 /// What the file calls a pattern's period.
 fn pattern_keyword(kind: hydra::uds::model::PatternKind) -> &'static str {
     use hydra::uds::model::PatternKind as K;
@@ -606,6 +610,18 @@ pub fn get_collection_detail(
     }
 }
 
+/// How much of the model's unit one unit of a curve's first column is.
+///
+/// Every curve column is served as the model holds it, bar one: a tidal
+/// curve's hour of day, which the model holds in seconds. The read, the
+/// write, the create and the change of role all ask this one function.
+pub(crate) fn curve_x_unit(kind: hydra::uds::model::CurveKind) -> f64 {
+    match kind {
+        hydra::uds::model::CurveKind::Tidal => 3600.0,
+        _ => 1.0,
+    }
+}
+
 /// Pure form of [`get_collection_detail`].
 pub fn collection_detail(net: &Network, kind: &str, id: &str) -> CollectionDetailDto {
     // `advances` names the column the write requires to increase, if any
@@ -638,7 +654,10 @@ pub fn collection_detail(net: &Network, kind: &str, id: &str) -> CollectionDetai
     ) -> ([&'static str; 2], [Option<&'static str>; 2]) {
         use hydra::uds::model::CurveKind::*;
         match kind {
-            Storage => (["Depth", "Surface area"], [Some("depth"), Some("area")]),
+            Storage => (
+                ["Depth", "Surface area"],
+                [Some("depth"), Some("surfaceArea")],
+            ),
             Diversion => (["Inflow", "Diverted flow"], [Some("flow"), Some("flow")]),
             Tidal => (["Hour of day", "Stage"], [None, Some("elevation")]),
             Rating => (["Head", "Discharge"], [Some("depth"), Some("flow")]),
@@ -659,10 +678,14 @@ pub fn collection_detail(net: &Network, kind: &str, id: &str) -> CollectionDetai
             .find(|c| c.id == id)
             .map(|c| {
                 let (columns, quantities) = curve_axes(c.kind);
+                let per_unit = curve_x_unit(c.kind);
                 pair(
                     columns,
                     quantities,
-                    c.points.iter().map(|(x, y)| vec![*x, *y]).collect(),
+                    c.points
+                        .iter()
+                        .map(|(x, y)| vec![*x / per_unit, *y])
+                        .collect(),
                     Some(0),
                 )
             })
@@ -1025,12 +1048,12 @@ fn collection_rows(
                 m.insert("porosity", Number(a.porosity));
                 m.insert("wiltingPoint", Number(a.wilting_point));
                 m.insert("fieldCapacity", Number(a.field_capacity));
-                m.insert("conductivity", Number(a.conductivity));
+                m.insert("conductivity", Number(a.conductivity * MM_PER_HOUR));
                 m.insert("conductivitySlope", Number(a.conductivity_slope));
                 m.insert("tensionSlope", Number(a.tension_slope));
                 m.insert("upperEvapFrac", Number(a.upper_evap_frac));
                 m.insert("lowerEvapDepth", Number(a.lower_evap_depth));
-                m.insert("lowerLossCoeff", Number(a.lower_loss_coeff));
+                m.insert("lowerLossCoeff", Number(a.lower_loss_coeff * MM_PER_HOUR));
                 m.insert("bottomElev", Number(a.bottom_elev));
                 m.insert("waterTableElev", Number(a.water_table_elev));
                 m.insert("upperMoisture", Number(a.upper_moisture));
@@ -1486,9 +1509,14 @@ mod tests {
                 .iter()
                 .map(|q| q.map(|q| q.key))
                 .collect::<Vec<_>>(),
-            vec![Some("depth"), Some("area")]
+            vec![Some("depth"), Some("surfaceArea")]
         );
         assert_eq!(curve.rows.len(), 2);
+        assert!(
+            (curve.rows[0][1] - 100.0 * 0.3048 * 0.3048).abs() < 1e-6,
+            "100 ft² should arrive in m², got {}",
+            curve.rows[0][1]
+        );
         assert!(
             (curve.rows[1][0] - 0.3048).abs() < 1e-6,
             "1 ft should arrive as 0.3048 m, got {}",
@@ -1997,9 +2025,8 @@ pub(crate) fn set_attribute(
     // A grate's family is a keyword rather than a number, so it is
     // matched here with the other textual writes.
     // A curve's role, which is a keyword and not a number. Writable so a
-    // curve created under the wrong one can be corrected — the points
-    // stay as written, because the role says how to *read* them and
-    // reinterpreting them silently would be a second, hidden edit.
+    // curve created under the wrong one can be corrected. The points keep
+    // the numbers they are served with (see `set_curve_role`).
     // An outlet's rating curve, which swaps a power relation for a
     // tabulated one. Emptying it is refused rather than clearing the
     // rating: an outlet with no rating passes no flow and is not a
@@ -2247,6 +2274,9 @@ fn set_outlet_curve(net: &mut Network, id: &str, curve_id: &str) -> Result<(), S
 }
 
 /// Set a curve's role, by the predecessor's own keyword.
+///
+/// The numbers served for its points stay put: 6 is still 6 once the curve
+/// is called tidal, though the model then holds that hour in seconds.
 fn set_curve_role(net: &mut Network, id: &str, name: &str) -> Result<(), String> {
     let kind = super::uds_create::curve_kind(name)
         .ok_or_else(|| format!("'{name}' is not a curve role"))?;
@@ -2255,6 +2285,12 @@ fn set_curve_role(net: &mut Network, id: &str, name: &str) -> Result<(), String>
         .iter_mut()
         .find(|c| c.id.eq_ignore_ascii_case(id))
         .ok_or_else(|| format!("element '{id}' not found"))?;
+    let (from, to) = (curve_x_unit(curve.kind), curve_x_unit(kind));
+    if from != to {
+        for (x, _) in &mut curve.points {
+            *x = *x / from * to;
+        }
+    }
     curve.kind = kind;
     Ok(())
 }
@@ -2623,12 +2659,13 @@ fn set_record_attribute(
             "porosity" => a.porosity = value,
             "wiltingPoint" => a.wilting_point = value,
             "fieldCapacity" => a.field_capacity = value,
-            "conductivity" => a.conductivity = value,
+            // Per hour on the screen, per second in the model.
+            "conductivity" => a.conductivity = value / MM_PER_HOUR,
             "conductivitySlope" => a.conductivity_slope = value,
             "tensionSlope" => a.tension_slope = value,
             "upperEvapFrac" => a.upper_evap_frac = value,
             "lowerEvapDepth" => a.lower_evap_depth = value,
-            "lowerLossCoeff" => a.lower_loss_coeff = value,
+            "lowerLossCoeff" => a.lower_loss_coeff = value / MM_PER_HOUR,
             "bottomElev" => a.bottom_elev = value,
             "waterTableElev" => a.water_table_elev = value,
             "upperMoisture" => a.upper_moisture = value,
@@ -2783,6 +2820,32 @@ mod write_tests {
             "0.5 per day stored as {}",
             net.constituents[0].decay
         );
+    }
+
+    /// An aquifer's two rates cross the same kind of boundary.
+    ///
+    /// The model holds them in metres per second and the schema declares
+    /// them in millimetres per hour. They were served raw, so 5 mm/hr
+    /// showed as nothing, and typing 5 stored 5 m/s.
+    #[test]
+    fn an_aquifers_rates_read_and_write_in_mm_per_hour() {
+        let model = "[OPTIONS]\nFLOW_UNITS CMS\n\
+                     [JUNCTIONS]\nJ1 10 3 0 0 0\n\
+                     [AQUIFERS]\nAQ1 0.5 0.15 0.30 5.0 10 15 0.35 3.0 0.05 0 0 0.30\n";
+        let (mut net, _) = hydra::swmm::objects::parse_network(model);
+        for (key, in_file) in [("conductivity", 5.0), ("lowerLossCoeff", 0.05)] {
+            let shown = table_value(&net, "aquifer", key);
+            assert!(
+                (shown - in_file).abs() < 1e-9,
+                "{key} of {in_file} mm/hr reads as {shown}"
+            );
+            // 36 mm/hr is a hundred-thousandth of a metre per second.
+            set_attribute(&mut net, "AQ1", key, &serde_json::json!(36.0))
+                .expect("the rate takes a value");
+        }
+        let aquifer = &net.aquifers[0];
+        assert!((aquifer.conductivity - 1.0e-5).abs() < 1e-15);
+        assert!((aquifer.lower_loss_coeff - 1.0e-5).abs() < 1e-15);
     }
 
     /// A pattern's period decides how many multipliers it has, so
@@ -3232,6 +3295,14 @@ mod write_tests {
         assert_eq!(read(&net, "ST1", "surfaceArea"), Some(400.0));
         set_attribute(&mut net, "ST1", "surfaceArea", &serde_json::json!(500.0)).expect("set");
         assert_eq!(read(&net, "ST1", "surfaceArea"), Some(500.0));
+        // The number is m², so the unit beside it has to say so.
+        let area = element_attributes(&net, "ST1")
+            .expect("attributes")
+            .into_iter()
+            .find(|r| r.key == "surfaceArea")
+            .and_then(|r| r.quantity)
+            .expect("a quantity");
+        assert_eq!((area.si_label, area.us_label), ("m²", "ft²"));
     }
 
     /// A storage unit whose area varies with depth has no single surface

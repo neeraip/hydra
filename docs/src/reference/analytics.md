@@ -143,7 +143,7 @@ It needs both the `.out` file and the loaded `Network` (the network supplies the
 
 **Reliability ratio** = served ÷ required volume, in `[0, 1]` (reported per node and for the whole network).
 
-**Options**: `DemandReliabilityOptions { deficit_tolerance }`. Shortfalls below this rate (m³/s) are not counted as deficit *periods*, though their volume still accumulates. Default `1e-9`.
+**Options**: `DemandReliabilityOptions { deficit_tolerance }`. Shortfalls at or below this rate (m³/s) are not counted as deficit *periods*, though their volume still accumulates. Default `1e-9`. Shortfalls too small to tell apart from rounding in the results file (about one part in 8 million of the required demand) are never counted, even with a tolerance of zero. The report's worst-junctions table lists only junctions with a deficit period, so raising the tolerance also shortens it.
 
 **Units**: volumes in m³, rates in m³/s, times in seconds (internal SI). The report also records the model's demand model (DDA or PDA). Under DDA delivered ≈ required, so reliability is mainly meaningful under PDA or when checking a deficit scenario.
 

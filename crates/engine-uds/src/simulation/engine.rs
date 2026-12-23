@@ -20,7 +20,8 @@ use crate::hydrology::runoff::{Surface, SurfaceRefusal};
 use crate::hydrology::snow::SnowClimate;
 use crate::model::validate::{validate, ValidationDiagnostic};
 use crate::model::{
-    InflowKind, Network, OutfallStage, PatternKind, SeriesTime, TimeSeriesSource, VertexKind,
+    InflowKind, Network, OutfallStage, PatternKind, SeriesTime, TimeSeriesPoint, TimeSeriesSource,
+    VertexKind,
 };
 
 /// Truncation threshold for assembled lateral inflows (m³/s) — the
@@ -169,6 +170,14 @@ pub struct SubcatchRecord {
     pub washoff: Vec<f64>,
 }
 
+/// Where parcel `pi`'s row sits in `rows`, which hold ascending parcel
+/// indices and only the parcels that have one. The reports and the hotstart
+/// ask for every parcel in turn, so a search from the front costs
+/// O(parcels x rows) each time.
+fn parcel_row<T>(rows: &[(usize, T)], pi: usize) -> Option<usize> {
+    rows.binary_search_by_key(&pi, |(p, _)| *p).ok()
+}
+
 /// A reported parcel record as an interface-file row, still in engine
 /// units (§14.8.2). The file's field order is its own, so the mapping is
 /// written out rather than derived from either type's layout.
@@ -201,6 +210,32 @@ pub struct Ledger {
     pub outflow: f64,
     /// The §11.1 error statistic (percent).
     pub error_percent: f64,
+}
+
+/// Add every link flow to the vertex it arrives at, whichever way it runs.
+fn add_arriving_flows(router: &Router, inflow: &mut [f64]) {
+    for &(_, from, to, q, _) in &router.channel_transport() {
+        if q > 0.0 {
+            inflow[to] += q;
+        } else {
+            inflow[from] += -q;
+        }
+    }
+    for &(_, from, to, q) in &router.structure_transport() {
+        if q > 0.0 {
+            inflow[to] += q;
+        } else {
+            inflow[from] += -q;
+        }
+    }
+}
+
+/// §4.1: the inflow rate each vertex can offer an aquifer (m³/s) — its net
+/// lateral where that is positive, plus the link flows arriving at it.
+fn aquifer_supply_inflow(router: &Router, laterals: &[f64]) -> Vec<f64> {
+    let mut inflow: Vec<f64> = laterals.iter().map(|q| q.max(0.0)).collect();
+    add_arriving_flows(router, &mut inflow);
+    inflow
 }
 
 fn balance(inflow: f64, outflow: f64, tol: f64) -> Ledger {
@@ -290,7 +325,8 @@ pub struct Simulation {
     router: Router,
     /// The §3 surface compartment, when the model has one.
     surface: Option<Surface>,
-    /// §4.1 aquifers by parcel index.
+    /// §4.1 aquifers by parcel index, ascending: built in one pass over the
+    /// parcels and never reordered. [`parcel_row`] bisects on that order.
     aquifers: Vec<(usize, GwState)>,
     /// §4.3 sewer-inflow convolutions.
     rdii: Vec<RdiiState>,
@@ -1209,6 +1245,8 @@ impl Simulation {
             return;
         };
         while self.hydro_t < period_end - 1e-9 {
+            // §10.1: the file stands in for the surface, not the climate.
+            self.update_climate_day(self.hydro_t);
             let step = self.runoff_in.as_mut().and_then(|(ifc, cursor)| {
                 let s = ifc.steps.get(*cursor).cloned();
                 if s.is_some() {
@@ -1220,8 +1258,11 @@ impl Simulation {
             // not the end of the run: the surface stops contributing and
             // the clock falls back to the model's own step, because RDII
             // is a separate computation and goes on either way.
-            let (dt, parcels) = match step {
-                Some((dt, parcels)) => (dt.max(1e-9), Some(parcels)),
+            let ((dt, step_end), parcels) = match step {
+                Some((dt, parcels)) => {
+                    let dt = dt.max(1e-9);
+                    ((dt, self.hydro_t + dt), Some(parcels))
+                }
                 None => {
                     if !self.runoff_exhausted {
                         self.runoff_exhausted = true;
@@ -1234,7 +1275,8 @@ impl Simulation {
                             .to_string(),
                         });
                     }
-                    (self.net.options.wet_step.max(1e-9), None)
+                    let dt = self.net.options.wet_step.max(1e-9);
+                    (self.to_evaporation_change(dt), None)
                 }
             };
             let mut lats = vec![0.0; nv];
@@ -1317,7 +1359,7 @@ impl Simulation {
                     mass[2][ci][vertex] += q * c.c_rdii;
                 }
             }
-            self.hydro_t += dt;
+            self.hydro_t = step_end;
             self.hydro_prev = std::mem::replace(&mut self.hydro_now, (self.hydro_t, lats));
             self.hydro_mass_prev = std::mem::replace(&mut self.hydro_mass_now, mass);
         }
@@ -1329,10 +1371,16 @@ impl Simulation {
     /// or ponded water exists, the dry step otherwise, truncated at gage
     /// recording boundaries.
     fn advance_hydrology(&mut self, period_end: f64, routing_active: bool) {
-        if self.runoff_in.is_some() {
+        if self.runoff_in.is_some() && self.surface.is_some() {
             return self.replay_hydrology(period_end, routing_active);
         }
         let Some(mut surface) = self.surface.take() else {
+            // §10.1: with no surface to compute, the climate still turns.
+            // There is no hydrology step to run ahead of the routing, so
+            // the clock is the routing period's own start, and evaporation
+            // is read at the instant it applies from.
+            self.hydro_t = self.router.time();
+            self.update_climate_day(self.hydro_t);
             return;
         };
         let nv = self.net.vertices.len();
@@ -1359,7 +1407,10 @@ impl Simulation {
             }
             // §14.4 refuses zero steps, so dt is positive; this floor is a
             // backstop so no future dt source can stall the clock.
-            let dt = dt.max(1e-9);
+            let (dt, step_end) = self.to_evaporation_change(dt.max(1e-9));
+            // The day turns before anything reads its rates, so a step
+            // applies the evaporation of the day it starts in.
+            self.update_climate_day(self.hydro_t);
             let month = {
                 let epoch_days = ((self.start_epoch + self.hydro_t) / 86_400.0).floor() as i64;
                 civil_from_days(epoch_days).month
@@ -1367,7 +1418,6 @@ impl Simulation {
             let m = (month - 1) as usize;
             let evap = self.evaporation_rate(month);
             let rain_factor = self.net.climate.adjust_rainfall[m];
-            self.update_climate_day(self.hydro_t);
             // §3.1/§3.3: the monthly conductivity adjustment and the
             // recovery pattern both ride the infiltration factors.
             let fac = InfilFactors {
@@ -1490,13 +1540,22 @@ impl Simulation {
                     self.pattern_factor(self.net.aquifers[ai].evap_pattern, self.hydro_t)
                 })
                 .collect();
+            // §4.1: what each vertex can supply, as the last routed step
+            // left it.
+            let supply_inflow = if self.aquifers.is_empty() {
+                Vec::new()
+            } else {
+                aquifer_supply_inflow(&self.router, &self.last_lat)
+            };
             for (ai, (pi, gw)) in self.aquifers.iter_mut().enumerate() {
                 let (infil, evap_used) = surface.parcel_infil_evap(*pi);
                 let p = &self.net.parcels[*pi];
                 let frac_perv = 1.0 - p.frac_imperv;
                 let max_evap = evap * frac_perv;
                 let stage = self.net.vertices[gw.vertex].invert + self.router.depth(gw.vertex);
-                let q = gw.step(dt, infil, evap_used, max_evap, stage, evap_pats[ai]);
+                let supply =
+                    supply_inflow[gw.vertex] + self.router.vertex_standing_volume(gw.vertex) / dt;
+                let q = gw.step(dt, infil, evap_used, max_evap, stage, supply, evap_pats[ai]);
                 lats[gw.vertex] += q * p.area;
                 if routing_active {
                     self.vol_gw += q * p.area * dt;
@@ -1566,7 +1625,7 @@ impl Simulation {
                     out.push((dt, rows));
                 }
             }
-            self.hydro_t += dt;
+            self.hydro_t = step_end;
             self.hydro_prev = std::mem::replace(&mut self.hydro_now, (self.hydro_t, lats));
             self.hydro_mass_prev = std::mem::replace(&mut self.hydro_mass_now, mass);
             if surface.degraded && !self.hydro_degraded_warned {
@@ -1810,6 +1869,58 @@ impl Simulation {
             EvaporationSource::File { .. } => self.climate_state.file_evap,
         };
         (base + self.net.climate.adjust_evaporation[m]).max(0.0)
+    }
+
+    /// A hydrology step of `dt` from the clock's position, cut to end at
+    /// the next evaporation change when it would reach one (§10.1): the
+    /// step's length and the instant it ends.
+    ///
+    /// The instant is returned, rather than left to be summed, so that the
+    /// clock lands on the change itself: a sum falling a rounding short of
+    /// a series entry would hold the old rate for the whole step after it.
+    fn to_evaporation_change(&self, dt: f64) -> (f64, f64) {
+        let t = self.hydro_t;
+        match self.next_evaporation_change(t) {
+            Some(change) if change <= t + dt + 1e-9 => {
+                let dt = (change - t).max(1e-9);
+                (dt, change.max(t + dt))
+            }
+            _ => (dt, t + dt),
+        }
+    }
+
+    /// The run time after `t` at which potential evaporation next changes
+    /// (§10.1): midnight for the daily sources, the next entry of a series
+    /// holding a different rate, and a month boundary where the month's
+    /// average or adjustment moves the rate. `None` where nothing ahead
+    /// changes it.
+    fn next_evaporation_change(&self, t: f64) -> Option<f64> {
+        use crate::model::EvaporationSource;
+        let day = ((self.start_epoch + t) / 86_400.0).floor() as i64;
+        let at_midnight = |day: i64| day as f64 * 86_400.0 - self.start_epoch;
+        let entry = match &self.net.climate.evaporation {
+            EvaporationSource::Temperature | EvaporationSource::File { .. } => {
+                return Some(at_midnight(day + 1));
+            }
+            EvaporationSource::Series(si) => {
+                next_series_change(&self.net, self.start_epoch, *si, t)
+            }
+            EvaporationSource::Constant(_) | EvaporationSource::Monthly(_) => None,
+        };
+        let date = civil_from_days(day);
+        let next_month = date.month % 12 + 1;
+        let month_start = crate::model::options::Date {
+            year: date.year + i32::from(next_month == 1),
+            month: next_month,
+            day: 1,
+        };
+        let month_change = (self.evaporation_rate_at(date.month, t)
+            != self.evaporation_rate_at(next_month, t))
+        .then(|| at_midnight(days_from_civil(month_start)));
+        match (entry, month_change) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether run time `t` lies inside an event window; with no events
@@ -2340,7 +2451,7 @@ impl Simulation {
                 soil_moisture: 0.0,
                 washoff,
             };
-            if let Some((_, gw)) = self.aquifers.iter().find(|(p, _)| *p == pi) {
+            if let Some(gw) = parcel_row(&self.aquifers, pi).map(|i| &self.aquifers[i].1) {
                 rec.gw_flow = gw.flow * self.net.parcels[pi].area;
                 rec.gw_elev = gw.table_elevation();
                 rec.soil_moisture = gw.theta;
@@ -2362,20 +2473,7 @@ impl Simulation {
         let flows: Vec<f64> = (0..nl).map(|l| r.flow(l, &self.net)).collect();
         // Total inflow per vertex: laterals plus arriving link flows.
         let mut inflow = self.last_lat.clone();
-        for &(_, from, to, q, _) in &r.channel_transport() {
-            if q > 0.0 {
-                inflow[to] += q;
-            } else {
-                inflow[from] += -q;
-            }
-        }
-        for &(_, from, to, q) in &r.structure_transport() {
-            if q > 0.0 {
-                inflow[to] += q;
-            } else {
-                inflow[from] += -q;
-            }
-        }
+        add_arriving_flows(r, &mut inflow);
         // Link geometry records.
         let mut link_volume = vec![0.0; nl];
         let mut link_capacity = vec![0.0; nl];
@@ -2716,7 +2814,7 @@ impl Simulation {
                 for (slot, v) in x.into_iter().enumerate() {
                     put_d(w, v / infil_slot_ft(self.net.options.infiltration, slot))?;
                 }
-                if let Some((_, gw)) = self.aquifers.iter().find(|(p, _)| *p == pi) {
+                if let Some(gw) = parcel_row(&self.aquifers, pi).map(|i| &self.aquifers[i].1) {
                     let (theta, elev, flow, accept) = gw.hotstart_get();
                     put_d(w, theta)?;
                     put_d(w, elev / FT)?;
@@ -2920,7 +3018,8 @@ impl Simulation {
                         *v = get_d(&mut pos)? * infil_slot_ft(self.net.options.infiltration, slot);
                     }
                     surface.set_infil_state(pi, x);
-                    if let Some((_, gw)) = self.aquifers.iter_mut().find(|(p, _)| *p == pi) {
+                    if let Some(i) = parcel_row(&self.aquifers, pi) {
+                        let gw = &mut self.aquifers[i].1;
                         let theta = get_d(&mut pos)?;
                         let elev = get_d(&mut pos)? * FT;
                         let flow = get_d(&mut pos)? * FT;
@@ -4344,24 +4443,36 @@ impl Simulation {
         self.snapshots.first().map_or(self.next_report, |s| s.t)
     }
 
-    /// Close a streamed results file, reporting the first write failure
-    /// the run met if there was one. A no-op without one attached.
+    /// §14.16: the same datum for an overland destination. Restored
+    /// instants carry no overland record (§12.3), so on a resumed run it
+    /// is the resume's first instant and not the run's.
+    pub fn first_overland_report_instant(&self) -> f64 {
+        self.next_report
+    }
+
+    /// Close the streamed results files, reporting the first write failure
+    /// the run met if there was one. A no-op without any attached. The
+    /// network results are finished even when the error is the surface's;
+    /// [`Self::finish_results_each`] tells the two apart.
     pub fn finish_results(&mut self) -> std::io::Result<()> {
-        if let Some(e) = self.out_error.take() {
-            self.out = None;
-            return Err(e);
-        }
-        if let Some(e) = self.overland_out_error.take() {
-            self.overland_out = None;
-            self.out = None;
-            return Err(e);
-        }
-        if let Some(ov) = self.overland_out.take() {
-            ov.finish()?;
-        }
-        match self.out.take() {
-            Some(out) => out.finish().map(|_| ()),
-            None => Ok(()),
+        let ended = self.finish_results_each();
+        ended.network.and(ended.surface)
+    }
+
+    /// §12.2: close every streamed results file and report how each one
+    /// ended, so a failure of the surface results alone is
+    /// distinguishable from a failure of the network results.
+    pub fn finish_results_each(&mut self) -> crate::simulation::sinks::FinishedResults {
+        let (out, overland) = (self.out.take(), self.overland_out.take());
+        crate::simulation::sinks::FinishedResults {
+            network: match self.out_error.take() {
+                Some(e) => Err(e),
+                None => out.map_or(Ok(()), |o| o.finish()),
+            },
+            surface: match self.overland_out_error.take() {
+                Some(e) => Err(e),
+                None => overland.map_or(Ok(()), |o| o.finish()),
+            },
         }
     }
 
@@ -4465,7 +4576,7 @@ impl Simulation {
             return 0.0;
         }
         // Linear interpolation between bracketing points.
-        for w in points.windows(2) {
+        for w in points[bracket_start(points, x, at)..].windows(2) {
             let (t0, t1) = (at(&w[0].time), at(&w[1].time));
             if x <= t1 {
                 if t1 <= t0 {
@@ -4973,22 +5084,61 @@ fn series_step_value(net: &Network, start_epoch: f64, si: usize, t: f64) -> f64 
     let TimeSeriesSource::Points(points) = &net.timeseries[si].source else {
         return 0.0;
     };
-    let at = |st: &SeriesTime| -> f64 {
-        match st {
-            SeriesTime::Elapsed(s) => *s,
-            SeriesTime::Absolute { date, seconds } => {
-                days_from_civil(*date) as f64 * 86_400.0 + seconds - start_epoch
-            }
-        }
-    };
     let mut v = 0.0;
     for pt in points {
-        if at(&pt.time) > t {
+        if series_instant(&pt.time, start_epoch) > t {
             break;
         }
         v = pt.value;
     }
     v
+}
+
+/// Where the search for the segment holding `x` may start: the index of the
+/// point before the first one at or after `x`, zero when there is none.
+///
+/// Both series lookups scan forward from here and stop at the first segment
+/// ending at or after `x`. Starting at the first point instead costs one
+/// step per elapsed point on every call, which makes a run quadratic in its
+/// own length.
+///
+/// Bisection needs the instants in order. Validation refuses a series whose
+/// declared times do not increase, but it compares an elapsed time and a
+/// date as written, not on one clock. A series that opens with elapsed times
+/// and goes on with dates may therefore step backwards here, so it keeps the
+/// full scan.
+fn bracket_start(points: &[TimeSeriesPoint], x: f64, at: impl Fn(&SeriesTime) -> f64) -> usize {
+    let dated = |p: &TimeSeriesPoint| matches!(p.time, SeriesTime::Absolute { .. });
+    if points.first().map(dated) != points.last().map(dated) {
+        return 0;
+    }
+    points
+        .partition_point(|p| at(&p.time) < x)
+        .saturating_sub(1)
+}
+
+/// The first entry after run time `t` whose value differs from the one
+/// [`series_step_value`] holds at `t`.
+fn next_series_change(net: &Network, start_epoch: f64, si: usize, t: f64) -> Option<f64> {
+    let TimeSeriesSource::Points(points) = &net.timeseries[si].source else {
+        return None;
+    };
+    let held = series_step_value(net, start_epoch, si, t);
+    points
+        .iter()
+        .map(|pt| (series_instant(&pt.time, start_epoch), pt.value))
+        .find(|&(at, value)| at > t && value != held)
+        .map(|(at, _)| at)
+}
+
+/// The run time of a series entry.
+fn series_instant(time: &SeriesTime, start_epoch: f64) -> f64 {
+    match time {
+        SeriesTime::Elapsed(s) => *s,
+        SeriesTime::Absolute { date, seconds } => {
+            days_from_civil(*date) as f64 * 86_400.0 + seconds - start_epoch
+        }
+    }
 }
 
 /// A raw series value at run time `t`, warning-free: ends held for the
@@ -5020,7 +5170,7 @@ fn series_value_pure(net: &Network, start_epoch: f64, si: usize, t: f64, hold_en
             0.0
         };
     }
-    for w in points.windows(2) {
+    for w in points[bracket_start(points, x, at)..].windows(2) {
         let (t0, t1) = (at(&w[0].time), at(&w[1].time));
         if x <= t1 {
             if t1 <= t0 {
@@ -5344,5 +5494,148 @@ mod adopted_constant_tests {
     fn the_default_air_temperature_is_seventy_fahrenheit() {
         let back_to_f = DEFAULT_AIR_TEMPERATURE_C * 9.0 / 5.0 + 32.0;
         assert!((back_to_f - 70.0).abs() < 1e-12, "{back_to_f} °F");
+    }
+}
+
+#[cfg(test)]
+mod series_lookup_tests {
+    use super::{bracket_start, series_value_pure, Simulation};
+    use crate::model::{SeriesTime, TimeSeriesPoint};
+
+    /// A one-pipe model starting 06/01/2024 whose series `S` holds `rows`.
+    fn sim(rows: &[&str]) -> Simulation {
+        let series: String = rows.iter().map(|r| format!("S  {r}\n")).collect();
+        let inp = format!(
+            "[OPTIONS]\nFLOW_UNITS CMS\nSTART_DATE 06/01/2024\nSTART_TIME 00:00\n\
+             END_DATE 06/02/2024\nEND_TIME 00:00\n\
+             [JUNCTIONS]\nJ1 100 3\n[OUTFALLS]\nO1 99 FREE\n\
+             [CONDUITS]\nC1 J1 O1 200 0.013 0 0\n\
+             [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n\
+             [INFLOWS]\nJ1 FLOW S FLOW 1 1 0\n[TIMESERIES]\n{series}"
+        );
+        crate::dialect::session::open(&inp).expect("open").0
+    }
+
+    /// Both lookups at `hours`: the session's own falling to zero and then
+    /// holding its ends, followed by the same pair for the rules' one.
+    fn both(sim: &mut Simulation, hours: f64) -> [f64; 4] {
+        let t = hours * 3600.0;
+        [
+            sim.series_value(0, t, false),
+            sim.series_value(0, t, true),
+            series_value_pure(&sim.net, sim.start_epoch, 0, t, false),
+            series_value_pure(&sim.net, sim.start_epoch, 0, t, true),
+        ]
+    }
+
+    /// Every bracket, every exact point time, and both ends, for elapsed
+    /// and for dated times. The two lookups differ at the ends on purpose:
+    /// the first includes its end instants, the second does not.
+    #[test]
+    fn a_series_reads_the_same_at_between_and_beyond_its_points() {
+        let elapsed = ["1:00 10", "2:00 20", "4:00 80", "5:00 40"];
+        let dated = [
+            "06/01/2024 1:00 10",
+            "06/01/2024 2:00 20",
+            "06/01/2024 4:00 80",
+            "06/01/2024 5:00 40",
+        ];
+        for rows in [elapsed, dated] {
+            let mut s = sim(&rows);
+            for (hours, want) in [
+                (0.5, [0.0, 10.0, 0.0, 10.0]),
+                (1.0, [10.0, 10.0, 0.0, 10.0]),
+                (1.5, [15.0; 4]),
+                (2.0, [20.0; 4]),
+                (2.5, [35.0; 4]),
+                (3.0, [50.0; 4]),
+                (4.0, [80.0; 4]),
+                (4.5, [60.0; 4]),
+                (5.0, [40.0, 40.0, 0.0, 40.0]),
+                (5.5, [0.0, 40.0, 0.0, 40.0]),
+            ] {
+                assert_eq!(want, both(&mut s, hours), "{rows:?} at {hours} h");
+            }
+        }
+    }
+
+    /// A series of one point has no segment to search. Its own instant is
+    /// inside the span, so the lookup does reach the search.
+    #[test]
+    fn a_single_point_answers_at_its_own_instant() {
+        let mut s = sim(&["1:00 7"]);
+        assert_eq!([0.0, 7.0, 0.0, 7.0], both(&mut s, 0.5));
+        assert_eq!([7.0, 7.0, 0.0, 7.0], both(&mut s, 1.0));
+        assert_eq!([0.0, 7.0, 0.0, 7.0], both(&mut s, 1.5));
+    }
+
+    /// Elapsed times followed by dates pass validation even when the dates
+    /// fall before the elapsed ones, because the two are compared as
+    /// written. The first segment ending at or after the instant answers,
+    /// wherever it sits, as it did when every lookup scanned.
+    #[test]
+    fn a_series_that_steps_backwards_still_uses_its_first_segment() {
+        // On the run's clock: 0 h, 4 h, -24 h, 1 h, 2 h, 24 h.
+        let mut s = sim(&[
+            "0:00 0",
+            "4:00 40",
+            "05/31/2024 0:00 500",
+            "06/01/2024 1:00 600",
+            "06/01/2024 2:00 700",
+            "06/02/2024 0:00 800",
+        ]);
+        assert_eq!([30.0; 4], both(&mut s, 3.0));
+        assert_eq!([15.0; 4], both(&mut s, 1.5));
+    }
+
+    /// The start index is the point before the first one at or after the
+    /// instant. Of equal instants the first counts, so the segment that
+    /// reaches them is the one that answers.
+    #[test]
+    fn the_search_starts_one_point_before_the_first_at_or_after() {
+        let at = |t: &SeriesTime| match t {
+            SeriesTime::Elapsed(s) => *s,
+            SeriesTime::Absolute { seconds, .. } => *seconds,
+        };
+        let points = |times: &[f64]| -> Vec<TimeSeriesPoint> {
+            times
+                .iter()
+                .map(|&s| TimeSeriesPoint {
+                    time: SeriesTime::Elapsed(s),
+                    value: 0.0,
+                })
+                .collect()
+        };
+        let p = points(&[1.0, 2.0, 2.0, 2.0, 3.0]);
+        for (x, want) in [
+            (0.5, 0),
+            (1.0, 0),
+            (1.5, 0),
+            (2.0, 0),
+            (2.5, 3),
+            (3.0, 3),
+            (3.5, 4),
+        ] {
+            assert_eq!(want, bracket_start(&p, x, at), "x = {x}");
+        }
+        assert_eq!(0, bracket_start(&points(&[1.0]), 1.0, at));
+        assert_eq!(0, bracket_start(&[], 1.0, at));
+    }
+}
+
+#[cfg(test)]
+mod parcel_row_tests {
+    use super::parcel_row;
+
+    /// A parcel without a row has none, wherever it falls among those that
+    /// do, and one with a row finds its own.
+    #[test]
+    fn a_parcel_finds_its_own_row_or_none() {
+        let rows = [(1, ()), (3, ()), (4, ()), (7, ())];
+        for pi in 0..9 {
+            let searched = rows.iter().position(|(p, _)| *p == pi);
+            assert_eq!(searched, parcel_row(&rows, pi), "parcel {pi}");
+        }
+        assert_eq!(None, parcel_row::<()>(&[], 0));
     }
 }

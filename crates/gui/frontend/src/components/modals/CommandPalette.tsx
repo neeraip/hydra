@@ -10,6 +10,7 @@ import {
   type Link,
   type Node,
   openAndLoadNetwork,
+  type ProjectState,
   updateProjectUnits,
   useLinks,
   useNetworkVersion,
@@ -55,6 +56,20 @@ const CATEGORY_ORDER: DisplayCategory[] = [
   "Scenarios",
   "Actions",
 ];
+
+/** What a recent project's row says about it. */
+export function recentProjectDescription(state: ProjectState): string {
+  switch (state) {
+    case "simulated":
+      return "Simulated";
+    case "stale":
+      return "Out of date";
+    case "running":
+      return "Running";
+    default:
+      return "Draft";
+  }
+}
 
 export interface ElementMatch {
   id: string;
@@ -203,6 +218,7 @@ export function CommandPalette() {
     toggleSettings,
     toggleShortcutCard,
     bumpProjects,
+    clearNetworkLoadFailure,
   } = useAppState();
   const { undo, redo } = useUndoRedo();
   const { project: activeProject } = useActiveProject();
@@ -250,12 +266,7 @@ export function CommandPalette() {
         .map<DynamicCommand>((p) => ({
           id: `r-${p.id}`,
           label: p.name,
-          description:
-            p.state === "simulated"
-              ? "Simulated"
-              : p.state === "running"
-                ? "Running"
-                : "Draft",
+          description: recentProjectDescription(p.state),
           category: "Recent",
           action: "open-project",
           projectId: p.id,
@@ -719,6 +730,7 @@ export function CommandPalette() {
         openAndLoadNetwork(activeProjectEngine)
           .then((imported) => {
             if (imported) {
+              clearNetworkLoadFailure();
               bumpNetwork();
               // The history describes the model that was just replaced.
               // Every entry names its elements by id, and those ids now
@@ -1009,6 +1021,7 @@ export function CommandPalette() {
       simLinks,
       simRegions,
       bumpNetwork,
+      clearNetworkLoadFailure,
       openIssuesPanel,
       toggleTaskTray,
       showToast,

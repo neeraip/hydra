@@ -204,14 +204,30 @@ rather than that the run raised none.
 | Code | Meaning |
 |---|---|
 | `0` | Simulation completed (check report for warnings) |
-| `1` | Input error: bad `.inp` file, missing file, HTTP 4xx |
+| `1` | Input error: bad `.inp` file, missing file, HTTP 4xx, or an output path that names an input or another output |
 | `2` | Solver error: hydraulics did not converge |
 | `3` | I/O error: write failed, permission denied, HTTP 5xx |
 | `4` | Internal error: unexpected engine state; please report a bug |
 
+If only the 2D surface results (`.2d.out`) cannot be written, Hydra still
+finishes the network results and the report, then exits with code `3`. The
+error message names the surface file.
+
 > **Breaking change:** internal errors previously exited with code `2` (the
 > solver-error code). They now exit with the dedicated code `4`; codes
 > `0`–`3` are unchanged.
+
+### Output paths
+
+Hydra checks every output path before it writes anything. If an output names
+the model, another file the command reads, or another output, the command stops
+with exit code `1`, says which two clash, and leaves every file as it was. The
+check covers the files a drainage model declares, including rain records and
+time series files the run does not read. It also covers the files written beside
+`--results`. It follows symbolic links and different spellings of the same path.
+
+Devices such as `/dev/null` and `/dev/stdout` can be named more than once. A
+drainage model can also save its hotstart over the one it started from.
 
 ## Reading the Report
 

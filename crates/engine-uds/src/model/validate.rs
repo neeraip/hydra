@@ -4,7 +4,7 @@
 //! the element's name.
 //!
 //! Covered here: curve and series monotonicity; parcel-outlet ambiguity;
-//! groundwater elevation ordering; gage consistency (co-gage formats,
+//! groundwater elevation ordering; aquifer parameter ranges; gage consistency (co-gage formats,
 //! shared series, recording intervals, the wet-step reduction); unit
 //! hydrograph bounds; cyclic treatment dependencies; link offset
 //! conversion and zeroing; regulator shape rules and crest raising; crown
@@ -16,8 +16,9 @@ use crate::hydraulics::section::{
     build_section, build_street_section, build_transect_section, BuildError, Section, SectionBuild,
 };
 use crate::model::{
-    LinkKind, Network, Offset, OrificeOrientation, OutfallStage, SeriesTime, StorageGeometry,
-    TimeSeriesSource, TreatmentKind, VertexKind, WeirForm, XsectReferent, XsectShape,
+    Aquifer, GroundwaterLink, LinkKind, Network, Offset, OrificeOrientation, OutfallStage,
+    PatternKind, SeriesTime, StorageGeometry, TimeSeriesSource, TreatmentKind, VertexKind,
+    WeirForm, XsectReferent, XsectShape,
 };
 
 use crate::model::options::LinkOffsets;
@@ -46,6 +47,10 @@ pub enum ValidationKind {
     AmbiguousParcelOutlet,
     /// Ground surface below the initial water table.
     GroundBelowWaterTable,
+    /// An aquifer parameter outside its physical range, naming the rule
+    /// broken. Reported against the aquifer, or against the parcel whose
+    /// groundwater overrides break it.
+    BadAquiferParameters(&'static str),
     /// Two gages share a series but declare different record forms.
     CoGageFormatConflict,
     /// A gage series also feeding temperature or evaporation.
@@ -230,6 +235,9 @@ impl std::fmt::Display for ValidationKind {
                 write!(f, "treatment expressions depend on each other's removals")
             }
             ValidationKind::MissingCrossSection => write!(f, "no cross-section"),
+            ValidationKind::BadAquiferParameters(reason) => {
+                write!(f, "invalid aquifer parameters: {reason}")
+            }
             ValidationKind::BadSectionGeometry(reason) => {
                 write!(f, "refused section geometry: {reason}")
             }
@@ -345,6 +353,7 @@ fn push(d: &mut Vec<ValidationDiagnostic>, element: &str, kind: ValidationKind) 
 pub fn validate(net: &mut Network) -> Vec<ValidationDiagnostic> {
     let mut d = Vec::new();
     validate_tables(net, &mut d);
+    validate_aquifers(net, &mut d);
     validate_parcels(net, &mut d);
     validate_gages(net, &mut d);
     validate_hydrographs(net, &mut d);
@@ -445,7 +454,6 @@ fn validate_buildup(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
 /// compounds factors the author wrote as alternatives, without limit — two
 /// hourly patterns peaking together multiply their peaks.
 fn validate_dwf(net: &mut Network, d: &mut Vec<ValidationDiagnostic>) {
-    use crate::model::PatternKind;
     const ORDER: [PatternKind; 4] = [
         PatternKind::Monthly,
         PatternKind::Daily,
@@ -529,6 +537,108 @@ fn validate_tables(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
     }
 }
 
+/// §14.7: the initial state an aquifer or a parcel's overrides of one
+/// starts from. Each pair is whether the rule holds and what to say when it
+/// does not, so a value that is not a number fails its rule.
+fn water_table_rule(bottom_elev: f64, water_table_elev: f64) -> (bool, &'static str) {
+    (
+        water_table_elev >= bottom_elev,
+        "initial water table must not be below the aquifer bottom",
+    )
+}
+
+/// See [`water_table_rule`].
+fn moisture_rules(aq: &Aquifer, upper_moisture: f64) -> [(bool, &'static str); 2] {
+    [
+        (
+            upper_moisture >= aq.wilting_point,
+            "initial moisture must not be below the wilting point",
+        ),
+        (
+            upper_moisture <= aq.porosity,
+            "initial moisture must not be above the porosity",
+        ),
+    ]
+}
+
+fn push_broken_rules(d: &mut Vec<ValidationDiagnostic>, id: &str, rules: &[(bool, &'static str)]) {
+    for &(holds, why) in rules {
+        if !holds {
+            push(d, id, ValidationKind::BadAquiferParameters(why));
+        }
+    }
+}
+
+/// §14.7: every aquifer's parameter ranges, whether or not a parcel
+/// subscribes to it.
+fn validate_aquifers(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
+    for aq in &net.aquifers {
+        push_broken_rules(
+            d,
+            &aq.id,
+            &[
+                (aq.porosity > 0.0, "porosity must be greater than zero"),
+                (
+                    aq.field_capacity < aq.porosity,
+                    "field capacity must be below the porosity",
+                ),
+                (
+                    aq.wilting_point < aq.field_capacity,
+                    "wilting point must be below the field capacity",
+                ),
+                (
+                    aq.conductivity > 0.0,
+                    "saturated conductivity must be greater than zero",
+                ),
+                (
+                    aq.conductivity_slope >= 0.0,
+                    "conductivity slope must not be negative",
+                ),
+                (
+                    aq.tension_slope >= 0.0,
+                    "tension slope must not be negative",
+                ),
+                (
+                    aq.upper_evap_frac >= 0.0,
+                    "upper evaporation fraction must not be negative",
+                ),
+                (
+                    aq.lower_evap_depth >= 0.0,
+                    "lower evaporation depth must not be negative",
+                ),
+                (
+                    aq.evap_pattern
+                        .is_none_or(|p| net.patterns[p].kind == PatternKind::Monthly),
+                    "upper evaporation pattern must be monthly",
+                ),
+                water_table_rule(aq.bottom_elev, aq.water_table_elev),
+            ],
+        );
+        push_broken_rules(d, &aq.id, &moisture_rules(aq, aq.upper_moisture));
+    }
+}
+
+/// §14.7: the aquifer rules again, over the values a parcel ends up with,
+/// for the rules its overrides touch. A rule they leave alone is the
+/// aquifer's to answer for.
+fn validate_groundwater_overrides(
+    id: &str,
+    gw: &GroundwaterLink,
+    aq: &Aquifer,
+    d: &mut Vec<ValidationDiagnostic>,
+) {
+    if gw.bottom_elev.is_some() || gw.water_table_elev.is_some() {
+        let rule = water_table_rule(
+            gw.bottom_elev.unwrap_or(aq.bottom_elev),
+            gw.water_table_elev.unwrap_or(aq.water_table_elev),
+        );
+        push_broken_rules(d, id, &[rule]);
+    }
+    if let Some(moisture) = gw.upper_moisture {
+        push_broken_rules(d, id, &moisture_rules(aq, moisture));
+    }
+}
+
 fn validate_parcels(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
     for p in &net.parcels {
         // An outlet name naming both a vertex and a parcel is ambiguous:
@@ -540,10 +650,11 @@ fn validate_parcels(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
             }
         }
         if let Some(gw) = &p.groundwater {
-            let table = net.aquifers[gw.aquifer].water_table_elev;
-            if gw.surface_elev < table {
+            let aq = &net.aquifers[gw.aquifer];
+            if gw.surface_elev < gw.water_table_elev.unwrap_or(aq.water_table_elev) {
                 push(d, &p.id, ValidationKind::GroundBelowWaterTable);
             }
+            validate_groundwater_overrides(&p.id, gw, aq, d);
         }
     }
 }
@@ -1732,6 +1843,217 @@ TS1  0:20  0.0
             k,
             ValidationKind::GageIntervalCoarserThanSeries
         )));
+    }
+
+    /// One valid aquifer line, and the model around it. Columns: porosity,
+    /// wilting point, field capacity, conductivity, conductivity slope,
+    /// tension slope, upper evaporation fraction, lower evaporation depth,
+    /// seepage, bottom, water table, moisture.
+    const AQUIFER: [&str; 12] = [
+        "0.5", "0.15", "0.30", "0.10", "10", "2.0", "0.35", "14", "0.002", "80", "85", "0.30",
+    ];
+
+    fn aquifer_model(aquifer: [&str; 12], overrides: &str) -> String {
+        format!(
+            "\
+[OPTIONS]
+FLOW_UNITS    CFS
+INFILTRATION  HORTON
+
+[RAINGAGES]
+G1  INTENSITY  0:10  1.0  TIMESERIES  TS1
+
+[SUBCATCHMENTS]
+S1  G1  J1  10  25  500  0.5  0
+
+[SUBAREAS]
+S1  0.012  0.1  0.05  0.05  25  OUTLET
+
+[INFILTRATION]
+S1  3.0  0.5  4  7  0
+
+[AQUIFERS]
+AQ1  {}
+
+[GROUNDWATER]
+S1  AQ1  J1  95  0.01  1.5  0  0  0  0  {overrides}
+
+[PATTERNS]
+MON  MONTHLY  1 1 1 1 1 1 1 1 1 1 1 1
+DAY  DAILY    1 1 1 1 1 1 1
+HRS  HOURLY   1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+WKD  WEEKEND  1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+
+[JUNCTIONS]
+J1  90  4
+
+[OUTFALLS]
+O1  88  FREE
+
+[CONDUITS]
+C1  J1  O1  400  0.013  0  0
+
+[XSECTIONS]
+C1  CIRCULAR  1.5  0  0  0
+
+[TIMESERIES]
+TS1  0:00  1.0
+TS1  0:10  0.0
+",
+            aquifer.join("  ")
+        )
+    }
+
+    /// The §14.7 aquifer findings of a model, as (element, reason).
+    fn aquifer_findings(inp: &str) -> Vec<(String, &'static str)> {
+        validated(inp)
+            .1
+            .into_iter()
+            .filter_map(|v| match v.kind {
+                ValidationKind::BadAquiferParameters(why) => Some((v.element, why)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every rule on both sides of its limit: each case changes the valid
+    /// aquifer, and names the reasons it must be refused for.
+    #[test]
+    fn aquifer_parameters_are_refused_outside_their_physical_range() {
+        const POR: &str = "porosity must be greater than zero";
+        const FC: &str = "field capacity must be below the porosity";
+        const WP: &str = "wilting point must be below the field capacity";
+        const KSAT: &str = "saturated conductivity must be greater than zero";
+        const KSLOPE: &str = "conductivity slope must not be negative";
+        const TSLOPE: &str = "tension slope must not be negative";
+        const UPPER_EVAP: &str = "upper evaporation fraction must not be negative";
+        const LOWER_EVAP: &str = "lower evaporation depth must not be negative";
+        const PATTERN: &str = "upper evaporation pattern must be monthly";
+        const TABLE: &str = "initial water table must not be below the aquifer bottom";
+        const DRY: &str = "initial moisture must not be below the wilting point";
+        const WET: &str = "initial moisture must not be above the porosity";
+
+        type Case = (&'static [(usize, &'static str)], &'static [&'static str]);
+        let cases: &[Case] = &[
+            (&[], &[]),
+            (&[(0, "0"), (1, "-0.3"), (2, "-0.2"), (11, "-0.1")], &[POR]),
+            (&[(0, "0")], &[POR, FC, WET]),
+            (&[(0, "0.30")], &[FC]),
+            (&[(0, "0.31")], &[]),
+            (&[(1, "0.30")], &[WP]),
+            (&[(1, "0.29")], &[]),
+            (&[(3, "0")], &[KSAT]),
+            (&[(3, "0.0001")], &[]),
+            (&[(4, "-0.1")], &[KSLOPE]),
+            (&[(4, "0")], &[]),
+            (&[(5, "-0.1")], &[TSLOPE]),
+            (&[(5, "0")], &[]),
+            (&[(6, "-0.01")], &[UPPER_EVAP]),
+            (&[(6, "0")], &[]),
+            // A fraction above one is not refused, here or by the
+            // predecessor.
+            (&[(6, "1.5")], &[]),
+            (&[(7, "-0.1")], &[LOWER_EVAP]),
+            (&[(7, "0")], &[]),
+            (&[(10, "79.9")], &[TABLE]),
+            (&[(10, "80")], &[]),
+            (&[(11, "0.14")], &[DRY]),
+            (&[(11, "0.15")], &[]),
+            (&[(11, "0.51")], &[WET]),
+            (&[(11, "0.5")], &[]),
+            // The optional pattern follows the moisture on the line.
+            (&[(11, "0.30  MON")], &[]),
+            (&[(11, "0.30  DAY")], &[PATTERN]),
+            (&[(11, "0.30  HRS")], &[PATTERN]),
+            (&[(11, "0.30  WKD")], &[PATTERN]),
+        ];
+        for (changes, reasons) in cases {
+            let mut aquifer = AQUIFER;
+            for (column, value) in *changes {
+                aquifer[*column] = value;
+            }
+            let found = aquifer_findings(&aquifer_model(aquifer, "*"));
+            assert!(
+                found.iter().all(|(element, _)| element == "AQ1"),
+                "{changes:?}: {found:?}"
+            );
+            let found: Vec<_> = found.into_iter().map(|(_, why)| why).collect();
+            assert_eq!(&found, reasons, "{changes:?}");
+        }
+        // The findings refuse the run.
+        assert!(ValidationKind::BadAquiferParameters(DRY).is_error());
+    }
+
+    /// A parcel's overrides are held to the same rules over the values it
+    /// ends up with, and the finding names the parcel.
+    #[test]
+    fn groundwater_overrides_are_held_to_the_aquifer_rules() {
+        // Overrides: threshold elevation, bottom, water table, moisture.
+        let cases: &[(&str, &[&str])] = &[
+            ("*  *  *  *", &[]),
+            ("*  84  86  0.4", &[]),
+            // A bottom raised above the aquifer's own water table, and a
+            // water table lowered under the aquifer's own bottom.
+            (
+                "*  86  *  *",
+                &["initial water table must not be below the aquifer bottom"],
+            ),
+            (
+                "*  *  79  *",
+                &["initial water table must not be below the aquifer bottom"],
+            ),
+            // The pair moved together is a deeper aquifer, not a fault.
+            ("*  70  75  *", &[]),
+            (
+                "*  *  *  0.1",
+                &["initial moisture must not be below the wilting point"],
+            ),
+            (
+                "*  *  *  0.6",
+                &["initial moisture must not be above the porosity"],
+            ),
+        ];
+        for (overrides, reasons) in cases {
+            let expected: Vec<_> = reasons.iter().map(|r| ("S1".to_string(), *r)).collect();
+            let found = aquifer_findings(&aquifer_model(AQUIFER, overrides));
+            assert_eq!(found, expected, "{overrides}");
+        }
+        // An aquifer already at fault is reported once, not again for each
+        // parcel that takes its values.
+        let mut dry = AQUIFER;
+        dry[11] = "0.1";
+        let found = aquifer_findings(&aquifer_model(dry, "*"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        // A parcel that supplies a usable value does not excuse the aquifer.
+        let found = aquifer_findings(&aquifer_model(dry, "*  *  *  0.3"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "AQ1");
+        // Nor does it take the blame for a rule its overrides do not touch.
+        let mut drowned = AQUIFER;
+        drowned[10] = "79";
+        let found = aquifer_findings(&aquifer_model(drowned, "*  *  *  0.3"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "AQ1");
+    }
+
+    /// The ground is compared with the water table the parcel starts from:
+    /// its own where given, the aquifer's otherwise.
+    #[test]
+    fn ground_is_checked_against_the_water_table_the_parcel_ends_up_with() {
+        // The parcel's ground is at 95; the aquifer's bottom is at 80.
+        let refused = |aquifer_table: &'static str, overrides: &str| {
+            let mut aquifer = AQUIFER;
+            aquifer[10] = aquifer_table;
+            let (_, v) = validated(&aquifer_model(aquifer, overrides));
+            has(&v, "S1", |k| {
+                matches!(k, ValidationKind::GroundBelowWaterTable)
+            })
+        };
+        assert!(!refused("85", "*"));
+        assert!(refused("96", "*"));
+        assert!(!refused("96", "*  *  85  *"), "the override lowers it");
+        assert!(refused("85", "*  *  97  *"), "the override raises it");
+        assert!(!refused("85", "*  *  95  *"), "level with the ground");
     }
 
     #[test]

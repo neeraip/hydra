@@ -313,11 +313,15 @@ fn recognise(text: &str) -> Option<(Layout, f64, String)> {
             if line.len() < head + groups * 7 {
                 continue;
             }
-            let station = &line[..7];
-            let element = &line[head - 3..head];
+            // A column inside a character is not this layout's column.
+            let (Some(station), Some(stamp), Some(element)) =
+                (line.get(..7), line.get(7..head), line.get(head - 3..head))
+            else {
+                continue;
+            };
             let layout = Layout::Canada { wide, short_year };
             if station.bytes().all(|b| b.is_ascii_digit())
-                && line[7..head].bytes().all(|b| b.is_ascii_digit())
+                && stamp.bytes().all(|b| b.is_ascii_digit())
                 && element.trim().parse::<u32>().ok() == layout.rainfall_element()
             {
                 let interval = if wide { 900.0 } else { 3600.0 };
@@ -433,7 +437,7 @@ pub fn parse_archive_file(
                 let Some(group) = line.get(k..k + width) else {
                     break;
                 };
-                let Ok(value) = group[..6].trim().parse::<i64>() else {
+                let Some(value) = group.get(..6).and_then(|v| v.trim().parse::<i64>().ok()) else {
                     break;
                 };
                 // Tenths of a millimetre. Missing is −99999, which this
@@ -450,8 +454,9 @@ pub fn parse_archive_file(
             continue;
         }
         let mut k = start;
-        while k + width <= line.len() {
-            let group = &line[k..k + width];
+        // A group that cannot be cut out is unreadable, and ends the line as
+        // one whose fields do not parse does.
+        while let Some(group) = line.get(k..k + width) {
             k += width;
             let Some((hour, minute, value, flag)) = archive_group(group, layout) else {
                 break;

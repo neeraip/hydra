@@ -24,6 +24,7 @@
 
 use std::io::{Seek, Write};
 
+pub use hydra_engine_uds::simulation::sinks::FinishedResults;
 use hydra_interop_epanet::WritableSimulation as _;
 
 /// A results sink: the writer a session persists results into. The caller
@@ -240,19 +241,31 @@ impl EngineSession {
         }
     }
 
-    /// Finalize the results sink after the run completes. A no-op when no
-    /// sink was attached.
+    /// Finalize the results sinks after the run completes. A no-op when no
+    /// sink was attached. The network results are finished even when the
+    /// error is the surface's; [`Self::finish_results_each`] tells the two
+    /// apart.
     pub fn finish_results(&mut self) -> std::io::Result<()> {
+        let ended = self.finish_results_each();
+        ended.network.and(ended.surface)
+    }
+
+    /// Finalize the results sinks and report how each one ended. An error
+    /// in [`FinishedResults::surface`] alone means the network results are
+    /// complete: the run is done, short of its surface. Engines without a
+    /// surface always report that half `Ok`.
+    pub fn finish_results_each(&mut self) -> FinishedResults {
         match self {
             Self::Wds(r) => {
                 let run = &mut r.0;
-                if let Some(stream) = run.stream.take() {
-                    let mut w = stream.finish(&run.sim)?;
-                    w.flush()?;
+                FinishedResults {
+                    network: run.stream.take().map_or(Ok(()), |stream| {
+                        stream.finish(&run.sim).and_then(|mut w| w.flush())
+                    }),
+                    surface: Ok(()),
                 }
-                Ok(())
             }
-            Self::Uds(r) => r.0.sim.finish_results(),
+            Self::Uds(r) => r.0.sim.finish_results_each(),
         }
     }
 
@@ -531,5 +544,110 @@ mod sidecar_tests {
             read_warnings(&bytes).expect("read back")
         );
         assert!(read_warnings(b"").is_err(), "no bytes is not an empty list");
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    /// Rain on a two-cell mesh over a coupled junction.
+    const MESH: &str = "\
+[OPTIONS]
+FLOW_UNITS    CMS
+START_DATE    06/01/2024
+START_TIME    00:00
+END_DATE      06/01/2024
+END_TIME      00:10
+ROUTING_STEP  5
+REPORT_STEP   0:05:00
+[RAINGAGES]
+RG1  INTENSITY  0:05  1.0  TIMESERIES  TS1
+[TIMESERIES]
+TS1  0:00  50.0
+TS1  0:30  50.0
+[JUNCTIONS]
+J1  100.0  2.0
+[OUTFALLS]
+O1  99.0  FREE
+[CONDUITS]
+C1  J1  O1  100  0.013  0  0
+[XSECTIONS]
+C1  CIRCULAR  0.5  0  0  0
+[2D_OPTIONS]
+RAINFALL_MODE  SYSTEM
+[2D_VERTICES]
+0  0  102.0
+1  0  102.0
+1  1  102.0
+0  1  102.0
+[2D_TRIANGLES]
+0  1  2  0.05
+0  2  3  0.05
+[2D_VERTEX_NODE_MAP]
+0  J1  0.65  0.05
+";
+
+    /// A destination with no space left.
+    struct Full(&'static str);
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(self.0))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Full {
+        fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// Buffered well past what the run writes, so the disk is met only when
+    /// the results are finished.
+    fn full(why: &'static str) -> std::io::BufWriter<Full> {
+        std::io::BufWriter::with_capacity(1 << 20, Full(why))
+    }
+
+    /// A completed mesh run whose surface disk is full.
+    fn run_without_surface_space(network: Box<dyn WriteSeek>) -> EngineSession {
+        let sim = hydra_interop_swmm::session::open(MESH).expect("open").0;
+        let mut es = EngineSession::from_uds(sim);
+        es.begin_results(network, MayCheckpoint::No, "", "")
+            .expect("begin");
+        hydra_interop_swmm::session::begin_overland_results(
+            es.as_uds_mut().expect("a uds run"),
+            Box::new(full("surface disk full")),
+        )
+        .expect("begin surface");
+        while !es.advance().expect("advance").done {}
+        es
+    }
+
+    /// An application that asks only whether the results were written is
+    /// told when the surface was not; otherwise it would keep a sidecar no
+    /// reader accepts and call the run done.
+    #[test]
+    fn finishing_reports_a_failure_of_the_surface_alone() {
+        let sound = || Box::new(std::io::Cursor::new(Vec::new()));
+        let err = run_without_surface_space(sound())
+            .finish_results()
+            .expect_err("the surface results were lost");
+        assert_eq!(err.to_string(), "surface disk full");
+
+        let ended = run_without_surface_space(sound()).finish_results_each();
+        assert!(ended.network.is_ok() && ended.surface.is_err(), "{ended:?}");
+    }
+
+    /// With both lost, the single answer is the network's.
+    #[test]
+    fn finishing_reports_the_network_failure_first() {
+        let err = run_without_surface_space(Box::new(full("network disk full")))
+            .finish_results()
+            .expect_err("both results were lost");
+        assert_eq!(err.to_string(), "network disk full");
     }
 }

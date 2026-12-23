@@ -32,8 +32,13 @@ import {
 interface NetworkVersionCtx {
   version: number;
   bumpNetwork: () => void;
-  /** Scenario IDs (or null for base model) whose network was edited after the last run. */
-  /** Mark a scenario's results as stale because its network was edited. */
+  /**
+   * Record that a target's network was edited just now.
+   *
+   * Call it for an edit, never for a state read from disk. The time it
+   * records is what a finished run is compared with, so a target marked on
+   * load would look edited during any run already under way.
+   */
   markEdited: (projectId: string, scenarioId: string | null) => void;
   /**
    * Clear the stale flag after a successful run for that scenario.
@@ -51,7 +56,12 @@ interface NetworkVersionCtx {
     scenarioId: string | null,
     runStartedAt?: number | null,
   ) => void;
-  /** Whether that target has edits since its last run. */
+  /**
+   * Whether that target was edited in this session since its last run.
+   *
+   * Edits from an earlier session are the record's own `"stale"` state. A
+   * reader wanting either asks `resultsOutOfDate`.
+   */
   isEdited: (projectId: string | null, scenarioId: string | null) => boolean;
 }
 
@@ -92,10 +102,9 @@ export function makeCoalescedScheduler(fn: () => void): () => void {
  * every other project's base model along with it, showing a false "stale"
  * badge and preflight warning after a switch.
  *
- * Keyed rather than reset on project change deliberately — the toolbar
- * re-seeds this set from persisted state when a project loads, so a reset
- * would have to be ordered against that seeding, and losing the race would
- * silently discard the new project's real stale flags.
+ * Keyed rather than reset on project change, because a run queued in one
+ * project can finish while another is open, and its marker has to still be
+ * there to clear or to keep.
  */
 export function editedKey(
   projectId: string,
@@ -112,8 +121,8 @@ export function editedKey(
 
 export function NetworkVersionProvider({ children }: { children: ReactNode }) {
   const [version, setVersion] = useState(0);
-  // When each target was edited, in epoch seconds — not merely *that* it
-  // was. A run only answers the edits that preceded it, and the answer to
+  // When each target was last edited, in epoch seconds — not merely *that*
+  // it was. A run only answers the edits that preceded it, and the answer to
   // "may I clear this" is a comparison of two times.
   const [editedTargets, setEditedTargets] = useState<
     ReadonlyMap<string, number>
@@ -155,14 +164,15 @@ export function NetworkVersionProvider({ children }: { children: ReactNode }) {
   const markEdited = useCallback(
     (projectId: string, scenarioId: string | null) => {
       const key = editedKey(projectId, scenarioId);
-      // The *first* edit since the last run is the one whose time
-      // matters: a later one is no less answered by a run that started
-      // before either. Keeping the earliest also makes the comparison
-      // stable while someone types.
+      const now = Math.floor(Date.now() / 1000);
+      // The *latest* edit is the one whose time matters. A run answers every
+      // edit before it started and none after, so it answers all of them
+      // only when it answers the last. Keeping the first let a run clear
+      // the marker for an edit made while it was in flight.
       setEditedTargets((prev) => {
-        if (prev.has(key)) return prev;
+        if (prev.get(key) === now) return prev;
         const next = new Map(prev);
-        next.set(key, Math.floor(Date.now() / 1000));
+        next.set(key, now);
         return next;
       });
     },

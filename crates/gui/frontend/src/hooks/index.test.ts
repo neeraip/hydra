@@ -20,9 +20,12 @@ import {
   enqueueRuns,
   fetchProjectsShared,
   getVersions,
+  hasResults,
   type Project,
   projectHasNetwork,
+  resultsOutOfDate,
   type SimParams,
+  targetState,
   updateSimParams,
 } from "./index";
 import { formatIpcError, onIpcError, tryInvoke, tryInvokeOr } from "./ipc";
@@ -236,5 +239,56 @@ describe("projectHasNetwork", () => {
     // Defensive: a model that parses always has nodes, so this shape should
     // not occur — but reading it as "empty" would hide a real network.
     expect(projectHasNetwork({ ...base, linkCount: 1 })).toBe(true);
+  });
+});
+
+// ── run state words ──────────────────────────────────────────────────────────
+
+// The backend writes these words into the project and scenario records. Its
+// side is `dto_state_stale_when_the_model_changed_since_the_run` in
+// `commands/projects.rs`; a renamed word has to fail on both.
+describe("the backend's word for results older than the model", () => {
+  it("is 'stale', which still has results", () => {
+    expect(hasResults("stale")).toBe(true);
+    expect(hasResults("simulated")).toBe(true);
+  });
+
+  it("no other state has results", () => {
+    for (const s of ["draft", "ready", "not-run", "running", "failed"]) {
+      expect(hasResults(s)).toBe(false);
+    }
+    expect(hasResults(null)).toBe(false);
+    expect(hasResults(undefined)).toBe(false);
+  });
+
+  it("is enough on its own to call results out of date", () => {
+    // After a restart the session has marked nothing.
+    expect(resultsOutOfDate(false, "stale")).toBe(true);
+    expect(resultsOutOfDate(true, "simulated")).toBe(true);
+    expect(resultsOutOfDate(false, "simulated")).toBe(false);
+    expect(resultsOutOfDate(false, null)).toBe(false);
+  });
+});
+
+describe("targetState", () => {
+  const scenarios = [
+    { id: "s1", state: "stale" },
+    { id: "s2", state: "simulated" },
+  ];
+
+  it("reads the project's own state for the base model", () => {
+    expect(targetState({ state: "simulated" }, scenarios, null)).toBe(
+      "simulated",
+    );
+  });
+
+  it("reads the scenario's state for a scenario, never the base model's", () => {
+    expect(targetState({ state: "simulated" }, scenarios, "s1")).toBe("stale");
+    expect(targetState({ state: "stale" }, scenarios, "s2")).toBe("simulated");
+  });
+
+  it("is null until the record has loaded", () => {
+    expect(targetState(undefined, [], null)).toBeNull();
+    expect(targetState({ state: "stale" }, [], "s1")).toBeNull();
   });
 });

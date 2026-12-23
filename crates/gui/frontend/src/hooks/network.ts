@@ -9,7 +9,14 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Link, LinkType, Node, NodeType } from "../types";
 import { fetchInto } from "./fetchInto";
-import { invoke, isTauri, tryInvoke, tryInvokeOr } from "./ipc";
+import {
+  formatIpcError,
+  invoke,
+  isTauri,
+  tryInvoke,
+  tryInvokeOr,
+  tryInvokeResult,
+} from "./ipc";
 import type { ValidationFinding } from "./issues";
 import type { NetworkSummary } from "./NetworkDataContext";
 import { useNetworkData } from "./NetworkDataContext";
@@ -565,6 +572,12 @@ export function formatInpImportError(err: unknown): string {
   return `Could not import the model file: ${detail}`;
 }
 
+/** `load_project_network` rejected: the model is there and could not be
+ *  read. The message is the backend's reason, line number included. */
+export class ModelLoadError extends Error {
+  override name = "ModelLoadError";
+}
+
 /**
  * Load the INP for the base model (`scenarioId = null`) or a named scenario
  * into the backend `NetworkState` so callers can bump `networkVersion` to
@@ -573,20 +586,22 @@ export function formatInpImportError(err: unknown): string {
  * The backend responds with the compact binary snapshot layout (see
  * `decodeNetworkSnapshot`). Returns a nodes+links snapshot when loaded, or
  * `null` when the target INP does not exist yet (encoded as a payload with
- * the "present" flag clear) or when running outside Tauri / the command
- * failed (reported via onIpcError). Decode failures and unexpected payload
- * types throw.
+ * the "present" flag clear) or when running outside Tauri. A command that
+ * failed throws {@link ModelLoadError} as well as being reported via
+ * onIpcError: a model that cannot be read is not a model that is not there.
+ * Decode failures and unexpected payload types throw too.
  */
 export async function loadProjectNetwork(
   projectId: string,
   scenarioId: string | null,
 ): Promise<{ nodes: Node[]; links: Link[]; regions: Region[] } | null> {
-  const buf = await tryInvoke<ArrayBuffer>("load_project_network", {
+  if (!isTauri()) return null;
+  const read = await tryInvokeResult<ArrayBuffer>("load_project_network", {
     projectId,
     scenarioId,
   });
-  // `null` = outside Tauri or the command failed (reported via onIpcError).
-  if (buf === null) return null;
+  if (!read.ok) throw new ModelLoadError(formatIpcError(read.error));
+  const buf = read.value;
   // An unexpected payload type is a frontend/backend contract break, not
   // the "target INP missing" case — that one is a real ArrayBuffer with the
   // "present" flag clear, which decodeNetworkSnapshot maps to null.

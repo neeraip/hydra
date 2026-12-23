@@ -44,6 +44,7 @@ import {
   GENERIC_SNAPSHOT_VERSION,
   isStructuralNetworkChange,
   loadProjectNetwork,
+  ModelLoadError,
   parseElementAttribute,
   SNAPSHOT_VERSION,
 } from "./network";
@@ -497,10 +498,15 @@ describe("loadProjectNetwork", () => {
     expect(mockInvoke).not.toHaveBeenCalled();
   });
 
-  it("returns null when the command fails (tryInvoke swallows + reports)", async () => {
+  // It resolved null, the answer for a project with no model, so a model
+  // that could not be read was shown as an empty network.
+  it("throws the backend's reason when the command fails", async () => {
     stubTauriShell();
-    mockInvoke.mockRejectedValueOnce("boom");
-    await expect(loadProjectNetwork("p1", null)).resolves.toBeNull();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockInvoke.mockRejectedValueOnce("line 12: bad number");
+    const failure = await loadProjectNetwork("p1", null).catch((e) => e);
+    expect(failure).toBeInstanceOf(ModelLoadError);
+    expect(failure.message).toBe("line 12: bad number");
   });
 
   it("decodes an ArrayBuffer payload into nodes+links", async () => {

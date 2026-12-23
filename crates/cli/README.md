@@ -94,10 +94,14 @@ would return a confident wrong answer instead of an error.
 | Code | Meaning |
 |------|---------|
 | `0` | Simulation completed (warnings may appear in the report) |
-| `1` | Usage/input error (bad arguments, bad INP, HTTP 4xx, missing input file) |
+| `1` | Usage/input error (bad arguments, bad INP, HTTP 4xx, missing input file, an output path naming an input or another output) |
 | `2` | Solver error (non-convergence or singularity) |
 | `3` | I/O error (permission denied, HTTP 5xx, network failure) |
 | `4` | Internal error (unexpected engine state; please report a bug) |
+
+If only the 2D surface results (`.2d.out`) cannot be written, Hydra still
+finishes the network results and the report, then exits with code `3`. The
+error message names the surface file.
 
 ## License
 

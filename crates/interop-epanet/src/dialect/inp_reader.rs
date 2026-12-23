@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use hydra_common::Recognition;
 
-use crate::dialect::{units::make_ucf, ParseError, ReadError};
+use crate::dialect::{strip_bom, units::make_ucf, ParseError, ReadError};
 use crate::engine_api::{
     ActionValue, Curve, CurveKind, CurvePoint, DemandCategory, DemandModel, FlowUnits,
     HeadLossFormula, Junction, Link, LinkBase, LinkKind, LinkStatus, LogicOp, MixModel, Network,
@@ -213,7 +213,7 @@ const EPANET_ONLY_SECTIONS: &[&str] = &[
 /// reach it through [`crate::dialect::recognize`], which applies the §4.1 shape test
 /// first.
 pub(super) fn recognize_dialect(bytes: &[u8]) -> Recognition {
-    let text = String::from_utf8_lossy(bytes);
+    let text = String::from_utf8_lossy(strip_bom(bytes));
     let sections = section_names(&text);
 
     // A foreign marker settles it, and outranks any shared section that
@@ -258,16 +258,24 @@ where
 /// `hydra-gui` typically use the higher-level [`crate::dialect::parse`] wrapper
 /// which handles format detection.
 pub fn parse_inp(bytes: &[u8]) -> Result<Network, ParseError> {
-    let network = build_network(bytes)?;
+    let network = build_network(bytes, ReadMode::Strict)?;
     network.validate().map_err(ParseError::NotSimulable)?;
     Ok(network)
 }
 
+/// Which of the two parse modes (spec §4.1.2) a read is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Strict,
+    Tolerant,
+}
+
 /// Read an INP file into a `Network` without applying the §2.9 validation
-/// pass. Shared by both parse modes (spec §4.1.2) so they cannot drift: the
-/// only difference between them is what each does with `Network::validate`.
-fn build_network(bytes: &[u8]) -> Result<Network, ReadError> {
-    let text = String::from_utf8_lossy(bytes);
+/// pass. Shared by both parse modes (spec §4.1.2) so they cannot drift: they
+/// differ in what each does with `Network::validate`, and in the one line
+/// shape `parse_pumps` accepts for an unfinished pump.
+fn build_network(bytes: &[u8], mode: ReadMode) -> Result<Network, ReadError> {
+    let text = String::from_utf8_lossy(strip_bom(bytes));
 
     let sections = split_sections(&text);
 
@@ -403,6 +411,7 @@ fn build_network(bytes: &[u8]) -> Result<Network, ReadError> {
         &mut links,
         &mut link_id_to_idx,
         &node_id_to_idx,
+        mode,
     )?;
     parse_valves(
         sections.get("VALVES").map(|v| v.as_slice()).unwrap_or(&[]),
@@ -684,7 +693,7 @@ fn build_network(bytes: &[u8]) -> Result<Network, ReadError> {
 /// simulated** when the error list is non-empty, and those errors must be
 /// surfaced rather than dropped.
 pub fn parse_inp_tolerant(bytes: &[u8]) -> Result<(Network, Vec<ValidationError>), ReadError> {
-    let network = build_network(bytes)?;
+    let network = build_network(bytes, ReadMode::Tolerant)?;
     let errors = network.validate().err().unwrap_or_default();
     Ok((network, errors))
 }
@@ -1794,16 +1803,22 @@ fn parse_pipes(
 // ── Pumps ─────────────────────────────────────────────────────────────────────
 // Format: ID  Node1  Node2  Parameters...
 // Parameters:  HEAD <curve_id>  |  POWER <value>  |  SPEED <value>  |  PATTERN <id>
+//
+// A tolerant read also accepts a line with no parameters at all: earlier
+// versions saved an unfinished pump that way (spec §4.3). It is read as a pump
+// at speed 1, and §2.9 reports the curve it lacks.
 
 fn parse_pumps(
     lines: &[SecLine<'_>],
     links: &mut Vec<Link>,
     link_map: &mut HashMap<String, usize>,
     node_map: &HashMap<String, usize>,
+    mode: ReadMode,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "PUMPS", |line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 4 {
+        let unfinished = mode == ReadMode::Tolerant && fields.len() == 3;
+        if fields.len() < 4 && !unfinished {
             return Err(ReadError::InvalidField {
                 field: "PUMPS".into(),
                 reason: format!(
@@ -2095,7 +2110,13 @@ fn parse_controls(
                     });
                 }
             };
-            let grade = parse_f64(fields[3 + 4], "CONTROLS.grade")?;
+            let Some(value) = fields.get(3 + 4) else {
+                return Err(ReadError::InvalidField {
+                    field: "CONTROLS.grade".into(),
+                    reason: format!("no value after {}", rest[3]),
+                });
+            };
+            let grade = parse_f64(value, "CONTROLS.grade")?;
             controls.push(SimpleControl {
                 link: link_idx,
                 trigger_type: trigger,
@@ -3436,6 +3457,55 @@ PMP1    R1    J1
 Units    GPM
 ";
         let err = parse_inp(inp).expect_err("3-field pump line should fail");
+        assert!(err.to_string().contains("[PUMPS]"), "got: {err}");
+    }
+
+    /// Hydra once saved a pump with no curve, power or speed as a line of its
+    /// id and nodes alone. Those files exist, and an editor must reopen what
+    /// it saved (spec §4.3). What is missing is still said, by §2.9.
+    #[test]
+    fn a_pump_line_without_parameters_opens_tolerantly_as_an_unfinished_pump() {
+        let inp = b"\
+[JUNCTIONS]
+J1    0    10
+
+[RESERVOIRS]
+R1    100
+
+[PUMPS]
+PMP1    R1    J1
+
+[OPTIONS]
+Units    GPM
+";
+        let (net, errors) = parse_inp_tolerant(inp).expect("must open");
+        assert_eq!(net.links.len(), 1);
+        assert_eq!(net.links[0].base.id, "PMP1");
+        assert_eq!(net.links[0].base.initial_setting, Some(1.0));
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [ValidationError::MissingRequiredCurve { object_id, .. }] if object_id == "PMP1"
+            ),
+            "got: {errors:?}"
+        );
+    }
+
+    /// The exception is one shape wide: a pump that does not say what it
+    /// joins cannot be placed in a network, finished or not.
+    #[test]
+    fn a_pump_line_without_both_nodes_is_refused_even_tolerantly() {
+        let inp = b"\
+[JUNCTIONS]
+J1    0    10
+
+[RESERVOIRS]
+R1    100
+
+[PUMPS]
+PMP1    R1
+";
+        let err = parse_inp_tolerant(inp).expect_err("2-field pump line");
         assert!(err.to_string().contains("[PUMPS]"), "got: {err}");
     }
 

@@ -35,14 +35,18 @@ import {
   type PumpEnergyRecord,
   type ResultMeta,
   type RunQueueItem,
+  resultsOutOfDate,
   runWarningsToIssues,
   type Task,
+  targetState,
   useProjects,
+  useScenarios,
   validationFindingsToIssues,
 } from "./hooks";
 import { fetchInto } from "./hooks/fetchInto";
 import { useNetworkVersion } from "./hooks/NetworkVersionContext";
 import { backfillTask, taskNeedsBackfill } from "./hooks/taskBackfill";
+import { useWindowFocus } from "./hooks/useWindowFocus";
 
 /** "HH:MM" label used for task and issue timestamps. */
 /** History label for a progress event's phase code. Data-driven: the
@@ -135,6 +139,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
     bumpProjects,
     bumpScenarios,
     projectsVersion,
+    scenariosVersion,
     activeProjectId,
     activeScenarioId,
     networkLoadFailure,
@@ -169,6 +174,25 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
   const [validationIssues, setValidationIssues] = useState<Issue[]>([]);
   // Last run's solver warnings (`get_run_warnings`), mapped to Issue shape.
   const [runWarningIssues, setRunWarningIssues] = useState<Issue[]>([]);
+
+  const projects = useProjects(projectsVersion);
+  const scenarios = useScenarios(activeProjectId, scenariosVersion);
+  // The files a model reads are changed in other programs, so coming back to
+  // the window is when results can have gone out of date.
+  useWindowFocus(
+    useCallback(() => {
+      bumpProjects();
+      bumpScenarios();
+    }, [bumpProjects, bumpScenarios]),
+  );
+  const activeResultsOutOfDate = resultsOutOfDate(
+    isEdited(activeProjectId, activeScenarioId),
+    targetState(
+      projects.find((p) => p.id === activeProjectId),
+      scenarios,
+      activeScenarioId,
+    ),
+  );
 
   // Fetch validation findings whenever the active project/scenario changes or
   // the network structurally changes (`networkVersion` is the same retrigger
@@ -367,7 +391,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
 
     // The model failed to load — most commonly an INP hand-edited outside
     // Hydra that no longer parses. The parser error is line-anchored;
-    // persists (unlike the toast) until the next successful load clears it.
+    // persists (unlike the toast) until a load or an import succeeds.
     if (networkLoadFailure) {
       pushIssue({
         id: "model-load-failed",
@@ -395,15 +419,15 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
       });
     }
 
-    if (isEdited(activeProjectId, activeScenarioId ?? null)) {
+    if (activeResultsOutOfDate) {
       pushIssue({
         id: `preflight-stale-${activeScenarioId ?? "base"}`,
         severity: "warn",
         source: "preflight",
         code: "RESULTS-STALE",
-        title: "Network changed since the last run",
+        title: "Results are out of date",
         detail:
-          "Simulation results may be stale for the active scenario because the network was edited after the last successful run.",
+          "The model, or a file it reads, has changed since the last run. Run the simulation again to update the results.",
       });
     }
 
@@ -435,7 +459,7 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
     coordMissingCount,
     coordStatus,
     coordTotalCount,
-    isEdited,
+    activeResultsOutOfDate,
     networkLoadFailure,
     resultMeta,
     resultsTopologyStale,
@@ -484,7 +508,6 @@ export function SimulationProvider({ children }: { children: ReactNode }) {
 
   // Keep a live ref to the project list so the queue event handler can resolve
   // project names without being captured in a stale closure.
-  const projects = useProjects(projectsVersion);
   const projectsRef = useRef(projects);
   useEffect(() => {
     projectsRef.current = projects;

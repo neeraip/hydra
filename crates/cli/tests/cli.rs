@@ -697,3 +697,571 @@ fn checkpointing_a_distribution_model_is_refused() {
         .code(1)
         .stderr(predicate::str::contains("does not checkpoint"));
 }
+
+// ── Surface results (uds §12.2) ─────────────────────────────────────────
+
+/// Rain on a square mesh of `side` by `side` quads, coupled to one
+/// junction, reporting every minute: a sidecar whose records far outgrow
+/// both its own header and the network results.
+#[cfg(unix)]
+fn square_mesh_model(side: usize) -> String {
+    use std::fmt::Write as _;
+    let mut m = String::from(
+        "[OPTIONS]\nFLOW_UNITS CMS\nSTART_DATE 06/01/2024\nSTART_TIME 00:00\n\
+         END_DATE 06/01/2024\nEND_TIME 00:30\nROUTING_STEP 5\nREPORT_STEP 0:01:00\n\
+         [RAINGAGES]\nRG1 INTENSITY 0:05 1.0 TIMESERIES TS1\n\
+         [TIMESERIES]\nTS1 0:00 50.0\nTS1 0:30 50.0\n\
+         [JUNCTIONS]\nJ1 100.0 2.0\n[OUTFALLS]\nO1 99.0 FREE\n\
+         [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n[XSECTIONS]\nC1 CIRCULAR 0.5 0 0 0\n\
+         [2D_OPTIONS]\nRAINFALL_MODE SYSTEM\n\
+         [2D_VERTEX_NODE_MAP]\n0 J1 0.65 0.05\n[2D_VERTICES]\n",
+    );
+    for y in 0..=side {
+        for x in 0..=side {
+            writeln!(m, "{} {} 102.0", x * 10, y * 10).expect("write");
+        }
+    }
+    m.push_str("[2D_TRIANGLES]\n");
+    for y in 0..side {
+        for x in 0..side {
+            let a = y * (side + 1) + x;
+            let (b, d) = (a + 1, a + side + 1);
+            writeln!(m, "{a} {b} {} 0.05\n{a} {} {d} 0.05", d + 1, d + 1).expect("write");
+        }
+    }
+    m
+}
+
+/// Losing the surface results costs the run neither its network results
+/// nor its report, and the exit code still says an output was lost.
+///
+/// The disk "fills" through the shell's file-size limit, which only the
+/// sidecar is big enough to reach.
+#[cfg(unix)]
+#[test]
+fn a_failed_surface_write_keeps_the_network_results_and_exits_3() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("mesh.inp"), square_mesh_model(30)).expect("write");
+
+    let run = |stem: &str, limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; {limit} exec \"$@\""), "sh"])
+            .arg(assert_cmd::cargo::cargo_bin("hydra"))
+            .arg("run")
+            .arg(at("mesh.inp"))
+            .arg("--results")
+            .arg(at(&format!("{stem}.out")))
+            .arg("--summary")
+            .arg(at(&format!("{stem}.rpt")))
+            .assert()
+    };
+    run("whole", "").success();
+    // Units are 512 or 1024 bytes depending on the shell; both are far
+    // above the network results and far below the sidecar.
+    let size = |name: &str| std::fs::metadata(at(name)).expect("written").len();
+    assert!(size("whole.out") < 40_000 && size("whole.rpt") < 40_000);
+    assert!(size("whole.2d.out") > 250_000, "{}", size("whole.2d.out"));
+
+    run("cut", "ulimit -f 100;")
+        .code(3)
+        .stderr(predicate::str::contains("2D surface results"))
+        .stderr(predicate::str::contains("cut.2d.out"));
+    let read = |name: &str| std::fs::read(at(name)).expect("written");
+    assert!(
+        read("cut.out") == read("whole.out"),
+        "the network results were not kept"
+    );
+    assert!(size("cut.rpt") > 0, "the report was not written");
+    assert!(at("cut.out.warnings.json").exists() == at("whole.out.warnings.json").exists());
+}
+
+// ── Output paths that name another file the command needs ───────────────
+
+/// Every file directly inside `dir`, with its contents.
+fn files_in(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.is_file())
+        .map(|p| (p.clone(), std::fs::read(&p).expect("read")))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Run `args` in `dir` and require a refusal: exit 1, one input error naming
+/// both files by the words in `labels`, and the directory left as it was.
+fn assert_collision_refused(dir: &std::path::Path, args: &[&str], labels: [&str; 2]) {
+    let before = files_in(dir);
+    hydra()
+        .args(args)
+        .current_dir(dir)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("input/arguments"))
+        .stderr(predicate::str::contains("names the same file as"))
+        .stderr(predicate::str::contains(labels[0]))
+        .stderr(predicate::str::contains(labels[1]));
+    let changed = before != files_in(dir);
+    assert!(!changed, "a refused command touched a file: {args:?}");
+}
+
+/// A directory holding a water model `w.inp` and a drainage model `u.inp`,
+/// the second with `extra` appended.
+fn collision_dir(extra: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(fixture_path("four_node_loop.inp"), dir.path().join("w.inp")).expect("copy");
+    std::fs::write(
+        dir.path().join("u.inp"),
+        uds_fixture("00:30:00") + "\n" + extra,
+    )
+    .expect("write");
+    dir
+}
+
+/// `hydra run w.inp --summary w.inp` replaced the model with a report and
+/// exited 0. So did every other output flag, on both engines.
+#[test]
+fn a_run_refuses_to_overwrite_its_model() {
+    let dir = collision_dir("");
+    for (model, respelled) in [("w.inp", "./w.inp"), ("u.inp", "./u.inp")] {
+        for flag in ["--results", "--summary"] {
+            for output in [model, respelled] {
+                assert_collision_refused(
+                    dir.path(),
+                    &["run", model, flag, output],
+                    [flag, "the model"],
+                );
+            }
+        }
+    }
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--checkpoint", "u.inp"],
+        ["--checkpoint", "the model"],
+    );
+}
+
+#[test]
+fn a_run_refuses_two_outputs_in_one_file() {
+    let dir = collision_dir("");
+    for model in ["w.inp", "u.inp"] {
+        assert_collision_refused(
+            dir.path(),
+            &["run", model, "--results", "a.out", "--summary", "a.out"],
+            ["--results", "--summary"],
+        );
+    }
+    // The warnings beside the results are an output too.
+    assert_collision_refused(
+        dir.path(),
+        &[
+            "run",
+            "w.inp",
+            "--results",
+            "a",
+            "--summary",
+            "a.warnings.json",
+        ],
+        ["warnings file written beside --results", "--summary"],
+    );
+    assert_collision_refused(
+        dir.path(),
+        &[
+            "run",
+            "u.inp",
+            "--results",
+            "a",
+            "--checkpoint",
+            "a.warnings.json",
+        ],
+        ["warnings file written beside --results", "--checkpoint"],
+    );
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--checkpoint", "a", "--summary", "a"],
+        ["--checkpoint", "--summary"],
+    );
+}
+
+#[test]
+fn a_run_refuses_to_overwrite_the_checkpoint_it_resumes_from() {
+    let dir = collision_dir("");
+    hydra()
+        .args(["run", "u.inp", "--checkpoint", "a.hcp"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--resume", "a.hcp", "--results", "a.hcp"],
+        ["--resume", "--results"],
+    );
+}
+
+/// The files a drainage model declares are the user's as much as the model
+/// is: neither a flag nor the model's own SAVE may land on one.
+#[test]
+fn a_run_refuses_to_overwrite_the_files_its_model_declares() {
+    let dir = collision_dir("[FILES]\nSAVE HOTSTART end.hsf\n");
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--summary", "end.hsf"],
+        ["--summary", "SAVE HOTSTART"],
+    );
+    hydra()
+        .args(["run", "u.inp"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    assert!(dir.path().join("end.hsf").exists(), "no hotstart written");
+
+    let reading = uds_fixture("00:30:00") + "\n[FILES]\nUSE HOTSTART end.hsf\n";
+    std::fs::write(dir.path().join("u.inp"), reading).expect("write");
+    assert_collision_refused(
+        dir.path(),
+        &["run", "u.inp", "--results", "end.hsf"],
+        ["--results", "USE HOTSTART"],
+    );
+
+    // The path was authored on another machine. Only its last part exists
+    // here, which is how it comes to mean the model itself.
+    let saving = uds_fixture("00:30:00") + "\n[FILES]\nSAVE RUNOFF site\\u.inp\n";
+    std::fs::write(dir.path().join("u.inp"), saving).expect("write");
+    assert_collision_refused(dir.path(), &["run", "u.inp"], ["SAVE RUNOFF", "the model"]);
+}
+
+/// No run reads a time series kept in its own file, but the file is still
+/// the user's data and an output would destroy it.
+#[test]
+fn a_run_refuses_to_overwrite_a_time_series_file() {
+    let dir = collision_dir("[TIMESERIES]\nEXT FILE \"series.dat\"\n");
+    std::fs::write(dir.path().join("series.dat"), "0:00 0.1\n1:00 0.1\n").expect("write");
+    // The declaration alone is no reason to stop.
+    hydra()
+        .args(["run", "u.inp", "--summary", "u.rpt"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    for flag in ["--results", "--summary", "--checkpoint"] {
+        assert_collision_refused(
+            dir.path(),
+            &["run", "u.inp", flag, "series.dat"],
+            [flag, "[TIMESERIES]"],
+        );
+    }
+
+    // The name is relative to the model's folder, wherever the run starts.
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).expect("create dir");
+    for name in ["u.inp", "series.dat"] {
+        std::fs::rename(dir.path().join(name), sub.join(name)).expect("move");
+    }
+    let before = files_in(&sub);
+    assert_collision_refused(
+        dir.path(),
+        &["run", "sub/u.inp", "--summary", "sub/series.dat"],
+        ["--summary", "[TIMESERIES]"],
+    );
+    assert!(before == files_in(&sub), "a refused command touched a file");
+}
+
+/// A run that takes its rain from an interface file never opens the gages'
+/// own records, but they are still the user's data.
+#[test]
+fn a_run_refuses_to_overwrite_a_rain_record_it_does_not_read() {
+    let model = |files: &str| {
+        let gage = "TIMESERIES  RAIN1";
+        let inp = uds_fixture("00:30:00");
+        assert!(inp.contains(gage), "the fixture's gage has changed");
+        inp.replace(gage, "FILE  rain.dat  STA1  IN") + "\n[FILES]\n" + files + "\n"
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.path().join(name), text).expect("write");
+    };
+    let run = || {
+        hydra()
+            .args(["run", "u.inp", "--summary", "u.rpt"])
+            .current_dir(dir.path())
+            .assert()
+            .success();
+    };
+    write(
+        "rain.dat",
+        "STA1 2020 1 1 0 0 0.5\nSTA1 2020 1 1 0 15 0.5\n",
+    );
+    write("u.inp", &model("SAVE RAINFALL cache.rff"));
+    run();
+    write("u.inp", &model("USE RAINFALL cache.rff"));
+    // The declaration alone is no reason to stop.
+    run();
+    for flag in ["--results", "--summary", "--checkpoint"] {
+        assert_collision_refused(
+            dir.path(),
+            &["run", "u.inp", flag, "rain.dat"],
+            [flag, "[RAINGAGES]"],
+        );
+    }
+}
+
+/// A model fetched over HTTP has no directory to look for the file in, and
+/// a run needs nothing from it, so the declaration must not stop the run.
+#[test]
+fn a_remote_model_may_declare_a_time_series_file() {
+    let model = uds_fixture("00:30:00") + "\n[TIMESERIES]\nEXT FILE \"series.dat\"\n";
+    let (url, server) = one_shot_http_server("200 OK", model.into_bytes());
+    hydra_run().arg(&url).assert().success();
+    server.join().expect("server thread");
+}
+
+/// Loading a hotstart and saving the end state over it is how a rolling
+/// series of runs is written. The predecessor runs it, and so does this.
+#[test]
+fn a_model_may_save_its_hotstart_over_the_one_it_used() {
+    let dir = collision_dir("[FILES]\nSAVE HOTSTART roll.hsf\n");
+    let run = || {
+        hydra()
+            .args(["run", "u.inp"])
+            .current_dir(dir.path())
+            .assert()
+            .success();
+    };
+    run();
+    let rolling =
+        uds_fixture("00:30:00") + "\n[FILES]\nUSE HOTSTART roll.hsf\nSAVE HOTSTART roll.hsf\n";
+    std::fs::write(dir.path().join("u.inp"), rolling).expect("write");
+    run();
+}
+
+/// A mesh model writes a second results file nobody named on the command
+/// line, so nobody would think to keep clear of it.
+#[test]
+fn a_run_refuses_an_output_that_lands_on_the_surface_results() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("mesh.inp"),
+        "[OPTIONS]\nFLOW_UNITS CMS\nROUTING_STEP 5\nEND_TIME 00:10:00\n\
+         [JUNCTIONS]\nJ1 10 4 0 0 0\n[OUTFALLS]\nO1 9 FREE NO\n\
+         [CONDUITS]\nC1 J1 O1 100 0.013 0 0 0 0\n\
+         [XSECTIONS]\nC1 CIRCULAR 1 0 0 0 1\n\
+         [2D_VERTICES]\n0 0 10\n1 0 10\n0 1 10\n[2D_TRIANGLES]\n0 1 2 0.02\n",
+    )
+    .expect("write");
+    assert_collision_refused(
+        dir.path(),
+        &[
+            "run",
+            "mesh.inp",
+            "--results",
+            "a.out",
+            "--summary",
+            "a.2d.out",
+        ],
+        ["surface results written beside --results", "--summary"],
+    );
+}
+
+#[test]
+fn a_report_refuses_to_overwrite_what_it_reads() {
+    let (dir, _out) = run_for_results();
+    std::fs::copy(fixture_path("four_node_loop.inp"), dir.path().join("w.inp")).expect("copy");
+    std::fs::write(dir.path().join("t.json"), "{}").expect("write");
+    std::fs::write(dir.path().join("mine.json"), "[]").expect("write");
+    let base = ["report", "--model", "w.inp", "--results", "net.out", "-o"];
+    for (extra, output, label) in [
+        (&[][..], "w.inp", "--model"),
+        (&[][..], "net.out", "--results"),
+        (&["--template", "t.json"][..], "t.json", "--template"),
+        (&["--warnings", "mine.json"][..], "mine.json", "--warnings"),
+        (
+            &[][..],
+            "net.out.warnings.json",
+            "warnings file beside --results",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.push(output);
+        args.extend_from_slice(extra);
+        assert_collision_refused(dir.path(), &args, ["--out", label]);
+    }
+}
+
+/// The guard is about files. Throwing output away, or sending it to the
+/// terminal, stays an ordinary thing to do with every flag at once.
+#[cfg(unix)]
+#[test]
+fn outputs_may_share_a_device() {
+    let dir = collision_dir("");
+    for model in ["w.inp", "u.inp"] {
+        hydra()
+            .args(["run", model, "--results", "/dev/null"])
+            .args(["--summary", "/dev/null"])
+            .current_dir(dir.path())
+            .assert()
+            .success();
+        hydra()
+            .args(["run", model, "--summary", "/dev/stdout"])
+            .current_dir(dir.path())
+            .assert()
+            .success()
+            .stdout(predicate::str::is_empty().not());
+    }
+}
+
+/// Redirecting a stream to a file makes it a regular file on some platforms.
+/// Naming the stream for two outputs is still allowed.
+#[cfg(unix)]
+#[test]
+fn a_redirected_stream_may_take_two_outputs() {
+    let dir = collision_dir("");
+    let captured = std::fs::File::create(dir.path().join("captured")).expect("create");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_hydra"))
+        .args(["run", "u.inp", "--checkpoint", "/dev/stdout"])
+        .args(["--summary", "/dev/stdout"])
+        .current_dir(dir.path())
+        .stdout(captured)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run");
+    assert!(status.success(), "{status}");
+}
+
+// ── External 2D mesh beside other auxiliary files (uds §14.15) ───────────
+
+const MESH: &str = ";; UNITS: SI (m)\n\
+    [2D_VERTICES]\n0 0 10\n1 0 10 VA\n0 1 10\n\
+    [2D_TRIANGLES]\n0 1 2 0.02\n";
+
+/// A small drainage model coupled to a mesh. `gage` is where the rain gage
+/// reads from; `rest` is any further sections, the mesh among them.
+fn mesh_model(gage: &str, rest: &str) -> String {
+    format!(
+        "[OPTIONS]\nFLOW_UNITS CMS\nINFILTRATION HORTON\n\
+         START_DATE 01/01/2024\nEND_DATE 01/01/2024\nEND_TIME 06:00:00\n\
+         WET_STEP 00:05:00\nREPORT_STEP 00:15:00\nROUTING_STEP 30\n\
+         [RAINGAGES]\nG1 INTENSITY 1:00 1.0 {gage}\n\
+         [SUBCATCHMENTS]\nS1 G1 J1 1 50 100 0.5 0\n\
+         [SUBAREAS]\nS1 0.01 0.1 0.05 0.05 25 OUTLET\n\
+         [INFILTRATION]\nS1 75 5 4 7 0\n\
+         [JUNCTIONS]\nJ1 10 4 0 0 0\n\
+         [OUTFALLS]\nO1 9 FREE NO\n\
+         [CONDUITS]\nC1 J1 O1 100 0.013 0 0 0 0\n\
+         [XSECTIONS]\nC1 CIRCULAR 1 0 0 0 1\n\
+         [TIMESERIES]\nT 0:00 20\nT 5:00 0\n\
+         [2D_VERTEX_NODE_MAP]\nVA J1\n\
+         {rest}"
+    )
+}
+
+/// Run that meshed drainage model twice, once with the mesh inline and
+/// once with it in `terrain.2dm`, and return both results files.
+///
+/// `files` are the auxiliary files to write beside the models.
+fn run_mesh_inline_and_external(
+    gage: &str,
+    extra: &str,
+    files: &[(&str, &[u8])],
+) -> (Vec<u8>, Vec<u8>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("terrain.2dm"), MESH).expect("write");
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text).expect("write");
+    }
+    let run = |name: &str, mesh: &str| {
+        let model = mesh_model(gage, &format!("{extra}{mesh}"));
+        let inp = dir.path().join(format!("{name}.inp"));
+        let out = dir.path().join(format!("{name}.out"));
+        std::fs::write(&inp, model).expect("write");
+        hydra_run()
+            .arg(&inp)
+            .arg("--results")
+            .arg(&out)
+            .arg("--summary")
+            .arg(dir.path().join(format!("{name}.rpt")))
+            .assert()
+            .success();
+        assert!(
+            dir.path().join(format!("{name}.2d.out")).exists(),
+            "the mesh was not in the {name} run"
+        );
+        std::fs::read(&out).expect("results")
+    };
+    (
+        run("inline", MESH),
+        run("external", "[2D_MESH_FILE]\nFILE terrain.2dm\n"),
+    )
+}
+
+/// A rain file beside an external mesh used to be read and then dropped,
+/// so the run stopped with a message that the file was not supplied.
+#[test]
+fn an_external_mesh_runs_with_a_rain_file() {
+    let run = |depth: &str| {
+        run_mesh_inline_and_external(
+            "FILE rain.dat STA1 MM",
+            "",
+            &[(
+                "rain.dat",
+                format!("STA1 2024 1 1 0 0 {depth}\nSTA1 2024 1 1 1 0 {depth}\n").as_bytes(),
+            )],
+        )
+    };
+    let (inline, external) = run("20");
+    assert!(inline == external, "the external mesh changed the results");
+    // A different record gives different results, so the match above is not
+    // two runs with no rain.
+    assert!(external != run("30").1, "the rain file reaches the results");
+}
+
+/// A climate file beside an external mesh was dropped without a word when
+/// only the temperature came from it: the run succeeded on the built-in
+/// default temperature.
+#[test]
+fn an_external_mesh_runs_with_a_climate_file() {
+    let run = |extra: &str, tmax: &str| {
+        run_mesh_inline_and_external(
+            "TIMESERIES T",
+            &format!("[TEMPERATURE]\nFILE clim.dat\n{extra}"),
+            &[(
+                "clim.dat",
+                format!("STA 2024 1 1 {tmax} 20 5 0\n").as_bytes(),
+            )],
+        )
+    };
+    let (inline, external) = run("", "35");
+    assert!(inline == external, "the external mesh changed the results");
+    assert!(
+        external != run("", "45").1,
+        "the climate file reaches the results"
+    );
+
+    // Evaporation from the same file used to stop the run instead.
+    let (inline, external) = run("[EVAPORATION]\nTEMPERATURE\n", "35");
+    assert!(inline == external, "the external mesh changed the results");
+}
+
+/// A rainfall interface file beside an external mesh was dropped too.
+#[test]
+fn an_external_mesh_runs_with_a_rainfall_interface_file() {
+    let gage = "FILE rain.dat STA1 MM";
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("rain.dat"),
+        "STA1 2024 1 1 0 0 20\nSTA1 2024 1 1 1 0 20\n",
+    )
+    .expect("write");
+    let inp = dir.path().join("save.inp");
+    let saving = mesh_model(gage, &format!("[FILES]\nSAVE RAINFALL rain.rff\n{MESH}"));
+    std::fs::write(&inp, saving).expect("write");
+    hydra_run().arg(&inp).assert().success();
+    let cache = std::fs::read(dir.path().join("rain.rff")).expect("the cache was saved");
+
+    let (inline, external) = run_mesh_inline_and_external(
+        gage,
+        "[FILES]\nUSE RAINFALL rain.rff\n",
+        &[("rain.rff", &cache)],
+    );
+    assert!(inline == external, "the external mesh changed the results");
+}

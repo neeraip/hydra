@@ -18,6 +18,8 @@ Four quality modes exist — `NONE`, `CHEMICAL`, `AGE`, and `TRACE` ([model spec
 "concentration" is incremented by $\delta t_q / 3600$ at every sub-step; in
 `TRACE` mode the trace node holds 100 % and all other fixed-grade inflows hold 0 %.
 
+**Trace node**: the trace node may be a junction, a tank, or a reservoir, and it holds 100 % for the whole simulation whichever it is. At every sub-step, once the node's own mixing (§6.4) is done and before its outflow segments are pushed, its concentration is set to 100 %, so all water leaving it is fully traced and its reported concentration is 100 %. This does not depend on the node's outflow or on any quality source. For a tank only the node value is held: the stored contents keep the concentration given by the mixing model. Quality sources (§6.6) are chemical-mode data and have no effect in `TRACE` or `AGE` mode.
+
 **Initial state**: in `CHEMICAL` and `AGE` modes every node quality, pipe segment, and tank compartment is seeded from the nodes' initial quality $C_0$ — each pipe is filled with one full-volume segment carrying the initial quality of its nominal downstream endpoint (the link's `to` node, regardless of the initial flow direction), and each tank's compartments carry the tank node's $C_0$. In `TRACE` mode the **entire** quality state — node values, pipe segments, and tank compartments — is initialised to zero before the trace node is set to 100 %: initial-quality values are chemical-mode data and are not reinterpreted as tracer percentages.
 
 > **DEVIATION from EPANET:** in `TRACE` mode EPANET zeroes the node qualities but still seeds each tank's stored segments from the node's raw $C_0$ — a chemical-units value — so a tank with nonzero initial quality begins a trace run holding phantom tracer at $C_0$ percent. Hydra zeroes tank contents along with the rest of the quality state, resolving this internal inconsistency. This is an intentional correction, not an oversight.
@@ -222,7 +224,7 @@ The physical rationale is that rougher pipe surfaces tend to harbour more biofil
 
 ### 6.6 Source Injection
 
-Source injection is applied within the per-node transport sweep (§6.4): after a node's mixed concentration is computed and **before** its outflow segments are pushed, the source overrides or augments the mixed concentration at designated nodes.
+Source injection applies in `CHEMICAL` mode only. It is applied within the per-node transport sweep (§6.4): after a node's mixed concentration is computed and **before** its outflow segments are pushed, the source overrides or augments the mixed concentration at designated nodes.
 
 **Stagnation guard**: source injection at node $i$ is suppressed when the total volumetric outflow *rate* from $i$ during the sub-step is at or below the stagnation threshold $Q_{\text{stag}}$ (§6.3.1) — i.e. when $\mathcal{V}_{\text{out},i} \leq Q_{\text{stag}}\,\delta t$. Besides avoiding division by zero, this prevents the large, unstable concentration increments a near-zero outflow volume would otherwise produce for `MASS`/`FLOWPACED` sources. It is the *same* threshold used for link stagnation in transport (§6.3.1) — a single guard, matching EPANET's `Q_STAGNANT`.
 
@@ -281,7 +283,9 @@ Let $v_{\text{in}}$ = inflow volume during the sub-step, $w_{\text{in}}$ = inflo
 2. Mix inflow and transferred water into the mixing zone:
 
    $$c_m \leftarrow \frac{c_m \cdot V_m + w_{\text{in}} + c_s \cdot v_t}{V_m + v_{\text{in}} + v_t}$$
-3. Update volumes: $V_s \leftarrow \max(0,\; V_s - v_t)$, $V_m \leftarrow V_{\text{mz}} + v_t + v_{\text{net}}$.
+3. Update volumes: $V_s \leftarrow \max(0,\; V_s - v_t)$, $V_m \leftarrow \min\!\left(V_{\text{mz}},\; \max(0,\; V_m + (v_t + v_{\text{net}}))\right)$.
+
+The volume update starts from the zone's **current** volume, not from its capacity. The mixed water occupies $V_m + v_{\text{in}} + v_t$ and the outflow removes $v_{\text{out}} = v_{\text{in}} - v_{\text{net}}$ of it at $c_m$, which leaves $V_m + v_t + v_{\text{net}}$ and conserves mass. While the stagnant zone can cover the whole deficit, $v_t = -v_{\text{net}}$ and the mixing zone stays exactly full. Once the stagnant zone is empty, $v_t = 0$ and the mixing zone itself drains.
 
 **No net flow** ($v_{\text{net}} = 0$): inflow mass still mixes into the mixing zone (step 1 of filling); no volume transfer occurs.
 
@@ -325,7 +329,7 @@ The quality engine maintains a running mass balance to verify numerical conserva
 | Quantity | Description |
 |---|---|
 | $M_{\text{init}}$ | Constituent mass in all pipes and tanks at $t = 0$ |
-| $M_{\text{added}}$ | Mass injected by all sources |
+| $M_{\text{added}}$ | Mass injected by all sources; in `TRACE` mode, the tracer added at a junction or tank trace node: $\max(0,\, 100 - c)\,\mathcal{V}_{\text{out}}$, where $c$ is the node's mixed concentration before it is held at 100 % (§6.1) |
 | $M_{\text{demand}}$ | Mass leaving the network — consumer demand withdrawals **plus** mass carried into fixed-grade reservoir sinks (EPANET's `masslost`) |
 | $M_{\text{reacted}}$ | Net mass consumed (or produced) by bulk and wall reactions (signed; positive = decay) |
 | $M_{\text{final}}$ | Constituent mass remaining at end of simulation |

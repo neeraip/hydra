@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use hydra::engines::WriteSeek;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
@@ -190,6 +191,39 @@ pub(crate) fn surface_results_path(results_path: &std::path::Path) -> std::path:
     results_path.with_file_name(name)
 }
 
+/// What a run read, so a later listing can tell whether any of it has
+/// changed since.
+///
+/// Part of `run.json`, and kept beside a cancelled run's checkpoint for a
+/// resume to compare with.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunInputs {
+    /// Hash of the model file's bytes as the run read them, from
+    /// [`model_content_hash`]. The network digest covers node and link ids
+    /// only, so a changed diameter leaves it alone. This covers every byte,
+    /// and is what tells a listing that results describe an older model.
+    /// Absent for results written before the field existed, which means
+    /// unknown rather than out of date.
+    ///
+    /// A run resumed after its model was edited used two models. It records
+    /// a value that is neither one's hash, so its results never read as
+    /// matching the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_hash: Option<String>,
+    /// The files in the project's `aux/` this run looked for, by their name
+    /// there, with the same hash of what each held. `None` is a file that
+    /// was not there, for the ones a run goes ahead without. Empty for
+    /// results written before the field existed, and then nothing is known
+    /// to have changed.
+    #[serde(
+        default,
+        rename = "inputFiles",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub files: std::collections::BTreeMap<String, Option<String>>,
+}
+
 /// Hydra's own metadata about a run, kept beside the results rather than
 /// inside them.
 ///
@@ -208,6 +242,9 @@ pub(crate) struct RunMeta {
     /// can catch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_digest: Option<String>,
+    /// What the run read. Its fields sit beside these in the file.
+    #[serde(flatten)]
+    pub inputs: RunInputs,
     /// Wall-clock instant the run started, milliseconds since the Unix
     /// epoch. Absent for results written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +261,66 @@ pub(crate) struct RunMeta {
 pub(crate) fn read_run_meta(results_path: &std::path::Path) -> Option<RunMeta> {
     let bytes = std::fs::read(run_meta_path(results_path)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Hash of a model or input file's bytes, as 16 lowercase hex characters.
+///
+/// FNV-1a, 64 bit, written out here because the value is stored in `run.json`
+/// and compared by later versions of the app. The standard library's hasher
+/// promises nothing between releases, so an upgrade could mark every result
+/// out of date. This guards against edits, not tampering, so it does not need
+/// to be cryptographic.
+pub(crate) fn model_content_hash(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = bytes
+        .iter()
+        .fold(OFFSET_BASIS, |h, &b| (h ^ u64::from(b)).wrapping_mul(PRIME));
+    crate::commands::results::digest_hex(hash)
+}
+
+/// What a file looked like when it was hashed, and the hash.
+struct HashedFile {
+    modified: std::time::SystemTime,
+    len: u64,
+    hash: String,
+}
+
+/// Hashes of the model and input files listings have asked about, by path.
+///
+/// Listing projects asks about every simulated model there is, and a listing
+/// follows every run. Without this each one would read them all again.
+static MODEL_HASHES: parking_lot::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, HashedFile>,
+> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// [`model_content_hash`] of the file at `path`, reading it only when its
+/// modification time or size has changed since the last call. `None` when the
+/// file cannot be read.
+pub(crate) fn model_file_hash(path: &std::path::Path) -> Option<String> {
+    // Looked at before the read. If the file is replaced in between, the
+    // entry holds the older time and the next call reads it again. The other
+    // order would file the old bytes' hash under the new time for good.
+    let looked_at = std::fs::metadata(path).ok()?;
+    let modified = looked_at.modified().ok()?;
+    let len = looked_at.len();
+    if let Some(known) = MODEL_HASHES.lock().get(path) {
+        if known.modified == modified && known.len == len {
+            return Some(known.hash.clone());
+        }
+    }
+    // Read with the lock released, so one large model does not hold up a
+    // listing of the others.
+    let hash = model_content_hash(&std::fs::read(path).ok()?);
+    MODEL_HASHES.lock().insert(
+        path.to_path_buf(),
+        HashedFile {
+            modified,
+            len,
+            hash: hash.clone(),
+        },
+    );
+    Some(hash)
 }
 
 /// Persist or clear the `run.json` sibling, on the same terms as
@@ -434,6 +531,50 @@ fn remove_tmp_or_warn(tmp: &std::path::Path) {
     }
 }
 
+/// Create the file one of a run's results streams is written to.
+///
+/// Buffered, as every CLI sink is: a results stream writes one scalar at a
+/// time, so an unbuffered file costs a syscall per value. An instant of a
+/// 7,500-cell mesh is 30,000 of them, which took 33 ms unbuffered and well
+/// under one buffered. Both streams are flushed when the results are
+/// finished, before either file is promoted.
+fn create_results_file(path: &std::path::Path) -> std::io::Result<Box<dyn WriteSeek>> {
+    let file = std::fs::File::create(path)?;
+    Ok(Box::new(std::io::BufWriter::new(file)))
+}
+
+/// Create the stream a run's results are written to, with its directory,
+/// and attach it to the session. A stream the engine could not start is
+/// removed again.
+fn open_results_stream(
+    es: &mut hydra::engines::EngineSession,
+    tmp: &std::path::Path,
+    create: impl Fn(&std::path::Path) -> std::io::Result<Box<dyn WriteSeek>>,
+) -> std::io::Result<()> {
+    if let Some(parent) = tmp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let sink = create(tmp)?;
+    // The queue checkpoints a run it may pause, so the engine keeps what
+    // one carries (§12.3).
+    es.begin_results(sink, hydra::engines::MayCheckpoint::Yes, "", "")
+        .inspect_err(|_| remove_tmp_or_warn(tmp))
+}
+
+/// What a finished run says when its 2D surface results were lost.
+fn surface_lost_warning(e: &std::io::Error) -> RunWarningDto {
+    RunWarningDto {
+        code: "surface-results".to_string(),
+        message: format!(
+            "The 2D surface results could not be saved, so this run has none to \
+             show: {e}. Its network results are complete."
+        ),
+        element_id: None,
+        // About the file, not about a moment of the simulation.
+        time: None,
+    }
+}
+
 pub(crate) fn progress_percent(simulated_seconds: f64, duration_seconds: f64) -> f64 {
     if duration_seconds > 0.0 {
         (100.0 * simulated_seconds / duration_seconds).clamp(0.0, 100.0)
@@ -452,6 +593,11 @@ pub(crate) fn progress_percent(simulated_seconds: f64, duration_seconds: f64) ->
 /// `load_result_meta`, the period/analytics commands) can never observe a
 /// truncated in-progress or failed file, and a previous successful
 /// `results.out` survives a failed or cancelled re-run.
+///
+/// When `out_path` is `Some` and the stream cannot be opened, the run fails
+/// with the reason before simulating anything. `None` asks for no results,
+/// and runs without them.
+///
 /// Returns `(sim, Some(error))` on failure and `(sim, None)` on success.
 ///
 /// Designed to be called inside `tauri::async_runtime::spawn_blocking`.
@@ -468,6 +614,10 @@ pub(crate) struct RunContext {
     /// results so a consumer can tell later that the model has been
     /// edited since. `None` for engines whose model has no digest yet.
     pub network_digest: Option<u64>,
+    /// Hashes of the model and the files it names, as this run read them,
+    /// recorded beside the results so a later listing can tell whether they
+    /// have changed.
+    pub inputs: RunInputs,
     /// Warnings raised before the session existed, opening the model and
     /// reading the files it names. This function owns `warnings.json`, so
     /// it owns the whole set: a notice from the opener would otherwise
@@ -478,7 +628,7 @@ pub(crate) struct RunContext {
 }
 
 pub(crate) fn run_sim_loops<F, C>(
-    mut es: hydra::engines::EngineSession,
+    es: hydra::engines::EngineSession,
     out_path: Option<std::path::PathBuf>,
     run: RunContext,
     emit: F,
@@ -493,9 +643,33 @@ where
     F: Fn(&'static str, f64, bool, bool, Option<String>),
     C: Fn() -> bool,
 {
+    run_sim_loops_into(es, out_path, run, emit, should_cancel, create_results_file)
+}
+
+/// [`run_sim_loops`], writing to whatever `create` makes for each stream's
+/// temporary path, so a test can fill one stream's disk and not the
+/// other's.
+fn run_sim_loops_into<F, C>(
+    mut es: hydra::engines::EngineSession,
+    out_path: Option<std::path::PathBuf>,
+    run: RunContext,
+    emit: F,
+    should_cancel: C,
+    create: impl Fn(&std::path::Path) -> std::io::Result<Box<dyn WriteSeek>>,
+) -> (
+    hydra::engines::EngineSession,
+    Option<RunLoopError>,
+    u64,
+    u32,
+)
+where
+    F: Fn(&'static str, f64, bool, bool, Option<String>),
+    C: Fn() -> bool,
+{
     let RunContext {
         duration_seconds,
         network_digest,
+        inputs,
         pre_run_warnings,
     } = run;
     let wall_start = std::time::Instant::now();
@@ -513,48 +687,24 @@ where
         name.push(".tmp");
         p.with_file_name(name)
     });
+    // A caller that named an output path asked for results. When they
+    // cannot be saved the run fails here, before simulating: carried on, it
+    // would finish as done while the previous run's results were served as
+    // if they were this one's.
+    let mut open_failure: Option<String> = None;
     let mut streamed = false;
     if let Some(p) = tmp_path.as_ref() {
-        if let Some(parent) = p.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                tracing::warn!(
-                    path = %parent.display(),
-                    error = %e,
-                    "could not create results directory; run will not be persisted"
-                );
-            }
-        }
-        match std::fs::File::create(p) {
-            // The queue checkpoints a run it may pause, so the engine
-            // keeps what one carries (§12.3).
-            //
-            // Buffered, as every CLI sink is: the results stream writes
-            // one scalar at a time, so an unbuffered file costs a
-            // syscall per value. Both streams are flushed by
-            // `finish_results` before the file is promoted.
-            Ok(file) => {
-                match es.begin_results(
-                    Box::new(std::io::BufWriter::new(file)),
-                    hydra::engines::MayCheckpoint::Yes,
-                    "",
-                    "",
-                ) {
-                    Ok(()) => streamed = true,
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %p.display(),
-                            error = %e,
-                            "could not start results stream; run will not be persisted"
-                        );
-                    }
-                }
-            }
+        match open_results_stream(&mut es, p, &create) {
+            Ok(()) => streamed = true,
             Err(e) => {
                 tracing::warn!(
                     path = %p.display(),
                     error = %e,
-                    "could not create results stream; run will not be persisted"
+                    "could not open results stream; run not started"
                 );
+                open_failure = Some(format!(
+                    "The simulation did not start because its results cannot be saved: {e}"
+                ));
             }
         }
     }
@@ -570,32 +720,23 @@ where
         p.with_file_name(name)
     });
     let mut surface_streamed = false;
+    // Why this run has no surface results though its mesh asked for them.
+    // Reported as a warning: the network results are whole without them.
+    let mut surface_failure: Option<std::io::Error> = None;
     if streamed {
         if let (Some(tmp), Some(sim)) = (surface_tmp.as_ref(), es.as_uds_mut()) {
             if sim.has_overland() {
-                match std::fs::File::create(tmp) {
-                    Ok(file) => {
-                        // Buffered for the same reason, and more sharply:
-                        // an instant of a 7,500-cell mesh is 30,000
-                        // values, which unbuffered took 33 ms of syscalls
-                        // to write and buffered takes well under one.
-                        match hydra::swmm::session::begin_overland_results(
-                            sim,
-                            Box::new(std::io::BufWriter::new(file)),
-                        ) {
+                match create(tmp) {
+                    Ok(sink) => {
+                        match hydra::swmm::session::begin_overland_results(sim, Box::new(sink)) {
                             Ok(()) => surface_streamed = true,
-                            Err(e) => tracing::warn!(
-                                path = %tmp.display(),
-                                error = %e,
-                                "could not start surface results stream"
-                            ),
+                            Err(e) => {
+                                remove_tmp_or_warn(tmp);
+                                surface_failure = Some(e);
+                            }
                         }
                     }
-                    Err(e) => tracing::warn!(
-                        path = %tmp.display(),
-                        error = %e,
-                        "could not create surface results stream"
-                    ),
+                    Err(e) => surface_failure = Some(e),
                 }
             }
         }
@@ -621,7 +762,13 @@ where
     };
 
     let mut phase = to_code(es.phase());
-    emit(phase, 0.0, false, false, None);
+    match open_failure {
+        Some(msg) => {
+            emit(phase, 0.0, false, true, Some(msg.clone()));
+            run_err = Some(RunLoopError::Failed(msg));
+        }
+        None => emit(phase, 0.0, false, false, None),
+    }
 
     while run_err.is_none() {
         if should_cancel() {
@@ -684,7 +831,17 @@ where
     }
 
     if streamed {
-        if let Err(e) = es.finish_results() {
+        let finished = es.finish_results_each();
+        // The network results stand on their own, so losing the surface
+        // costs only the surface. An unfinished file is never published.
+        if let (true, Err(e)) = (surface_streamed, finished.surface) {
+            if let Some(tmp) = surface_tmp.as_ref() {
+                remove_tmp_or_warn(tmp);
+            }
+            surface_streamed = false;
+            surface_failure = Some(e);
+        }
+        if let Err(e) = finished.network {
             if run_err.is_none() {
                 // Promoting a stream missing its epilogue would publish a
                 // corrupt results.out — abort as Failed instead.
@@ -726,15 +883,11 @@ where
             if surface_streamed {
                 if let Err(e) = std::fs::rename(tmp, final_path) {
                     // The primary artifact is published and stands; the
-                    // surface alone is lost, loudly, with no stale file
-                    // left masquerading as this run's.
+                    // surface alone is lost, and said to be, with no stale
+                    // file left masquerading as this run's.
                     remove_tmp_or_warn(tmp);
                     let _ = std::fs::remove_file(final_path);
-                    tracing::warn!(
-                        path = %final_path.display(),
-                        error = %e,
-                        "surface results could not be published"
-                    );
+                    surface_failure = Some(e);
                 }
             } else {
                 let _ = std::fs::remove_file(final_path);
@@ -751,6 +904,10 @@ where
             WarningsSync::Write => {
                 let mut warnings = pre_run_warnings;
                 warnings.extend(collect_run_warnings(&es));
+                if let Some(e) = &surface_failure {
+                    tracing::warn!(error = %e, "surface results lost");
+                    warnings.push(surface_lost_warning(e));
+                }
                 sync_run_warnings_file(final_path, Some(&warnings));
                 // Same lifecycle as the warnings: this describes the results
                 // just published, so it is written and cleared with them.
@@ -758,6 +915,7 @@ where
                     final_path,
                     Some(&RunMeta {
                         network_digest: network_digest.map(crate::commands::results::digest_hex),
+                        inputs,
                         started_at_ms: Some(started_at_ms),
                         finished_at_ms: Some(crate::meta::now_ms()),
                     }),
@@ -844,6 +1002,100 @@ mod tests {
         assert_eq!(meta.finished_at_ms, None);
     }
 
+    #[test]
+    fn a_run_json_without_a_model_hash_reads_as_unknown() {
+        let meta: RunMeta = serde_json::from_slice(br#"{"startedAtMs":1}"#).unwrap();
+        assert_eq!(meta.inputs, RunInputs::default());
+        // And writing "unknown" writes no field, so it reads back as unknown.
+        assert_eq!(
+            serde_json::to_string(&meta).unwrap(),
+            r#"{"startedAtMs":1}"#
+        );
+    }
+
+    #[test]
+    fn a_finished_run_records_the_hashes_of_what_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        let hash = model_content_hash(b"the model");
+        let files = std::collections::BTreeMap::from([
+            ("rain.dat".to_string(), Some(model_content_hash(b"rain"))),
+            ("climate.dat".to_string(), None),
+        ]);
+        let (_sim, err, _wall, _steps) = run_sim_loops(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            Some(out.clone()),
+            RunContext {
+                duration_seconds: 0.0,
+                network_digest: Some(0),
+                inputs: RunInputs {
+                    model_hash: Some(hash.clone()),
+                    files: files.clone(),
+                },
+                pre_run_warnings: Vec::new(),
+            },
+            |_, _, _, _, _| {},
+            || false,
+        );
+        assert!(err.is_none(), "run must succeed: {err:?}");
+        let inputs = read_run_meta(&out).unwrap().inputs;
+        assert_eq!(inputs.model_hash, Some(hash));
+        assert_eq!(inputs.files, files);
+        // By name too: it is the file format, not only a round trip.
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(run_meta_path(&out)).unwrap()).unwrap();
+        assert!(json["modelHash"].is_string());
+        assert!(json["inputFiles"]["rain.dat"].is_string());
+        assert!(json["inputFiles"]["climate.dat"].is_null());
+    }
+
+    // ── model content hash ────────────────────────────────────────────────
+
+    #[test]
+    fn model_content_hash_matches_the_published_fnv1a_vectors() {
+        // Stored in files that later versions read, so the values are fixed
+        // here and not merely equal to themselves.
+        assert_eq!(model_content_hash(b""), "cbf29ce484222325");
+        assert_eq!(model_content_hash(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(model_content_hash(b"foobar"), "85944171f73967e8");
+    }
+
+    fn set_modified(path: &std::path::Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_model_is_read_again_only_when_its_time_or_size_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.inp");
+        std::fs::write(&path, b"one").unwrap();
+        set_modified(&path, 1_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"one")));
+
+        // Same time and size over different bytes, which no edit produces.
+        // The old hash is how a test can see that the file was not read.
+        std::fs::write(&path, b"two").unwrap();
+        set_modified(&path, 1_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"one")));
+
+        // A new time alone is enough to look again.
+        set_modified(&path, 2_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"two")));
+
+        // So is a new size alone.
+        std::fs::write(&path, b"three").unwrap();
+        set_modified(&path, 2_000);
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"three")));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(model_file_hash(&path), None);
+    }
+
     // ── run-target lock ───────────────────────────────────────────────────
 
     #[test]
@@ -884,6 +1136,7 @@ mod tests {
             RunContext {
                 duration_seconds: 3600.0,
                 network_digest: None,
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |phase, _, _, _, _| phases.lock().unwrap().push(phase),
@@ -924,37 +1177,200 @@ mod tests {
         assert_eq!(p, std::path::Path::new("/a/b/results.2d.out"));
     }
 
+    const MESH_MODEL: &str = "[OPTIONS]\nFLOW_UNITS CMS\nFLOW_ROUTING DYNWAVE\n\
+        START_DATE 01/01/2024\nSTART_TIME 00:00:00\n\
+        END_DATE 01/01/2024\nEND_TIME 00:10:00\nREPORT_STEP 00:05:00\n\
+        [2D_VERTICES]\n0 0 10.0\n1 0 10.2\n1 1 10.4\n0 1 10.6\n\
+        [2D_TRIANGLES]\n0 1 2 0.02 0.05\n0 2 3 0.03 0.05\n\
+        [2D_VERTEX_NODE_MAP]\n0 J1\n\
+        [JUNCTIONS]\nJ1 9 4 0 0 0\n[OUTFALLS]\nO1 8 FREE\n\
+        [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n\
+        [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n\
+        [REPORT]\nNODES ALL\nLINKS ALL\n";
+
+    fn run_mesh_model(out: &std::path::Path) -> Option<RunLoopError> {
+        run_mesh_model_into(out, || false, create_results_file)
+    }
+
+    fn run_mesh_model_into(
+        out: &std::path::Path,
+        should_cancel: impl Fn() -> bool,
+        create: impl Fn(&std::path::Path) -> std::io::Result<Box<dyn WriteSeek>>,
+    ) -> Option<RunLoopError> {
+        let (sim, _diags, _findings) =
+            hydra::swmm::session::open(MESH_MODEL).expect("open mesh model");
+        assert!(sim.has_overland(), "the model must carry a mesh");
+        let (_es, err, _wall, _steps) = run_sim_loops_into(
+            hydra::engines::EngineSession::from_uds(sim),
+            Some(out.to_path_buf()),
+            RunContext {
+                duration_seconds: 600.0,
+                network_digest: None,
+                inputs: RunInputs::default(),
+                pre_run_warnings: Vec::new(),
+            },
+            |_, _, _, _, _| {},
+            should_cancel,
+            create,
+        );
+        err
+    }
+
+    /// A file on a disk with room for `room` bytes. It really holds what
+    /// fitted, so what a run leaves behind can be looked for.
+    struct FullDisk {
+        file: std::fs::File,
+        room: usize,
+    }
+
+    impl std::io::Write for FullDisk {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if b.len() > self.room {
+                return Err(std::io::Error::other("no space left"));
+            }
+            self.room -= b.len();
+            self.file.write_all(b)?;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl std::io::Seek for FullDisk {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    /// When a full disk is met.
+    #[derive(Debug, Clone, Copy)]
+    enum Full {
+        /// By the first record, with the header already on disk.
+        WhileRunning,
+        /// By the flush that ends the results.
+        WhenFinishing,
+    }
+
+    /// Creates the streams a run asks for, with no room for `name`'s.
+    fn no_room_for(
+        name: &'static str,
+        when: Full,
+    ) -> impl Fn(&std::path::Path) -> std::io::Result<Box<dyn WriteSeek>> {
+        move |path| {
+            if !path.ends_with(name) {
+                return create_results_file(path);
+            }
+            let file = std::fs::File::create(path)?;
+            // Room for the mesh model's header, and not for its records.
+            let (room, buffer) = match when {
+                Full::WhileRunning => (190, 0),
+                Full::WhenFinishing => (0, 1 << 20),
+            };
+            Ok(Box::new(std::io::BufWriter::with_capacity(
+                buffer,
+                FullDisk { file, room },
+            )))
+        }
+    }
+
+    /// The disk fills while the surface is written. The network results are
+    /// finished on their own and stand, so the run is done. The surface on
+    /// disk is a previous run's, and must not be shown beside these.
+    #[test]
+    fn a_run_whose_surface_disk_fills_is_done_without_a_surface() {
+        for when in [Full::WhileRunning, Full::WhenFinishing] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("results.out");
+            let sidecar = surface_results_path(&out);
+            std::fs::write(&sidecar, b"previous run's surface").unwrap();
+
+            let err = run_mesh_model_into(&out, || false, no_room_for("results.2d.out.tmp", when));
+            assert!(err.is_none(), "{when:?}: the run is done: {err:?}");
+            let meta = hydra::swmm::out_reader::read_metadata(&out).expect("network results");
+            assert_eq!(meta.n_periods, 2, "{when:?}: the whole run");
+            assert!(!sidecar.exists(), "{when:?}: the old surface was kept");
+            assert!(
+                !dir.path().join("results.2d.out.tmp").exists(),
+                "{when:?}: a temporary file was left behind"
+            );
+            let lost: Vec<_> = read_run_warnings_file(&out)
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.code == "surface-results")
+                .collect();
+            assert_eq!(lost.len(), 1, "{when:?}");
+            assert!(lost[0].message.contains("no space left"), "{lost:?}");
+        }
+    }
+
+    /// Losing the network results fails the run, whatever became of the
+    /// surface, and the previous pair survives together.
+    #[test]
+    fn a_run_whose_network_disk_fills_fails_and_keeps_the_previous_pair() {
+        for surface_too in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("results.out");
+            let sidecar = surface_results_path(&out);
+            std::fs::write(&out, b"previous successful run").unwrap();
+            std::fs::write(&sidecar, b"previous run's surface").unwrap();
+
+            let network = no_room_for("results.out.tmp", Full::WhenFinishing);
+            let surface = no_room_for("results.2d.out.tmp", Full::WhenFinishing);
+            let err = run_mesh_model_into(
+                &out,
+                || false,
+                |p| {
+                    if surface_too && p.ends_with("results.2d.out.tmp") {
+                        surface(p)
+                    } else {
+                        network(p)
+                    }
+                },
+            );
+            let Some(RunLoopError::Failed(msg)) = err else {
+                panic!("the run must fail: {err:?}");
+            };
+            assert!(msg.contains("no space left"), "{msg}");
+            assert_only_the_previous_pair(&out);
+        }
+    }
+
+    /// A cancelled run publishes nothing, so a surface it could not write
+    /// costs the previous run neither of its files.
+    #[test]
+    fn a_cancelled_run_whose_surface_disk_fills_keeps_the_previous_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        std::fs::write(&out, b"previous successful run").unwrap();
+        std::fs::write(surface_results_path(&out), b"previous run's surface").unwrap();
+        let err = run_mesh_model_into(
+            &out,
+            || true,
+            no_room_for("results.2d.out.tmp", Full::WhenFinishing),
+        );
+        assert!(matches!(err, Some(RunLoopError::Cancelled)), "{err:?}");
+        assert_only_the_previous_pair(&out);
+    }
+
+    fn assert_only_the_previous_pair(out: &std::path::Path) {
+        assert_eq!(std::fs::read(out).unwrap(), b"previous successful run");
+        assert_eq!(
+            std::fs::read(surface_results_path(out)).unwrap(),
+            b"previous run's surface"
+        );
+        let left = std::fs::read_dir(out.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 2, "nothing temporary is left behind");
+    }
+
     /// A mesh model run through the queue's loop publishes the §14.16
     /// sidecar beside results.out, complete and readable, with no tmp
     /// left behind.
     #[test]
     fn run_sim_loops_publishes_the_surface_sidecar_for_a_mesh_model() {
-        let model = "[OPTIONS]\nFLOW_UNITS CMS\nFLOW_ROUTING DYNWAVE\n\
-                     START_DATE 01/01/2024\nSTART_TIME 00:00:00\n\
-                     END_DATE 01/01/2024\nEND_TIME 00:10:00\nREPORT_STEP 00:05:00\n\
-                     [2D_VERTICES]\n0 0 10.0\n1 0 10.2\n1 1 10.4\n0 1 10.6\n\
-                     [2D_TRIANGLES]\n0 1 2 0.02 0.05\n0 2 3 0.03 0.05\n\
-                     [2D_VERTEX_NODE_MAP]\n0 J1\n\
-                     [JUNCTIONS]\nJ1 9 4 0 0 0\n[OUTFALLS]\nO1 8 FREE\n\
-                     [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n\
-                     [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n\
-                     [REPORT]\nNODES ALL\nLINKS ALL\n";
-        let (sim, _diags, _findings) = hydra::swmm::session::open(model).expect("open mesh model");
-        assert!(sim.has_overland(), "the model must carry a mesh");
-
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("results.out");
-        let (_es, err, _wall, _steps) = run_sim_loops(
-            hydra::engines::EngineSession::from_uds(sim),
-            Some(out.clone()),
-            RunContext {
-                duration_seconds: 600.0,
-                network_digest: None,
-                pre_run_warnings: Vec::new(),
-            },
-            |_, _, _, _, _| {},
-            || false,
-        );
+        let err = run_mesh_model(&out);
         assert!(err.is_none(), "mesh run must succeed: {err:?}");
         assert!(out.exists(), "results.out published");
         let sidecar = surface_results_path(&out);
@@ -971,6 +1387,42 @@ mod tests {
         assert_eq!(r.cells.len(), 2);
         assert_eq!(r.verts.len(), 4);
         assert!(r.periods > 0, "records written");
+        let warnings = read_run_warnings_file(&out).unwrap();
+        assert!(
+            warnings.iter().all(|w| w.code != "surface-results"),
+            "{warnings:?}"
+        );
+    }
+
+    /// The network results stand when the 2D file alone is lost, and the
+    /// run says so. In silence, the canvas looks as if the model had no
+    /// water on its surface.
+    #[test]
+    fn a_run_that_cannot_save_its_surface_finishes_with_a_warning() {
+        // A directory where the file belongs: once where it is written,
+        // once where it is published.
+        for blocked in ["results.2d.out.tmp", "results.2d.out"] {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("results.out");
+            std::fs::create_dir(dir.path().join(blocked)).unwrap();
+
+            let err = run_mesh_model(&out);
+            assert!(err.is_none(), "{blocked}: the run is done: {err:?}");
+            assert!(out.is_file(), "{blocked}: results.out published");
+            let warnings = read_run_warnings_file(&out).unwrap();
+            let lost: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.code == "surface-results")
+                .collect();
+            assert_eq!(lost.len(), 1, "{blocked}: {warnings:?}");
+            assert!(
+                lost[0]
+                    .message
+                    .starts_with("The 2D surface results could not be saved"),
+                "{}",
+                lost[0].message
+            );
+        }
     }
 
     /// A published run that wrote no surface clears a stale sidecar: a
@@ -988,6 +1440,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1013,6 +1466,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1034,6 +1488,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1061,6 +1516,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1071,6 +1527,132 @@ mod tests {
         // so `sim_state_from_results` never reports a truncated file as done.
         assert_eq!(std::fs::read(&out).unwrap(), b"previous successful run");
         assert!(!dir.path().join("results.out.tmp").exists());
+    }
+
+    // ── a run whose results cannot be opened ──────────────────────────────
+
+    /// What a refused run left behind: its failure, the emitted events as
+    /// `(done, failed, message)`, and the number of steps simulated.
+    struct Refused {
+        err: Option<RunLoopError>,
+        events: Vec<(bool, bool, Option<String>)>,
+        steps: u32,
+    }
+
+    fn run_refused(es: hydra::engines::EngineSession, out: &std::path::Path) -> Refused {
+        let events = std::sync::Mutex::new(Vec::new());
+        let (_es, err, _wall, steps) = run_sim_loops(
+            es,
+            Some(out.to_path_buf()),
+            RunContext {
+                duration_seconds: 0.0,
+                network_digest: Some(0),
+                pre_run_warnings: Vec::new(),
+                inputs: RunInputs::default(),
+            },
+            |_, _, done, failed, msg| events.lock().unwrap().push((done, failed, msg)),
+            || false,
+        );
+        Refused {
+            err,
+            events: events.into_inner().unwrap(),
+            steps,
+        }
+    }
+
+    /// The run is failed, once, with the reason, before a step is taken.
+    fn assert_refused(run: Refused) {
+        let Some(RunLoopError::Failed(msg)) = run.err else {
+            panic!(
+                "a run that cannot save its results must fail, got {:?}",
+                run.err
+            );
+        };
+        let reason = msg
+            .strip_prefix("The simulation did not start because its results cannot be saved: ")
+            .unwrap_or_else(|| panic!("unexpected message: {msg}"));
+        assert!(!reason.is_empty(), "the reason must be given: {msg}");
+        assert_eq!(run.steps, 0, "nothing is simulated");
+        assert_eq!(run.events, vec![(false, true, Some(msg))]);
+    }
+
+    /// The defect: the run went on to the end, reported done, and the
+    /// previous run's results were served as if they were this one's.
+    #[test]
+    fn run_sim_loops_fails_when_the_results_file_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        std::fs::write(&out, b"previous successful run").unwrap();
+        sync_run_warnings_file(&out, Some(&[]));
+        // A directory in the stream's place makes the create fail anywhere.
+        std::fs::create_dir(dir.path().join("results.out.tmp")).unwrap();
+
+        assert_refused(run_refused(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            &out,
+        ));
+        // The previous run still stands, with the warnings that describe it.
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous successful run");
+        assert_eq!(Some(vec![]), read_run_diagnostics(&out).unwrap());
+    }
+
+    #[test]
+    fn run_sim_loops_fails_when_the_results_directory_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("results"), b"a file, not a directory").unwrap();
+        let out = dir.path().join("results").join("results.out");
+        assert_refused(run_refused(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            &out,
+        ));
+    }
+
+    /// The file opens but the engine cannot start writing to it. A pipe in
+    /// the stream's place does that: it opens for writing, and the engine's
+    /// first question, where it is in the file, is refused.
+    #[cfg(unix)]
+    #[test]
+    fn run_sim_loops_fails_when_the_results_stream_cannot_start() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("results.out");
+        let tmp = dir.path().join("results.out.tmp");
+        std::fs::write(&out, b"previous successful run").unwrap();
+        let (_reader, writer) = std::io::pipe().unwrap();
+        std::os::unix::fs::symlink(format!("/dev/fd/{}", writer.as_raw_fd()), &tmp).unwrap();
+        assert!(
+            std::fs::File::create(&tmp).is_ok(),
+            "the fixture must open, or this tests the case above again"
+        );
+
+        assert_refused(run_refused(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            &out,
+        ));
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous successful run");
+        assert!(
+            std::fs::symlink_metadata(&tmp).is_err(),
+            "the stream that never started is removed"
+        );
+    }
+
+    /// Asking for no results is not a failure to save them.
+    #[test]
+    fn run_sim_loops_without_an_output_path_still_succeeds() {
+        let (_es, err, _wall, steps) = run_sim_loops(
+            hydra::engines::EngineSession::from_wds(loaded_sim(), hydra::FlowUnits::Lps),
+            None,
+            RunContext {
+                duration_seconds: 0.0,
+                network_digest: None,
+                pre_run_warnings: Vec::new(),
+                inputs: RunInputs::default(),
+            },
+            |_, _, _, _, _| {},
+            || false,
+        );
+        assert!(err.is_none(), "{err:?}");
+        assert!(steps > 0);
     }
 
     // ── progress_percent ──────────────────────────────────────────────────
@@ -1206,6 +1788,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1243,6 +1826,7 @@ mod tests {
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: opening.clone(),
             },
             |_, _, _, _, _| {},
@@ -1294,6 +1878,7 @@ Duration  0
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1323,6 +1908,7 @@ Duration  0
             RunContext {
                 duration_seconds: 0.0,
                 network_digest: Some(0),
+                inputs: RunInputs::default(),
                 pre_run_warnings: Vec::new(),
             },
             |_, _, _, _, _| {},
@@ -1353,8 +1939,8 @@ Duration  0
             warnings_sync_after_run(None, true, false),
             WarningsSync::Write
         );
-        // Success without a stream (results dir unavailable): nothing was
-        // published, so the previous pairing is left alone.
+        // Success without a stream: nothing was published, so the previous
+        // pairing is left alone.
         assert_eq!(
             warnings_sync_after_run(None, false, true),
             WarningsSync::Keep

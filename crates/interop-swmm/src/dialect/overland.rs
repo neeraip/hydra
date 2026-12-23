@@ -89,6 +89,9 @@ pub(crate) fn reparse_with_external(
     options: &crate::dialect::options::AnalysisOptions,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<OverlandMesh> {
+    // Two files, so each may carry its own mark (§14.2). The survey drops
+    // the external file's for itself; the scans of raw text do not.
+    let input = crate::dialect::lex::strip_bom(input);
     let inline_2d = two_d_lines_only(input);
     let s1 = crate::dialect::survey::survey(&inline_2d);
     let s2 = crate::dialect::survey::survey(external);
@@ -98,7 +101,8 @@ pub(crate) fn reparse_with_external(
             sections.push((*sec, lines.clone()));
         }
     }
-    let units_si = units_header_si(input) || units_header_si(external);
+    let units_si =
+        units_header_si(input) || units_header_si(crate::dialect::lex::strip_bom(external));
     let cv = crate::dialect::objects::UnitConverter::new(options.flow_units, options.link_offsets);
     let mut mesh = parse_overland(
         &sections,

@@ -27,14 +27,14 @@ describe("CollectionDetail", () => {
           columns: ["Depth", "Surface area"],
           quantities: [
             { key: "depth", siLabel: "m", usLabel: "ft" },
-            { key: "area", siLabel: "ha", usLabel: "ac" },
+            { key: "surfaceArea", siLabel: "m²", usLabel: "ft²" },
           ] as Detail["quantities"],
           rows: [[0, 100]],
         }}
       />,
     );
     expect(screen.getByText("Depth (m)")).toBeDefined();
-    expect(screen.getByText("Surface area (ha)")).toBeDefined();
+    expect(screen.getByText("Surface area (m²)")).toBeDefined();
   });
 
   it("names the container it is showing", () => {

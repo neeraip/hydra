@@ -9,7 +9,7 @@
 use crate::engine_api::model::validate::ValidationDiagnostic;
 use crate::engine_api::model::DailyClimate;
 use crate::engine_api::simulation::engine::{OpenError as BuildError, Simulation};
-use crate::engine_api::simulation::records::{RainInterface, RainReading, RainRecords};
+use crate::engine_api::simulation::records::{RainReading, RainRecords};
 
 use crate::dialect::survey::{Diagnostic, DiagnosticKind};
 
@@ -59,6 +59,26 @@ impl From<BuildError> for OpenError {
 
 type Opened = (Simulation, Vec<Diagnostic>, Vec<ValidationDiagnostic>);
 
+/// The contents of every auxiliary file a model may need at load
+/// (§12.1), for [`open_with_auxiliaries`]. The caller owns reading them.
+///
+/// Fill in what the model declares and leave the rest to
+/// `..Auxiliaries::default()`, which supplies nothing.
+#[derive(Debug, Clone, Default)]
+pub struct Auxiliaries<'a> {
+    /// Daily climate records (§3.1).
+    pub climate_records: Vec<DailyClimate>,
+    /// Rain files as `(file name, records)` (§14.12), in whichever layout
+    /// each was written in.
+    pub rain_files: Vec<(String, RainRecords)>,
+    /// The bytes of a rainfall interface file (§14.8.3), which
+    /// file-sourced gages read instead of their own records.
+    pub rain_interface: Option<&'a [u8]>,
+    /// The text of the external mesh file `[2D_MESH_FILE]` declares
+    /// (§14.15).
+    pub overland_mesh: Option<&'a str>,
+}
+
 /// Load a model from its text alone (§12.1).
 pub fn open(input: &str) -> Result<Opened, OpenError> {
     open_with_files(input, Vec::new(), Vec::new())
@@ -84,7 +104,7 @@ pub fn open_with_files(
         .into_iter()
         .map(|(name, readings)| (name, RainRecords::Station(readings)))
         .collect();
-    open_inner(input, climate_records, records, None, None)
+    open_with_rain_records(input, climate_records, records)
 }
 
 /// Load a model together with rain files in whichever layout each was
@@ -95,7 +115,14 @@ pub fn open_with_rain_records(
     climate_records: Vec<DailyClimate>,
     rain_files: Vec<(String, RainRecords)>,
 ) -> Result<Opened, OpenError> {
-    open_inner(input, climate_records, rain_files, None, None)
+    open_with_auxiliaries(
+        input,
+        Auxiliaries {
+            climate_records,
+            rain_files,
+            ..Auxiliaries::default()
+        },
+    )
 }
 
 /// Load a model whose file-sourced gages read a rainfall interface file
@@ -105,24 +132,45 @@ pub fn open_with_rain_interface(
     climate_records: Vec<DailyClimate>,
     rain_interface: &[u8],
 ) -> Result<Opened, OpenError> {
-    let iface = crate::dialect::iface::parse_rain_iface(rain_interface)
-        .map_err(|e| BuildError::Transport(format!("rainfall interface file: {e}")))?;
-    open_inner(input, climate_records, Vec::new(), Some(iface), None)
+    open_with_auxiliaries(
+        input,
+        Auxiliaries {
+            climate_records,
+            rain_interface: Some(rain_interface),
+            ..Auxiliaries::default()
+        },
+    )
 }
 
 /// Load a model together with the external mesh file its
 /// `[2D_MESH_FILE]` declares (§14.15) — the caller owns reading it.
 pub fn open_with_overland_mesh(input: &str, mesh_text: &str) -> Result<Opened, OpenError> {
-    open_inner(input, Vec::new(), Vec::new(), None, Some(mesh_text))
+    open_with_auxiliaries(
+        input,
+        Auxiliaries {
+            overland_mesh: Some(mesh_text),
+            ..Auxiliaries::default()
+        },
+    )
 }
 
-fn open_inner(
+/// Load a model together with any combination of the auxiliary files it
+/// declares (§12.1, §14.15). The other openers are shorthands for this
+/// one, each supplying some of [`Auxiliaries`] and leaving the rest out.
+pub fn open_with_auxiliaries(
     input: &str,
-    climate_records: Vec<DailyClimate>,
-    rain_files: Vec<(String, RainRecords)>,
-    rain_interface: Option<RainInterface>,
-    overland_mesh: Option<&str>,
+    auxiliaries: Auxiliaries<'_>,
 ) -> Result<Opened, OpenError> {
+    let Auxiliaries {
+        climate_records,
+        rain_files,
+        rain_interface,
+        overland_mesh,
+    } = auxiliaries;
+    let rain_interface = rain_interface
+        .map(crate::dialect::iface::parse_rain_iface)
+        .transpose()
+        .map_err(|e| BuildError::Transport(format!("rainfall interface file: {e}")))?;
     let (mut net, mut diags) = crate::dialect::objects::parse_network(input);
     if diags.iter().any(|d| d.kind.is_error()) {
         return Err(OpenError::Parse(diags));
@@ -227,7 +275,7 @@ pub fn begin_overland_results(
         marcher,
         sim.start_epoch(),
         sim.report_step(),
-        sim.first_report_instant(),
+        sim.first_overland_report_instant(),
     )?;
     sim.attach_overland_results(Box::new(out))
 }
@@ -386,5 +434,188 @@ mod tests {
             !line.contains("Diagnostic") && !line.contains('{'),
             "{line}"
         );
+    }
+
+    /// A meshed model with a file-sourced gage and a climate file its
+    /// temperature and evaporation both come from. `rest` says where the
+    /// mesh is and names any interface file.
+    fn meshed_model(rest: &str) -> String {
+        format!(
+            "[OPTIONS]\nFLOW_UNITS CMS\nINFILTRATION HORTON\n\
+             START_DATE 01/01/2024\nEND_DATE 01/02/2024\nEND_TIME 06:00:00\n\
+             WET_STEP 00:05:00\nREPORT_STEP 00:15:00\nROUTING_STEP 30\n\
+             [RAINGAGES]\nG1 INTENSITY 1:00 1.0 FILE rain.dat STA1 MM\n\
+             [SUBCATCHMENTS]\nS1 G1 J1 1 50 100 0.5 0\n\
+             [SUBAREAS]\nS1 0.01 0.1 0.05 0.05 25 OUTLET\n\
+             [INFILTRATION]\nS1 75 5 4 7 0\n\
+             [JUNCTIONS]\nJ1 10 4 0 0 0\n\
+             [OUTFALLS]\nO1 9 FREE NO\n\
+             [CONDUITS]\nC1 J1 O1 100 0.013 0 0 0 0\n\
+             [XSECTIONS]\nC1 CIRCULAR 1 0 0 0 1\n\
+             [TEMPERATURE]\nFILE clim.dat\n\
+             [EVAPORATION]\nTEMPERATURE\n\
+             [2D_VERTEX_NODE_MAP]\nVA J1\n\
+             {rest}"
+        )
+    }
+
+    const MESH: &str = ";; UNITS: SI (m)\n\
+        [2D_VERTICES]\n0 0 10\n1 0 10 VA\n0 1 10\n\
+        [2D_TRIANGLES]\n0 1 2 0.02\n";
+    const MESH_ELSEWHERE: &str = "[2D_MESH_FILE]\nFILE terrain.2dm\n";
+
+    fn climate() -> Vec<DailyClimate> {
+        let text = "STA 2024 1 1 35 20 5 0\nSTA 2024 1 2 33 18 5 0\n";
+        crate::dialect::climate::parse_climate_file(text).expect("climate parses")
+    }
+
+    fn rain() -> Vec<(String, RainRecords)> {
+        let text = "STA1 2024 1 1 0 0 20\nSTA1 2024 1 1 1 0 10\nSTA1 2024 1 1 2 0 30\n";
+        let (records, _) = crate::dialect::rain::parse_any_rain_file(text).expect("rain parses");
+        vec![("rain.dat".to_string(), records)]
+    }
+
+    fn results_of(input: &str, auxiliaries: Auxiliaries<'_>) -> (Simulation, Vec<u8>) {
+        run_to_results(open_with_auxiliaries(input, auxiliaries))
+    }
+
+    fn run_to_results(opened: Result<Opened, OpenError>) -> (Simulation, Vec<u8>) {
+        let (mut sim, _, _) = opened.unwrap_or_else(|e| panic!("opens: {e}"));
+        sim.run();
+        let mut out = Vec::new();
+        write_out(&sim, &mut out).expect("writes");
+        (sim, out)
+    }
+
+    fn it_rained(sim: &Simulation) -> bool {
+        sim.snapshots.iter().any(|s| s.subcatch[0].rain > 0.0)
+    }
+
+    /// §14.15: moving the mesh to its own file changes no result. The
+    /// climate and rain records used to be dropped with it.
+    #[test]
+    fn an_external_mesh_keeps_the_climate_and_rain_records() {
+        let (inline, want) = results_of(
+            &meshed_model(MESH),
+            Auxiliaries {
+                climate_records: climate(),
+                rain_files: rain(),
+                ..Auxiliaries::default()
+            },
+        );
+        let external = |climate_records| {
+            results_of(
+                &meshed_model(MESH_ELSEWHERE),
+                Auxiliaries {
+                    climate_records,
+                    rain_files: rain(),
+                    overland_mesh: Some(MESH),
+                    ..Auxiliaries::default()
+                },
+            )
+        };
+        let (sim, got) = external(climate());
+        assert!(it_rained(&inline));
+        assert!(sim.network().overland.is_some(), "the mesh is in the run");
+        assert!(want == got, "the external mesh changed the results");
+
+        // Other climate records give other results, so the equality above
+        // does say they arrived.
+        let mut warmer = climate();
+        for day in &mut warmer {
+            day.tmax = day.tmax.map(|t| t + 20.0);
+        }
+        let (_, other) = external(warmer);
+        assert!(want != other, "the climate records reach the results");
+    }
+
+    /// §14.8.3 with §14.15: the rainfall interface file survives an
+    /// external mesh too.
+    #[test]
+    fn an_external_mesh_keeps_the_rain_interface() {
+        let saving = meshed_model(&format!("{MESH}[FILES]\nSAVE RAINFALL rain.rff\n"));
+        let (saved, _) = results_of(
+            &saving,
+            Auxiliaries {
+                climate_records: climate(),
+                rain_files: rain(),
+                ..Auxiliaries::default()
+            },
+        );
+        let mut cache = Vec::new();
+        assert!(write_rain(&saved, &mut cache).expect("writes"));
+
+        let using = "[FILES]\nUSE RAINFALL rain.rff\n";
+        let (inline, want) = results_of(
+            &meshed_model(&format!("{MESH}{using}")),
+            Auxiliaries {
+                climate_records: climate(),
+                rain_interface: Some(&cache),
+                ..Auxiliaries::default()
+            },
+        );
+        let (_, got) = results_of(
+            &meshed_model(&format!("{MESH_ELSEWHERE}{using}")),
+            Auxiliaries {
+                climate_records: climate(),
+                rain_interface: Some(&cache),
+                overland_mesh: Some(MESH),
+                ..Auxiliaries::default()
+            },
+        );
+        assert!(it_rained(&inline));
+        assert!(want == got, "the external mesh changed the results");
+    }
+
+    /// The older openers are shorthands: each passes on every record it is
+    /// given, so it gives the results of the opener they all share.
+    #[test]
+    fn the_shorthand_openers_pass_on_what_they_are_given() {
+        let model = meshed_model(MESH);
+        let (sim, want) = results_of(
+            &model,
+            Auxiliaries {
+                climate_records: climate(),
+                rain_files: rain(),
+                ..Auxiliaries::default()
+            },
+        );
+        assert!(it_rained(&sim));
+        let (_, got) = run_to_results(open_with_rain_records(&model, climate(), rain()));
+        assert!(want == got, "open_with_rain_records dropped a record");
+
+        let saving = format!("{model}[FILES]\nSAVE RAINFALL rain.rff\n");
+        let (saved, _) = run_to_results(open_with_rain_records(&saving, climate(), rain()));
+        let mut cache = Vec::new();
+        assert!(write_rain(&saved, &mut cache).expect("writes"));
+        let using = format!("{model}[FILES]\nUSE RAINFALL rain.rff\n");
+        let (sim, want) = results_of(
+            &using,
+            Auxiliaries {
+                climate_records: climate(),
+                rain_interface: Some(&cache),
+                ..Auxiliaries::default()
+            },
+        );
+        assert!(it_rained(&sim));
+        let (_, got) = run_to_results(open_with_rain_interface(&using, climate(), &cache));
+        assert!(want == got, "open_with_rain_interface dropped a record");
+
+        // The mesh opener supplies nothing else, so its model declares no
+        // other file.
+        let mesh_only = |rest: &str| {
+            meshed_model(rest)
+                .replace("FILE rain.dat STA1 MM", "TIMESERIES T")
+                .replace("[TEMPERATURE]\nFILE clim.dat\n", "")
+                .replace(
+                    "[EVAPORATION]\nTEMPERATURE\n",
+                    "[TIMESERIES]\nT 0:00 20\nT 5:00 0\n",
+                )
+        };
+        let (_, want) = results_of(&mesh_only(MESH), Auxiliaries::default());
+        let (sim, got) = run_to_results(open_with_overland_mesh(&mesh_only(MESH_ELSEWHERE), MESH));
+        assert!(it_rained(&sim));
+        assert!(sim.network().overland.is_some(), "the mesh is in the run");
+        assert!(want == got, "open_with_overland_mesh changed the results");
     }
 }

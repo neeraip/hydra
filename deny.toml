@@ -23,6 +23,11 @@ ignore = [
     # >= 0.39.
     { id = "RUSTSEC-2026-0194", reason = "DoS-only; no untrusted XML reaches quick-xml 0.38 dependents; awaiting upstream bumps" },
     { id = "RUSTSEC-2026-0195", reason = "DoS-only; no untrusted XML reaches quick-xml 0.38 dependents; awaiting upstream bumps" },
+    # chrono is unmaintained (informational: no vulnerability is reported and
+    # no patched version exists). It is a direct dependency of the wds engine,
+    # its interop crate, the CLI and the GUI, used with only the `clock`
+    # feature. Remove once those crates move to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; no safe upgrade; to be replaced with jiff" },
 ]
 
 # ── Licences ──────────────────────────────────────────────────────────────────
