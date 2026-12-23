@@ -190,6 +190,12 @@ and the distribution charts. A template selects and orders them; without one you
 get everything that applies to the run. See
 [Post-Simulation Analytics](../reference/analytics.md) for what the blocks cover.
 
+The results must come from the model you name. If the two differ in their
+elements, their names, or how the links connect them, the command says what
+the first difference is, writes no report, and exits with code `1`. An edit
+that changes only values, such as a pipe diameter, cannot be detected this
+way. Run the model again after any edit.
+
 `--no-timestamp` exists for diffing and for reproducible builds: with it, the
 same inputs produce byte-identical output.
 
@@ -204,7 +210,7 @@ rather than that the run raised none.
 | Code | Meaning |
 |---|---|
 | `0` | Simulation completed (check report for warnings) |
-| `1` | Input error: bad `.inp` file, missing file, HTTP 4xx, or an output path that names an input or another output |
+| `1` | Input error: bad `.inp` file, missing file, HTTP 4xx, results that do not match the model, or an output path that names an input or another output |
 | `2` | Solver error: hydraulics did not converge |
 | `3` | I/O error: write failed, permission denied, HTTP 5xx |
 | `4` | Internal error: unexpected engine state; please report a bug |

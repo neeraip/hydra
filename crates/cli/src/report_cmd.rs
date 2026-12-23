@@ -173,8 +173,17 @@ pub fn run(cli: &ReportArgs, verbosity: &u8) -> i32 {
     // error and a non-zero exit, which is what the model path above and every
     // GUI entry point already do.
     let results_path = Path::new(&cli.results);
-    if let Err(e) = hydra::io::out_reader::read_metadata_checked(results_path) {
-        crate::emit_error("input/results", &e.to_string(), None, None);
+    //
+    // The blocks put this model's names on that file's values, so results of
+    // another model would make a report that is wrong throughout and looks
+    // right. They are refused here too.
+    let checked = hydra::io::out_reader::read_metadata_checked(results_path)
+        .map_err(|e| e.to_string())
+        .and_then(|meta| {
+            hydra::io::out_reader::check_results_match_model(results_path, &meta, &network)
+        });
+    if let Err(message) = checked {
+        crate::emit_error("input/results", &message, None, None);
         return EXIT_INPUT;
     }
 

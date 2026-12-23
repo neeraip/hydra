@@ -568,6 +568,247 @@ fn readable_results_still_produce_a_report_with_real_sections() {
     );
 }
 
+// ── `hydra report` refuses another model's results ──────────────────────
+
+/// A model with one element of every kind a results file tells apart.
+const MATCH_MODEL: &str = "[JUNCTIONS]
+J1 10 1
+J2 11 2
+J3 12 0
+[RESERVOIRS]
+R1 70
+[TANKS]
+T1 60 5 0 9 20
+[PIPES]
+P1 J1 J2 100 200 100
+P2 J3 T1 100 200 100
+[PUMPS]
+U1 R1 J1 POWER 5
+[VALVES]
+V1 J2 J3 200 TCV 1
+[OPTIONS]
+UNITS LPS
+[END]
+";
+
+/// Run `ran`, let `edit` change the results, then report them against
+/// `reported`. Returns stderr of a refusal, or `None` for a report.
+fn report_against(
+    ran: &str,
+    edit: impl FnOnce(&mut Vec<u8>),
+    reported: impl AsRef<[u8]>,
+) -> Option<String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let [ran_inp, model, out, doc] =
+        ["ran.inp", "model.inp", "net.out", "report.txt"].map(|n| dir.path().join(n));
+    std::fs::write(&ran_inp, ran).expect("write model");
+    std::fs::write(&model, reported).expect("write model");
+    hydra_run()
+        .arg(&ran_inp)
+        .arg("--summary")
+        .arg(dir.path().join("net.rpt"))
+        .arg("--results")
+        .arg(&out)
+        .assert()
+        .success();
+    let mut bytes = std::fs::read(&out).expect("results written");
+    edit(&mut bytes);
+    std::fs::write(&out, bytes).expect("rewrite results");
+
+    let answer = hydra()
+        .args(["report", "--model"])
+        .arg(&model)
+        .arg("--results")
+        .arg(&out)
+        .arg("-o")
+        .arg(&doc)
+        .output()
+        .expect("hydra runs");
+    let stderr = String::from_utf8_lossy(&answer.stderr).into_owned();
+    if answer.status.success() {
+        assert!(doc.exists(), "a report was promised and not written");
+        return None;
+    }
+    assert_eq!(answer.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("input/results"), "{stderr}");
+    assert!(!doc.exists(), "a refusal must not leave a report behind");
+    Some(stderr)
+}
+
+/// `MATCH_MODEL` with one edit, which must apply.
+fn edited(from: &str, to: &str) -> String {
+    let text = MATCH_MODEL.replacen(from, to, 1);
+    assert_ne!(text, MATCH_MODEL, "{from:?} is not in the model");
+    text
+}
+
+/// Another model's results used to be labelled with this model's names and
+/// written out as its report, with exit code 0.
+#[test]
+fn results_of_a_different_model_are_refused_by_the_first_difference() {
+    let cases = [
+        (
+            edited("J3 12 0", "J3 12 0\nJ4 12 0").replacen(
+                "[PUMPS]",
+                "P3 J3 J4 1 200 100\n[PUMPS]",
+                1,
+            ),
+            "the model has 6 nodes and the results have 5",
+        ),
+        (
+            edited("[PUMPS]", "P3 J1 J3 100 200 100\n[PUMPS]"),
+            "the model has 5 links and the results have 4",
+        ),
+        (
+            MATCH_MODEL.replace("J3", "A3"),
+            "node 'A3' is in the model but not in the results",
+        ),
+        (
+            MATCH_MODEL.replace("J3", "Z3"),
+            "node 'J3' is in the results but not in the model",
+        ),
+        (
+            edited("P1 J1", "P9 J1"),
+            "link 'P1' is in the results but not in the model",
+        ),
+        // The same names in the same number, on other elements.
+        (
+            edited("J1 10 1\nJ2 11 2\nJ3 12 0", "J1 10 1\nJ2 11 2\nT1 12 0")
+                .replacen("T1 60 5", "J3 60 5", 1),
+            "node 'J3' is a tank or reservoir in the model and a junction in the results",
+        ),
+        (
+            edited("P1 J1 J2", "P1 J1 J3"),
+            "link 'P1' is a pipe from 'J1' to 'J3' in the model and \
+             a pipe from 'J1' to 'J2' in the results",
+        ),
+        (
+            edited("P2 J3 T1", "P2 J2 T1"),
+            "link 'P2' is a pipe from 'J2' to 'T1' in the model and \
+             a pipe from 'J3' to 'T1' in the results",
+        ),
+        (
+            edited("P1 J1 J2 100 200 100\n", "").replacen(
+                "[VALVES]",
+                "[VALVES]\nP1 J1 J2 200 TCV 1",
+                1,
+            ),
+            "link 'P1' is a valve from 'J1' to 'J2' in the model and \
+             a pipe from 'J1' to 'J2' in the results",
+        ),
+        (
+            edited("P1 J1 J2 100 200 100\n", "").replacen(
+                "[PUMPS]",
+                "[PUMPS]\nP1 J1 J2 POWER 5",
+                1,
+            ),
+            "link 'P1' is a pump from 'J1' to 'J2' in the model and \
+             a pipe from 'J1' to 'J2' in the results",
+        ),
+    ];
+    for (model, reason) in cases {
+        let said = report_against(MATCH_MODEL, |_| {}, &model)
+            .unwrap_or_else(|| panic!("accepted, though {reason}"));
+        assert!(said.contains(reason), "expected {reason:?}, got {said}");
+    }
+}
+
+/// Every fixture's results are its own.
+#[test]
+fn every_fixture_accepts_its_own_results() {
+    let mut seen = 0;
+    for entry in std::fs::read_dir(fixture_path("")).expect("fixtures") {
+        let path = entry.expect("entry").path();
+        if path.extension().is_none_or(|e| e != "inp") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read fixture");
+        let refusal = report_against(&text, |_| {}, &text);
+        assert_eq!(refusal, None, "{}", path.display());
+        seen += 1;
+    }
+    assert!(seen > 0, "no fixtures found");
+}
+
+/// What a valid file may differ in without belonging to another model.
+#[test]
+fn results_that_belong_to_the_model_are_never_refused() {
+    // An edit that leaves every element where it was.
+    let resized = edited("P1 J1 J2 100 200", "P1 J1 J2 100 300");
+    assert_eq!(report_against(MATCH_MODEL, |_| {}, resized), None);
+
+    // EPANET lists tanks and links in the input file's order, so its files
+    // hold a model's elements in another order than Hydra's.
+    let reordered = edited("J1 10 1\nJ2 11 2\nJ3 12 0", "J3 12 0\nJ1 10 1\nJ2 11 2").replacen(
+        "P1 J1 J2 100 200 100\nP2 J3 T1 100 200 100",
+        "P2 J3 T1 100 200 100\nP1 J1 J2 100 200 100",
+        1,
+    );
+    assert_eq!(report_against(&reordered, |_| {}, MATCH_MODEL), None);
+
+    // Bytes after an identifier's terminating zero mean nothing.
+    let leftovers = |out: &mut Vec<u8>| {
+        assert_eq!(&out[884..887], b"J1\0");
+        out[887..915].fill(b'x');
+    };
+    assert_eq!(report_against(MATCH_MODEL, leftovers, MATCH_MODEL), None);
+
+    // Identifiers longer than the field are cut to fit: here to the same 31
+    // bytes, and then inside a character.
+    let long = MATCH_MODEL
+        .replace("J1", &format!("{}A", "J".repeat(31)))
+        .replace("J2", &format!("{}B", "J".repeat(31)))
+        .replace("J3", &format!("{}\u{e9}", "K".repeat(30)))
+        .replace("P1", &format!("{}\u{20ac}", "P".repeat(29)));
+    assert_eq!(report_against(&long, |_| {}, &long), None);
+}
+
+/// Releases before 2.0.0 stored a PCV with a pipe's code. The same code on
+/// any other valve is still a pipe.
+#[test]
+fn an_older_files_pcv_is_not_mistaken_for_a_pipe() {
+    // Past the names of 5 nodes and 4 links and both columns of link ends;
+    // the valve is the last link.
+    let as_pipe = |out: &mut Vec<u8>| {
+        let at = 884 + 32 * 9 + 4 * (2 * 4 + 3);
+        assert!(out[at] > 2, "not a valve");
+        out[at..at + 4].copy_from_slice(&1_i32.to_le_bytes());
+    };
+    let pcv = edited("200 TCV 1", "200 PCV 50 5 C1\n[CURVES]\nC1 0 0\nC1 100 1");
+    assert_eq!(report_against(&pcv, as_pipe, &pcv), None);
+    assert!(report_against(MATCH_MODEL, as_pipe, MATCH_MODEL).is_some());
+}
+
+/// A name in an older text encoding. EPANET stores its bytes as they are,
+/// and reading the model turns each into a replacement character three
+/// bytes long, which no longer fits the field.
+#[test]
+fn a_name_that_is_not_utf8_is_still_the_same_name() {
+    let raw: Vec<u8> = [b"J".as_slice(), &[0xe9; 20]].concat();
+    let mut model = Vec::new();
+    for (i, part) in MATCH_MODEL.split("J1").enumerate() {
+        if i > 0 {
+            model.extend_from_slice(&raw);
+        }
+        model.extend_from_slice(part.as_bytes());
+    }
+    let as_epanet = |out: &mut Vec<u8>| {
+        out[884..916].fill(0);
+        out[884..884 + raw.len()].copy_from_slice(&raw);
+    };
+    assert_eq!(report_against(MATCH_MODEL, as_epanet, &model), None);
+}
+
+/// A link that ends nowhere is a damaged file, not another model's.
+#[test]
+fn results_with_a_link_that_ends_nowhere_are_refused_as_damaged() {
+    let from = 884 + 32 * (5 + 4);
+    let damage = |out: &mut Vec<u8>| out[from..from + 4].copy_from_slice(&0i32.to_le_bytes());
+    let said = report_against(MATCH_MODEL, damage, MATCH_MODEL).expect("refused");
+    assert!(said.contains("link 'P1' ends at node 0"), "{said}");
+    assert!(!said.contains("do not match the model"), "{said}");
+}
+
 // ── Checkpointing (uds §12.3) ───────────────────────────────────────────
 
 /// The drainage fixture with an explicit clock, so the run can be cut in

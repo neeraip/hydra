@@ -497,6 +497,167 @@ pub fn read_tank_node_indices(
     Ok(indices)
 }
 
+/// An identifier as a `.out` file holds it (model spec §4.4.9): cut to the
+/// field's 31 bytes, and to text where the cut or the file left bytes that
+/// are not.
+fn stored_id(id: &[u8]) -> String {
+    let field = &id[..id.len().min(31)];
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// A link's kind as far as results can be matched on it.
+fn kind_of_code(code: i32) -> &'static str {
+    match code {
+        0 | 1 => "pipe",
+        2 => "pump",
+        _ => "valve",
+    }
+}
+
+/// What makes the elements of one kind the same in a model and its
+/// results: an identifier, and what else has to agree about it.
+type Element = (String, String);
+
+/// The first difference between two sets of elements, whatever order each
+/// lists them in.
+fn first_difference(
+    kind: &str,
+    mut model: Vec<Element>,
+    mut results: Vec<Element>,
+) -> Option<String> {
+    if model.len() != results.len() {
+        return Some(format!(
+            "the model has {} {kind}s and the results have {}",
+            model.len(),
+            results.len()
+        ));
+    }
+    model.sort_unstable();
+    results.sort_unstable();
+    let (m, r) = model.into_iter().zip(results).find(|(m, r)| m != r)?;
+    Some(match m.0.cmp(&r.0) {
+        std::cmp::Ordering::Less => {
+            format!("{kind} '{}' is in the model but not in the results", m.0)
+        }
+        std::cmp::Ordering::Greater => {
+            format!("{kind} '{}' is in the results but not in the model", r.0)
+        }
+        std::cmp::Ordering::Equal => format!(
+            "{kind} '{}' is a {} in the model and a {} in the results",
+            m.0, m.1, r.1
+        ),
+    })
+}
+
+/// Refuse results that belong to a different model than `network` (model
+/// spec §4.4.9), naming the first difference.
+///
+/// Elements are matched by identifier and never by position, because EPANET
+/// orders them differently. `Ok` means nothing in the file says the model is
+/// another one; it does not prove the model is unchanged since the run.
+pub fn check_results_match_model(
+    path: &std::path::Path,
+    meta: &OutMetadata,
+    network: &crate::engine_api::Network,
+) -> Result<(), String> {
+    use crate::engine_api::{LinkKind, NodeKind, ValveType};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let (nn, nl) = (meta.n_nodes, meta.n_links);
+    let mut f = std::fs::File::open(path).map_err(|e| format!("failed to open file: {e}"))?;
+    f.seek(SeekFrom::Start(884))
+        .map_err(|e| format!("failed to seek to the identifiers: {e}"))?;
+    let mut buf = vec![0u8; 32 * nn + 44 * nl];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("failed to read the identifiers: {e}"))?;
+    let (ids, codes) = buf.split_at(32 * (nn + nl));
+    // Decoded twice, because the model's own identifiers were decoded once
+    // when it was read and are cut to the field's width only afterwards.
+    let ids: Vec<String> = ids
+        .chunks_exact(32)
+        .map(|field| stored_id(stored_id(field).as_bytes()))
+        .collect();
+    let (node_ids, link_ids) = ids.split_at(nn);
+    let code = |column: usize, link: usize| {
+        let at = 4 * (column * nl + link);
+        i32::from_le_bytes([codes[at], codes[at + 1], codes[at + 2], codes[at + 3]])
+    };
+
+    let node_kind = |fixed: bool| {
+        if fixed {
+            "tank or reservoir"
+        } else {
+            "junction"
+        }
+        .to_string()
+    };
+    let mut fixed = vec![false; nn];
+    for i in read_tank_node_indices(path, meta)? {
+        fixed[i - 1] = true;
+    }
+    let model_nodes = network
+        .nodes
+        .iter()
+        .map(|n| {
+            let junction = matches!(n.kind, NodeKind::Junction(_));
+            (stored_id(n.base.id.as_bytes()), node_kind(!junction))
+        })
+        .collect();
+    let file_nodes = node_ids
+        .iter()
+        .zip(&fixed)
+        .map(|(id, fixed)| (id.clone(), node_kind(*fixed)))
+        .collect();
+    if let Some(difference) = first_difference("node", model_nodes, file_nodes) {
+        return Err(format!("the results do not match the model: {difference}"));
+    }
+
+    // Older releases stored a PCV as a pipe, so that code may mean either.
+    let pcv_ids: std::collections::HashSet<String> = network
+        .links
+        .iter()
+        .filter(|l| matches!(&l.kind, LinkKind::Valve(v) if v.valve_type == ValveType::Pcv))
+        .map(|l| stored_id(l.base.id.as_bytes()))
+        .collect();
+    let described = |kind: &str, from: &str, to: &str| format!("{kind} from '{from}' to '{to}'");
+    let model_links = network
+        .links
+        .iter()
+        .map(|l| {
+            let kind = match l.kind {
+                LinkKind::Pipe(_) => "pipe",
+                LinkKind::Pump(_) => "pump",
+                LinkKind::Valve(_) => "valve",
+            };
+            let end = |i: usize| stored_id(network.nodes[i].base.id.as_bytes());
+            (
+                stored_id(l.base.id.as_bytes()),
+                described(kind, &end(l.base.from_idx()), &end(l.base.to_idx())),
+            )
+        })
+        .collect();
+    let mut file_links = Vec::with_capacity(nl);
+    for (j, id) in link_ids.iter().enumerate() {
+        let end = |column: usize| {
+            let index = code(column, j);
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| node_ids.get(i.checked_sub(1)?))
+                .ok_or_else(|| format!("link '{id}' ends at node {index}, which does not exist"))
+        };
+        let kind = match code(2, j) {
+            1 if pcv_ids.contains(id) => "valve",
+            other => kind_of_code(other),
+        };
+        file_links.push((id.clone(), described(kind, end(0)?, end(1)?)));
+    }
+    match first_difference("link", model_links, file_links) {
+        Some(difference) => Err(format!("the results do not match the model: {difference}")),
+        None => Ok(()),
+    }
+}
+
 /// Read the energy section from a `.out` file without loading any period data.
 ///
 /// Seeks directly to `meta.prolog_bytes()` and reads `n_pumps` × 28-byte
