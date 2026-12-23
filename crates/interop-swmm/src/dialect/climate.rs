@@ -701,13 +701,11 @@ fn parse_ghcnd(text: &str, us: bool, units: FileTempUnits, days: &mut Days) {
         let Some(stamp) = line.get(date_at..).map(|s| s.trim_start()) else {
             continue;
         };
-        if stamp.len() < 8 {
-            continue;
-        }
-        let (Ok(year), Ok(month), Ok(day)) = (
-            stamp[0..4].parse::<i32>(),
-            stamp[4..6].parse::<u32>(),
-            stamp[6..8].parse::<u32>(),
+        // A stamp that is short, or whose digits are not, dates nothing.
+        let (Some(year), Some(month), Some(day)) = (
+            stamp.get(0..4).and_then(|y| y.parse::<i32>().ok()),
+            stamp.get(4..6).and_then(|m| m.parse::<u32>().ok()),
+            stamp.get(6..8).and_then(|d| d.parse::<u32>().ok()),
         ) else {
             continue;
         };

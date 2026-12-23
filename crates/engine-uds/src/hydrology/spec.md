@@ -74,15 +74,19 @@ whose constants embed its stated units. A dry-only switch suppresses
 land-surface evaporation during rainfall, leaving channel, storage, and
 subsurface evaporation untouched. With the switch off, surface evaporation
 is a term of the §3.2 balance like any other and draws on the ponded depth
-as that depth evolves — including the rain arriving over the step.
+as that depth evolves — including the rain arriving over the step. It is
+the **first claim** on that water: over a step it takes
+$\min(e,\ d/\Delta t + i)$, with $i$ everything arriving on the plane,
+re-routed runoff included, and infiltration is limited to what it leaves
+(§3.3). The amount booked as evaporated is that same amount.
 
 > **CORRESPONDENCE:** the predecessor caps a sub-area's surface
 > evaporation at the depth ponded when the step *began*, computing the
 > limit before it adds the step's precipitation, so rain falling in a step
 > cannot evaporate within it however long the step is. That is a property
 > of its discretisation rather than of a wetted surface, and this engine
-> does not carry it: evaporation competes with infiltration and outflow
-> for the same evolving depth. Measured on the predecessor's `user3`, a
+> does not carry it: evaporation draws on the same evolving depth as
+> infiltration and outflow, and ahead of infiltration. Measured on the predecessor's `user3`, a
 > constant 3 mm/day with the dry-only switch off: 0.676 acre-feet here
 > against 0.570 there, 19 % more. With the switch on the two agree to 3 %,
 > which is where the difference lives entirely.
@@ -137,7 +141,10 @@ the parcel system exactly as a node-bound runoff does (the predecessor's
 own self-outlet does the same — its run-on step skips the self case and
 its node inflow reads node outlets only — which is why §14.15 spells a
 surface outlet that way); a fraction of impervious runoff
-may re-route onto the pervious sub-area or (exclusively) the reverse; and
+may re-route onto the pervious sub-area or (exclusively) the reverse, but
+only where the receiving plane has area: a parcel whose receiving plane has
+none, whether by its impervious percentage or because control measures
+occupy all of it, routes to its outlet as if no re-routing were declared; and
 $n = 0$ bypasses routing entirely — ponded water above depression storage
 converts to runoff each step — permitting runoff-coefficient emulation.
 The width parameter is the calibration handle and carries the predecessor's
@@ -168,7 +175,11 @@ circulates.
 Computed on the pervious sub-area by one of five relations, selected per
 parcel. All share two conventions: the applied rate is
 $f = \min(f_p,\ i + d/\Delta t)$ — capacity or availability including ponded
-water, the Curve Number relation folding run-on into ponded depth only —
+water, less the evaporation of §3.1 where there is any, since one volume
+cannot leave twice, the Curve Number relation folding run-on into ponded
+depth only (the relation's own state advances under the undiminished
+supply: evaporation limits what is applied, not the wetting the capacity
+answers to) —
 and every relation carries a dry-weather **recovery** model, so continuous
 multi-storm simulation is meaningful. The monthly conductivity pattern
 scales $f_0$, $f_\infty$, $K_s$ (and the Green–Ampt upper-zone depth by its
@@ -304,7 +315,12 @@ $K_{2S}e^{-k_{slope}(\phi_2 - \theta_2)}$, zero below field capacity, on the
 layer's own conductivity slope; exfiltration is the native soil's saturated
 conductivity, capped by aquifer storability where §4.1 is modelled;
 evapotranspiration cascades top-down with the predecessor's suppression
-rules; the underdrain is the power relation $q_3 = C_{3D} h_3^{\eta_{3D}}$
+rules, and has the first claim in the surface and soil layers: intake is
+limited to the surface water it leaves, and percolation to the drainable
+water it leaves (the vegetative swale is the exception: its evaporation,
+infiltration, and outflow draw on the channel together, sharing by one
+factor where they would empty it, as **Advance** below states); the
+underdrain is the power relation $q_3 = C_{3D} h_3^{\eta_{3D}}$
 with its head regimes — the head is the storage layer's water depth, and
 only once storage is full does it stack upward: first the saturated-excess
 fraction of the soil layer, $(\theta_2 - \theta_{FC})/(\phi_2 -
@@ -333,7 +349,9 @@ against the offset-relative head in the file's rain-depth unit.
 **The limiter cascade is normative.** Each flux is clipped to what its
 source supplies before the layer beneath is asked what it accepts —
 percolation by drainable water, exfiltration by delivery plus store, drain
-by standing volume, percolation re-capped by storage freeboard plus
+by standing volume, then evaporation, exfiltration, and drain scaled down
+together, by one factor, where the three sum to more than the storage
+layer's store plus delivery, percolation re-capped by storage freeboard plus
 outflow, intake last by soil voids plus soil outflow — and the
 saturated-saturated case collapses to the equal-flux rule. This ordering is
 part of the model: it is what stops a saturated cell draining faster than
@@ -445,9 +463,38 @@ with $h_{SW}$ the receiving vertex's stage (fixed or live) and $h^*$ a
 threshold defaulting to the vertex invert; the whole relation returns zero
 when $d_L \le h^*$ — surface water cannot recharge a depleted aquifer
 through the interaction terms — and negative $f_G$ (bank storage) is
-admitted when the interaction term is unused. The flux is bounded by
-aquifer storage, unsaturated-zone acceptance, and vertex supply. Custom
-expressions asymmetrically **replace** deep percolation but **add to**
+admitted when the interaction term is unused. The flux is bounded over a
+hydrology step $\Delta t$ by the state at its start:
+
+$$-\min\left(\frac{d_U\,(\phi - \theta)}{\Delta t},\;
+\frac{1}{A}\Big(Q_{in} + \frac{V}{\Delta t}\Big)\right)
+\;\le\; f_G \;\le\; \frac{d_L\,\phi}{\Delta t}.$$
+
+The upper limit is aquifer storage. The lower limit is the smaller of what
+the unsaturated zone can accept and what the receiving vertex can supply,
+where $A$ is the parcel area, $Q_{in}$ the vertex's inflow rate and $V$ its
+stored volume, both as the last routed step left them. $Q_{in}$ is the
+vertex's net lateral inflow where that is positive, plus every link flow
+arriving at it; a net lateral withdrawal counts as nothing, and does not
+reduce the flows that arrive. $V$ is the volume §11.1 accounts to the vertex, plus any
+pond standing over it (§6.6). The bound applies to the total flux, custom
+expression included, and is the same whether $h_{SW}$ is live or fixed: a
+fixed stage sets the head, not the water there is to take. Each parcel is
+bounded on its own, so several parcels draining to one vertex are each
+offered the whole supply.
+
+> **CORRESPONDENCE:** this is the predecessor's bound, including the two
+> places it is loose. Parcels sharing a vertex do not divide its supply, and
+> the supply is read once per hydrology step, so a withdrawal can outlast
+> the inflow or the volume it was measured against. A vertex drawn past what it has shows
+> as an error in the flow ledger (§11.1). One term differs in kind: an
+> ordinary junction stores nothing in the predecessor, while here $V$
+> includes the small nominal store of §6.3, which the flow ledger counts.
+>
+> *Source: `gwater.c:559–562` (`gwater_getGroundwater`), with the vertex
+> inflow assembled in `dynwave.c:318–329` (`initNodeStates`).*
+
+Custom expressions asymmetrically **replace** deep percolation but **add to**
 lateral discharge, and evaluate per §14.6's expression rule in the file's
 unit system. Their vocabulary is eleven names: `HGW` water-table height
 and `HSW` surface-water height above the aquifer bottom, `HCB` the

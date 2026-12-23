@@ -1432,7 +1432,7 @@ fn demand_reliability(
     let mut worst: Vec<_> = report
         .nodes
         .iter()
-        .filter(|n| n.unmet_volume > 0.0 || n.deficit_periods > 0)
+        .filter(|n| n.deficit_periods > 0)
         .collect();
     worst.sort_by(|a, b| {
         a.reliability_ratio()

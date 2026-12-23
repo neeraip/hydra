@@ -596,12 +596,17 @@ async fn process_queue(app: tauri::AppHandle) {
 /// than a silent omission: running without a record the model asked for
 /// answers a different question without saying so.
 ///
+/// `base_text` is the project's base model when `text` is a scenario's.
+/// `aux/` is shared, so a file there may have been lost to another
+/// reference that the base model names and this scenario no longer does.
+///
 /// Returned last are the files it looked for, by their name in `aux/`, each
 /// with the hash of the bytes this run read, or `None` when the file was
 /// not there.
 #[allow(clippy::type_complexity)]
 pub(crate) fn open_uds_with_aux(
     text: &str,
+    base_text: Option<&str>,
     aux_dir: &std::path::Path,
 ) -> Result<
     (
@@ -616,22 +621,30 @@ pub(crate) fn open_uds_with_aux(
     // Survey the declarations; parse problems are ignored here — the open
     // below re-parses and reports them properly.
     let (net, _) = hydra::swmm::objects::parse_network(text);
+    let mut run_files = super::aux_files::uds_run_files(&net);
+    if let Some(base_text) = base_text.filter(|_| !run_files.is_empty()) {
+        let (base, _) = hydra::swmm::objects::parse_network(base_text);
+        run_files.extend(super::aux_files::uds_run_files(&base));
+    }
     let looked_for = std::cell::RefCell::new(std::collections::BTreeMap::new());
-    let aux_bytes = |name: &str| {
-        let path = super::aux_files::aux_file_path(aux_dir, name)?;
-        let bytes = std::fs::read(&path).ok();
-        if let Some(stored) = path.file_name() {
+    let aux_bytes = |name: &str| -> Result<Option<Vec<u8>>, String> {
+        let stored = super::aux_files::stored_file(aux_dir, name, &run_files)?;
+        let bytes = stored.as_ref().and_then(|p| std::fs::read(p).ok());
+        let looked_at = stored.or_else(|| super::aux_files::aux_file_path(aux_dir, name));
+        if let Some(stored) = looked_at.as_deref().and_then(std::path::Path::file_name) {
             looked_for.borrow_mut().insert(
                 stored.to_string_lossy().into_owned(),
                 bytes.as_deref().map(super::simulation::model_content_hash),
             );
         }
-        bytes
+        Ok(bytes)
     };
-    let aux_text = |name: &str| String::from_utf8(aux_bytes(name)?).ok();
+    let aux_text = |name: &str| -> Result<Option<String>, String> {
+        Ok(aux_bytes(name)?.and_then(|b| String::from_utf8(b).ok()))
+    };
 
     let climate_records = match &net.climate.temperature {
-        Some(TemperatureSource::File { name, units, .. }) => match aux_text(name) {
+        Some(TemperatureSource::File { name, units, .. }) => match aux_text(name)? {
             Some(text) => {
                 hydra::swmm::climate::parse_any_climate_file(
                     &text,
@@ -658,7 +671,7 @@ pub(crate) fn open_uds_with_aux(
     // when the model reads one the gages' own records are not read at all.
     let rain_iface = match &net.interface_files.rainfall {
         Some((hydra::uds::model::FileMode::Use, name)) => {
-            Some(aux_bytes(name).ok_or_else(|| missing("rainfall interface file", name))?)
+            Some(aux_bytes(name)?.ok_or_else(|| missing("rainfall interface file", name))?)
         }
         _ => None,
     };
@@ -676,7 +689,7 @@ pub(crate) fn open_uds_with_aux(
             if rain_files.iter().any(|(name, _)| name == file) {
                 continue;
             }
-            let rain_text = aux_text(file).ok_or_else(|| missing("rain record", file))?;
+            let rain_text = aux_text(file)?.ok_or_else(|| missing("rain record", file))?;
             // §14.12.1: an accumulation this engine spread evenly is said
             // out loud, because four identical hours read as a measurement
             // to anyone not told otherwise. These are raised before the
@@ -704,7 +717,7 @@ pub(crate) fn open_uds_with_aux(
     };
     let (mut sim, _diags, _findings) = opened.map_err(|e| format!("Cannot open the model: {e}"))?;
     if let Some(name) = &net.interface_files.hotstart_use {
-        let bytes = aux_bytes(name).ok_or_else(|| {
+        let bytes = aux_bytes(name)?.ok_or_else(|| {
             format!(
                 "the model starts from hotstart file {name:?}, which was not \
                  imported with it. Re-import the model and locate the file"
@@ -714,7 +727,7 @@ pub(crate) fn open_uds_with_aux(
             .map_err(|e| format!("hotstart file {name:?}: {e}"))?;
     }
     if let Some(name) = &net.interface_files.inflows {
-        let text = aux_bytes(name)
+        let text = aux_bytes(name)?
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .ok_or_else(|| missing("routing inflows file", name))?;
         hydra::swmm::session::supply_routing_inflows(&mut sim, &text)
@@ -725,7 +738,7 @@ pub(crate) fn open_uds_with_aux(
     // model declaring one and not receiving it computes the hydrology the
     // modeller asked to reuse instead.
     if let Some((hydra::uds::model::FileMode::Use, name)) = &net.interface_files.runoff {
-        let bytes = aux_bytes(name).ok_or_else(|| missing("runoff interface file", name))?;
+        let bytes = aux_bytes(name)?.ok_or_else(|| missing("runoff interface file", name))?;
         hydra::swmm::session::supply_runoff(&mut sim, &bytes)
             .map_err(|e| format!("runoff interface file {name:?}: {e}"))?;
     }
@@ -733,7 +746,7 @@ pub(crate) fn open_uds_with_aux(
     // §14.8.1: an RDII interface file replaces the convolution, for the
     // same reason. Either encoding, so bytes.
     if let Some((hydra::uds::model::FileMode::Use, name)) = &net.interface_files.rdii {
-        let bytes = aux_bytes(name).ok_or_else(|| missing("RDII interface file", name))?;
+        let bytes = aux_bytes(name)?.ok_or_else(|| missing("RDII interface file", name))?;
         hydra::swmm::session::supply_rdii(&mut sim, &bytes)
             .map_err(|e| format!("RDII interface file {name:?}: {e}"))?;
     }
@@ -806,7 +819,14 @@ fn open_run(
         "uds" => {
             let text = String::from_utf8_lossy(&raw_bytes).into_owned();
             let aux_dir = bundle::aux_dir(app_data, project_id);
-            let (sim, opening_warnings, files) = open_uds_with_aux(&text, &aux_dir)?;
+            let base_text = match scenario_id {
+                Some(_) => std::fs::read(bundle::base_model_path(app_data, project_id))
+                    .ok()
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                None => None,
+            };
+            let (sim, opening_warnings, files) =
+                open_uds_with_aux(&text, base_text.as_deref(), &aux_dir)?;
             inputs.files = files;
             pre_run_warnings = opening_warnings;
             let duration_seconds = sim.duration();
@@ -1125,7 +1145,7 @@ C1  CIRCULAR  1.0  0  0  0
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(dir.path().join("nws_space.dat"), &text).expect("write");
 
-        let (sim, ..) = open_uds_with_aux(&gage_file_model("nws_space.dat"), dir.path())
+        let (sim, ..) = open_uds_with_aux(&gage_file_model("nws_space.dat"), None, dir.path())
             .expect("an archival record should open here as it does at the command line");
         assert!(sim.duration() > 0.0);
     }
@@ -1144,7 +1164,7 @@ C1  CIRCULAR  1.0  0  0  0
         std::fs::write(dir.path().join("nws_accum.dat"), &text).expect("write");
 
         let (_sim, warnings, _) =
-            open_uds_with_aux(&gage_file_model("nws_accum.dat"), dir.path()).expect("open");
+            open_uds_with_aux(&gage_file_model("nws_accum.dat"), None, dir.path()).expect("open");
         assert_eq!(1, warnings.len(), "{warnings:?}");
         assert_eq!("rain-record", warnings[0].code);
         assert!(
@@ -1164,7 +1184,7 @@ C1  CIRCULAR  1.0  0  0  0
         let text = std::fs::read_to_string(&plain).expect("fixture readable");
         std::fs::write(dir.path().join("nws_space.dat"), &text).expect("write");
         let (_sim, quiet, _) =
-            open_uds_with_aux(&gage_file_model("nws_space.dat"), dir.path()).expect("open");
+            open_uds_with_aux(&gage_file_model("nws_space.dat"), None, dir.path()).expect("open");
         assert!(quiet.is_empty(), "{quiet:?}");
     }
 
@@ -1174,7 +1194,7 @@ C1  CIRCULAR  1.0  0  0  0
     #[test]
     fn a_rain_file_the_project_does_not_hold_is_named() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let Err(err) = open_uds_with_aux(&gage_file_model("absent.dat"), dir.path()) else {
+        let Err(err) = open_uds_with_aux(&gage_file_model("absent.dat"), None, dir.path()) else {
             panic!("a missing rain record should refuse");
         };
         assert!(err.contains("absent.dat"), "{err}");
@@ -1210,7 +1230,7 @@ C1  CIRCULAR  1.0  0  0  0
     fn a_declared_hotstart_loads_from_aux_or_refuses() {
         // Absent: the error names the file the import should have carried.
         let empty = tempfile::tempdir().expect("aux dir");
-        let err = match open_uds_with_aux(HOTSTART_INP, empty.path()) {
+        let err = match open_uds_with_aux(HOTSTART_INP, None, empty.path()) {
             Err(e) => e,
             Ok(_) => panic!("opened cold despite the declared hotstart"),
         };
@@ -1224,7 +1244,7 @@ C1  CIRCULAR  1.0  0  0  0
         donor.save_hotstart(&mut hsf).expect("saves");
         let aux = tempfile::tempdir().expect("aux dir");
         std::fs::write(aux.path().join("se_hot_start_test.hsf"), &hsf).expect("write hsf");
-        open_uds_with_aux(HOTSTART_INP, aux.path()).expect("opens with hotstart");
+        open_uds_with_aux(HOTSTART_INP, None, aux.path()).expect("opens with hotstart");
     }
 
     // ── which model a run says it used ────────────────────────────────────

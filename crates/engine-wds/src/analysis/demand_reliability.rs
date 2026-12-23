@@ -6,11 +6,12 @@ use std::collections::HashMap;
 /// Options that control the demand-reliability computation.
 #[derive(Debug, Clone, Copy)]
 pub struct DemandReliabilityOptions {
-    /// Absolute deficit flow rate (m³/s) below which a per-period shortfall is
-    /// not counted as a deficit period.
+    /// Absolute deficit flow rate (m³/s) at or below which a per-period
+    /// shortfall is not counted as a deficit period.
     ///
-    /// Prevents floating-point noise from counting sub-threshold rounding errors
-    /// as real deficits. Volumes (`unmet_volume` etc.) still accumulate
+    /// A shortfall within 32-bit rounding of the required rate is never
+    /// counted, whatever this is set to, because delivered rates are read
+    /// from 32-bit values. Volumes (`unmet_volume` etc.) still accumulate
     /// sub-threshold shortfalls. Default: `1e-9`.
     pub deficit_tolerance: f64,
 }
@@ -290,6 +291,12 @@ fn validate_options(options: DemandReliabilityOptions) -> Result<(), AnalysisCom
     Ok(())
 }
 
+/// The shortfall rate a period must exceed to count as a deficit (§3.2): the
+/// caller's tolerance, or 32-bit rounding of the required rate if larger.
+fn deficit_threshold(required_rate: f64, deficit_tolerance: f64) -> f64 {
+    deficit_tolerance.max(required_rate * f64::from(f32::EPSILON))
+}
+
 fn observe_demand_sample(
     node: &mut DemandReliabilityNode,
     current_streak: &mut usize,
@@ -309,7 +316,7 @@ fn observe_demand_sample(
     node.unmet_volume += deficit * dt_seconds;
     node.surplus_volume += surplus * dt_seconds;
 
-    if deficit > deficit_tolerance {
+    if deficit > deficit_threshold(required, deficit_tolerance) {
         node.deficit_periods += 1;
         *current_streak += 1;
         node.longest_deficit_streak = node.longest_deficit_streak.max(*current_streak);
@@ -376,6 +383,15 @@ mod tests {
         assert_eq!(node.longest_deficit_streak, 2);
         assert!((node.max_deficit_rate - 4.0).abs() < 1e-12);
         assert!((node.reliability_ratio() - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn threshold_is_the_larger_of_the_tolerance_and_32_bit_rounding() {
+        // 2^-23 of the required rate, once that passes the tolerance.
+        assert_eq!(deficit_threshold(8_388_608.0, 0.0), 1.0);
+        assert_eq!(deficit_threshold(8_388_608.0, 0.5), 1.0);
+        assert_eq!(deficit_threshold(8_388_608.0, 2.0), 2.0);
+        assert_eq!(deficit_threshold(0.0, 1.0e-9), 1.0e-9);
     }
 
     #[test]

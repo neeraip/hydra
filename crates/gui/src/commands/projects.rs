@@ -756,13 +756,9 @@ fn read_custom_crs_defs(app_data: &std::path::Path) -> Result<Vec<CustomCrsDef>,
 
 fn write_custom_crs_defs(app_data: &std::path::Path, defs: &[CustomCrsDef]) -> Result<(), String> {
     let path = custom_crs_path(app_data);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create dir {}: {}", parent.display(), e))?;
-    }
     let json = serde_json::to_string_pretty(defs)
         .map_err(|e| format!("cannot serialise custom CRS: {e}"))?;
-    std::fs::write(&path, json.as_bytes())
+    bundle::atomic_write(&path, json.as_bytes())
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
@@ -2202,25 +2198,9 @@ fn load_model_bytes(
             owner_scenario_id: None,
         },
         ParsedModel::Uds { raw_text, network } => {
-            let mut aux_files: Vec<(String, Vec<u8>)> = Vec::new();
-            if let Some(dir) = source_dir {
-                for source in super::aux_files::uds_sidecar_refs(&network) {
-                    // Only what a run can consume is gathered; an
-                    // unsupported reference is named to the wizard but
-                    // never quietly held.
-                    if !source.supported {
-                        continue;
-                    }
-                    let base = super::aux_files::aux_basename(&source.file).to_string();
-                    let found = std::fs::read(dir.join(&source.file))
-                        .or_else(|_| std::fs::read(dir.join(&base)));
-                    if let Ok(bytes) = found {
-                        // Stored under the name the *model* wrote, which
-                        // is what the run path derives its read from.
-                        aux_files.push((base, bytes));
-                    }
-                }
-            }
+            let aux_files = source_dir.map_or_else(Vec::new, |dir| {
+                super::aux_files::gather_aux_files(&network, dir)
+            });
             let gathered: Vec<String> = aux_files.iter().map(|(n, _)| n.clone()).collect();
             imported.sidecars = super::aux_files::sidecar_status(&network, &gathered);
             NetworkStateInner::LoadedUds {
@@ -2237,16 +2217,18 @@ fn load_model_bytes(
 }
 
 /// Attach one auxiliary file's bytes to the drainage model currently held
-/// for import (§12.1): stored under its trailing name for `create_project`
-/// to write into the bundle, replacing an earlier attachment of the same
-/// name. Refuses a file the model never references — attaching it would
-/// silently do nothing, and the picker was probably aimed at the wrong
-/// file. Returns the refreshed sidecar status the wizard renders.
+/// for import (§12.1), for `create_project` to write into the bundle. It
+/// replaces an earlier attachment for the same reference. `reference` is the
+/// one the user asked to locate, as the model writes it, and `picked` is the
+/// path they chose. A pick that cannot be that file is refused
+/// ([`super::aux_files::check_attachable`]). Returns the refreshed sidecar
+/// status the wizard renders.
 ///
 /// The decision half of `attach_aux_file`, callable without a dialog.
 pub(crate) fn attach_aux_bytes(
     inner: &mut NetworkStateInner,
-    file_name: &str,
+    reference: &str,
+    picked: &str,
     bytes: Vec<u8>,
 ) -> Result<Vec<super::aux_files::SidecarRef>, String> {
     let NetworkStateInner::LoadedUds {
@@ -2255,40 +2237,26 @@ pub(crate) fn attach_aux_bytes(
     else {
         return Err("no drainage model is loaded to attach files to".into());
     };
-    let base = super::aux_files::aux_basename(file_name).to_string();
-    let reference = super::aux_files::uds_sidecar_refs(network)
-        .into_iter()
-        .find(|s| super::aux_files::aux_basename(&s.file).eq_ignore_ascii_case(&base));
-    let Some(reference) = reference else {
-        return Err(format!(
-            "the model does not reference a file named {base:?}. Check the \
-             model's [RAINGAGES] and climate declarations for the expected name"
-        ));
-    };
-    if !reference.supported {
-        return Err(format!(
-            "{} is declared by the model, but this format is not served yet, so \
-             attaching it would change nothing",
-            reference.label
-        ));
-    }
+    super::aux_files::check_attachable(reference, picked, network)?;
     // Stored under the name the *model* wrote, not the name of the file
     // the user happened to pick: the run path derives its read from the
     // model's reference, so `RAIN.DAT` attached for a model saying
     // `rain.dat` must land as `rain.dat` — a difference invisible on a
     // case-insensitive filesystem and fatal on any other.
-    let stored = super::aux_files::aux_basename(&reference.file).to_string();
+    let stored =
+        super::aux_files::stored_name(reference, &super::aux_files::uds_run_files(network));
     aux_files.retain(|(name, _)| !name.eq_ignore_ascii_case(&stored));
     aux_files.push((stored, bytes));
     let gathered: Vec<String> = aux_files.iter().map(|(n, _)| n.clone()).collect();
     Ok(super::aux_files::sidecar_status(network, &gathered))
 }
 
-/// Open a native file-picker for an auxiliary file the loaded drainage
-/// model references, and attach its bytes for `create_project` to carry.
-/// Returns `null` when the dialog is cancelled.
+/// Open a native file-picker for `reference`, an auxiliary file the loaded
+/// drainage model names, and attach the picked file's bytes for
+/// `create_project` to carry. Returns `null` when the dialog is cancelled.
 #[tauri::command]
 pub async fn attach_aux_file(
+    reference: String,
     state: tauri::State<'_, NetworkState>,
     app: tauri::AppHandle,
 ) -> Result<Option<Vec<super::aux_files::SidecarRef>>, String> {
@@ -2304,13 +2272,9 @@ pub async fn attach_aux_file(
         return Ok(None);
     };
     let path = path.into_path().map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    attach_aux_bytes(&mut state.0.lock(), &file_name, bytes).map(Some)
+    let picked = path.to_string_lossy();
+    attach_aux_bytes(&mut state.0.lock(), &reference, &picked, bytes).map(Some)
 }
 
 /// Open a native file-picker across every model format the GUI can open,
@@ -2996,6 +2960,119 @@ mod tests {
         assert_eq!(sm.name, "S1");
     }
     use super::*;
+
+    /// Saving replaces the file in one step instead of emptying it first, so
+    /// a crash part way through cannot lose the user's definitions. A second
+    /// link to the old file still holds the old content only if the save put
+    /// a new file in its place.
+    #[test]
+    fn saving_custom_crs_replaces_the_file_whole() {
+        let def = |epsg: &str| CustomCrsDef {
+            epsg: epsg.into(),
+            label: "Site grid".into(),
+            proj4: "+proj=longlat".into(),
+        };
+        let dir = tempfile::tempdir().expect("app data");
+        write_custom_crs_defs(dir.path(), &[def("EPSG:990001")]).expect("first save");
+        let old = dir.path().join("old.json");
+        std::fs::hard_link(custom_crs_path(dir.path()), &old).expect("link");
+
+        write_custom_crs_defs(dir.path(), &[def("EPSG:990002")]).expect("second save");
+        let now = read_custom_crs_defs(dir.path()).expect("readable");
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].epsg, "EPSG:990002");
+        let kept = std::fs::read_to_string(&old).expect("old content");
+        assert!(kept.contains("EPSG:990001"), "written in place: {kept}");
+    }
+
+    /// A drainage model held for import, with none of its files in hand.
+    fn held_for_import(raw_text: String) -> NetworkStateInner {
+        let (network, _) = hydra::swmm::objects::parse_network(&raw_text);
+        NetworkStateInner::LoadedUds {
+            dirty: false,
+            raw_text,
+            network: std::sync::Arc::new(network),
+            aux_files: Vec::new(),
+            owner_project_id: None,
+            owner_scenario_id: None,
+        }
+    }
+
+    /// The user clicks Locate on one reference, so the file goes to that
+    /// one, whatever folder it came from. The folder used to decide, and it
+    /// gave a file to the wrong gage or to none.
+    #[test]
+    fn an_attached_file_goes_to_the_reference_the_user_chose() {
+        use super::super::aux_files::tests::two_gage_model;
+        for (first, second, picked) in [
+            ("site1/rain.dat", "site2/rain.dat", "/data/Site2/rain.dat"),
+            ("site1/rain.dat", "site2/rain.dat", "/data/rain.dat"),
+            ("rain.dat", "site2/rain.dat", "/downloads/rain.dat"),
+            ("2019/rain.dat", "old/2019/rain.dat", "/proj/2019/rain.dat"),
+            ("../rain.dat", "site2/rain.dat", "/proj/rain.dat"),
+            (
+                r"C:\proj\rain.dat",
+                r"D:\proj\rain.dat",
+                r"E:\proj\rain.dat",
+            ),
+            // Paths that differ only in case are still two references.
+            ("RAIN.DAT", "rain.dat", "/data/rain.dat"),
+            ("Site1/rain.dat", "site1/rain.dat", "/data/site1/rain.dat"),
+        ] {
+            for (chosen, expected) in [(first, [true, false]), (second, [false, true])] {
+                let mut inner = held_for_import(two_gage_model(first, second));
+                let refs = attach_aux_bytes(&mut inner, chosen, picked, b"x".to_vec())
+                    .unwrap_or_else(|e| panic!("{chosen} from {picked}: {e}"));
+                let carried: Vec<bool> = refs.iter().map(|r| r.carried).collect();
+                assert_eq!(carried, expected, "{chosen} from {picked}");
+            }
+        }
+    }
+
+    /// Attaching again replaces that reference's file and no other.
+    #[test]
+    fn attaching_again_replaces_only_that_references_file() {
+        use super::super::aux_files::tests::two_gage_model;
+        let mut inner = held_for_import(two_gage_model("site1/rain.dat", "site2/rain.dat"));
+        for (reference, bytes) in [
+            ("site1/rain.dat", "one"),
+            ("site2/rain.dat", "two"),
+            ("site1/rain.dat", "one again"),
+        ] {
+            attach_aux_bytes(&mut inner, reference, "/data/rain.dat", bytes.into())
+                .expect("attaches");
+        }
+        let NetworkStateInner::LoadedUds { aux_files, .. } = &inner else {
+            unreachable!()
+        };
+        let mut bytes: Vec<&[u8]> = aux_files.iter().map(|(_, b)| b.as_slice()).collect();
+        bytes.sort_unstable();
+        assert_eq!(bytes, [b"one again".as_slice(), b"two".as_slice()]);
+    }
+
+    /// A reference the model does not have, or one no run reads, is refused
+    /// and nothing is held for it.
+    #[test]
+    fn a_file_is_not_attached_to_a_reference_no_run_reads() {
+        use super::super::aux_files::tests::two_gage_model;
+        let mut inner = held_for_import(
+            two_gage_model("a/rain.dat", "a/rain.dat")
+                + "\n[TIMESERIES]\nTS1  FILE  \"other/rain.dat\"\n",
+        );
+        for (reference, says) in [
+            ("other/rain.dat", "not served yet"),
+            ("gone/rain.dat", "does not reference"),
+        ] {
+            let err = attach_aux_bytes(&mut inner, reference, "/data/rain.dat", b"x".to_vec())
+                .expect_err(reference);
+            assert!(err.contains(says), "{err}");
+            assert!(err.contains(reference), "{err}");
+        }
+        let NetworkStateInner::LoadedUds { aux_files, .. } = &inner else {
+            unreachable!()
+        };
+        assert!(aux_files.is_empty(), "nothing is held");
+    }
 
     // ── format_modified ───────────────────────────────────────────────────
 

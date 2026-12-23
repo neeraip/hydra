@@ -119,6 +119,7 @@ pub(super) fn transport_step(
         let mut volin = 0.0_f64;
         let mut massin = 0.0_f64;
         let mut volout = 0.0_f64;
+        let mut demand_out = 0.0_f64;
 
         for &(k, is_inflow) in &adjacency[node_0] {
             let flow = link_states[k].flow;
@@ -192,7 +193,7 @@ pub(super) fn transport_step(
                     );
                 }
                 // Add demand outflow.
-                let demand_out = node_state.demand_flow.max(0.0) * dt;
+                demand_out = node_state.demand_flow.max(0.0) * dt;
                 volout += demand_out;
                 // §6.9: Track mass removed by consumer demand. A negative
                 // demand is an external inflow — its volume already mixed in
@@ -264,10 +265,20 @@ pub(super) fn transport_step(
 
         volout_per_node[node_0] = volout;
 
-        // ── Step 2b: Apply source injection (EPANET does this before push) ──
-        if network.options.quality_mode == QualityMode::Chemical
-            || network.options.quality_mode == QualityMode::Trace
-        {
+        // ── Step 2b: Hold the trace node at 100 % (§6.1) ──────────────────
+        if state.trace_node == Some(node_0) {
+            // §6.9: the tracer added is what lifts the outflow from its mixed
+            // concentration to 100 %. A reservoir is already there. The part
+            // drawn as demand was charged above at the mixed concentration.
+            let lift = (100.0 - state.node_conc[node_0]).max(0.0);
+            state.mass_balance.added += lift * volout;
+            state.mass_balance.demand += lift * demand_out;
+            state.node_conc[node_0] = 100.0;
+        }
+
+        // ── Step 2c: Apply source injection (EPANET does this before push) ──
+        // §6.6: sources are chemical-mode data.
+        if network.options.quality_mode == QualityMode::Chemical {
             if let Some(src) = &node.source {
                 let c_src = src.effective_value(
                     t,
@@ -325,21 +336,6 @@ pub(super) fn transport_step(
                     if source_qual != 0.0 {
                         state.node_conc[node_0] =
                             (state.node_conc[node_0] + source_qual).clamp(0.0, C_MAX);
-                    }
-
-                    // For Trace mode on reservoir: set quality to 100 %
-                    if network.options.quality_mode == QualityMode::Trace {
-                        if let Some(ref trace_id) = network.options.trace_node {
-                            if node.base.id == *trace_id {
-                                if matches!(node.kind, NodeKind::Reservoir(_)) {
-                                    state.node_conc[node_0] = 100.0;
-                                } else {
-                                    let added = (100.0 - state.node_conc[node_0]).max(0.0);
-                                    state.mass_balance.added += added * volout;
-                                    state.node_conc[node_0] = 100.0;
-                                }
-                            }
-                        }
                     }
                 }
             }
