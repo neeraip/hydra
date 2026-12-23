@@ -178,9 +178,11 @@ pub struct FlowBalanceSummary {
 pub struct MassBalance {
     /// Mass present in the network at simulation start (mg).
     pub init: f64,
-    /// Total mass injected by sources over the simulation (mg).
+    /// Total mass entering the network: what reservoirs supply, plus what
+    /// sources and the trace node add elsewhere (§6.9).
     pub added: f64,
-    /// Total mass removed by demand withdrawals (mg).
+    /// Total mass leaving the network: demand withdrawals, flow into
+    /// reservoirs, and what a source removes (§6.9).
     pub demand: f64,
     /// Net mass consumed by reactions (positive = removed from water = decay).
     pub reacted: f64,
@@ -192,7 +194,7 @@ pub struct MassBalance {
     pub reacted_wall: f64,
     /// Mass consumed by tank reactions (mg).
     pub reacted_tank: f64,
-    /// Alias for `added`; retained for EPANET compatibility.
+    /// Mass added by sources alone, from the report start (§6.9.1).
     pub source: f64,
 }
 

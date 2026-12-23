@@ -329,10 +329,15 @@ The quality engine maintains a running mass balance to verify numerical conserva
 | Quantity | Description |
 |---|---|
 | $M_{\text{init}}$ | Constituent mass in all pipes and tanks at $t = 0$ |
-| $M_{\text{added}}$ | Mass injected by all sources; in `TRACE` mode, the tracer added at a junction or tank trace node: $\max(0,\, 100 - c)\,\mathcal{V}_{\text{out}}$, where $c$ is the node's mixed concentration before it is held at 100 % (§6.1) |
-| $M_{\text{demand}}$ | Mass leaving the network — consumer demand withdrawals **plus** mass carried into fixed-grade reservoir sinks (EPANET's `masslost`) |
+| $M_{\text{added}}$ | Mass entering the network: what every reservoir supplies, **plus** what sources and the trace node add at junctions and tanks (see below) |
+| $M_{\text{demand}}$ | Mass leaving the network — consumer demand withdrawals, priced at the concentration delivered (after any injection at the node), **plus** mass carried into fixed-grade reservoir sinks (EPANET's `masslost`), **plus** what a source removes (see below) |
 | $M_{\text{reacted}}$ | Net mass consumed (or produced) by bulk and wall reactions (signed; positive = decay) |
 | $M_{\text{final}}$ | Constituent mass remaining at end of simulation |
+
+**Mass entering at a node.** Let $\mathcal{V}_{\text{out}}$ be the volume leaving the node in the sub-step, demand included, and $c'$ the concentration it leaves at, once any source (§6.6) or the trace hold (§6.1) has been applied.
+
+- A **reservoir** is outside the tracked system, so everything it supplies enters the network: $M_{\text{added}} \mathrel{+}= c'\,\mathcal{V}_{\text{out}}$. This holds whether $c'$ is its initial quality, a source, or the 100 % of a trace node.
+- At a **junction** or **tank**, only the change made at the node enters. With $c$ the concentration before the source or trace hold, the mass injected is $m = (c' - c)\,\mathcal{V}_{\text{out}}$. It is the effect that counts, not the source's strength: a `CONCENTRATION` source at a junction with no external inflow leaves $c' = c$ and adds nothing. A positive $m$ is added to $M_{\text{added}}$. A negative one, from a source that replaces a tank's outflow concentration with a lower one, is mass taken out of the water, and $-m$ is added to $M_{\text{demand}}$.
 
 **Balance ratio**:
 
@@ -361,7 +366,7 @@ $$W_{\text{bulk}} \mathrel{+}= \lvert \delta c_b \rvert \cdot V_s, \qquad W_{\te
 
 $$W_{\text{tank}} \mathrel{+}= \lvert \delta c \rvert \cdot V$$
 
-**Accumulation rule — sources (§6.6):** after evaluating the effective source concentration and computing the mass added $m_s$ at a node:
+**Accumulation rule — sources (§6.6):** $m_s$ is the mass a source adds at a node in the sub-step. It is the injected mass $m$ of §6.9, except for a `CONCENTRATION` source at a reservoir, which sets the whole of the supply: there $m_s = c'\,\mathcal{V}_{\text{out}}$. A reservoir's supply at its own initial quality is not a source and is not counted here.
 
 $$W_{\text{source}} \mathrel{+}= \max(m_s, 0)$$
 
