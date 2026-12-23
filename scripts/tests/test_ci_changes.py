@@ -6,6 +6,7 @@ on one side runs the other side's checks.
 """
 
 import importlib.util
+import os
 import pathlib
 import re
 import unittest
@@ -34,8 +35,22 @@ class CrossAreaDependencies(unittest.TestCase):
                 named.add("crates/gui/frontend/" + m.group(1))
         self.assertEqual(named, ci.RUST_READS_FRONTEND)
 
-    def test_fixtures_the_frontend_reads_run_both(self):
-        self.assertEqual(needs("tests/fixtures/period-results.bin"), {"rust": "full", "frontend": "true"})
+    def test_every_file_the_frontend_reads_outside_itself_runs_both(self):
+        # Every relative path in the frontend source that leads out of the
+        # frontend directory. The paths come from the source, not from a
+        # list here, so a fixture that moves cannot leave this test green.
+        frontend = ROOT / "crates" / "gui" / "frontend"
+        outside = set()
+        for ts in (frontend / "src").rglob("*.ts*"):
+            for m in re.finditer(r"""["'`]((?:\.\./)+[^"'`\s]+)["'`]""", ts.read_text()):
+                target = pathlib.Path(os.path.normpath(ts.parent / m.group(1)))
+                if not target.is_relative_to(frontend):
+                    outside.add(target.relative_to(ROOT).as_posix())
+        self.assertTrue(outside, "no such path found: has the frontend changed how it names them?")
+        for path in sorted(outside):
+            with self.subTest(path):
+                self.assertTrue((ROOT / path).is_file(), f"{path} does not exist")
+                self.assertEqual(needs(path), {"rust": "full", "frontend": "true"})
 
     def test_the_crs_catalog_runs_both(self):
         self.assertEqual(needs("crates/gui/resources/crs-catalog.json"), {"rust": "full", "frontend": "true"})
