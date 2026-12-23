@@ -331,7 +331,7 @@ The tank node's **reported** concentration is the same outlet-end value: the wat
 
 Inflow and outflow both occur at the **same end** (top). Each sub-step processes the **gross** inflow and outflow volumes, in this order:
 
-1. **Outflow**: pop the gross outflow volume $v_{\text{out}}$ from the top of the stack, consuming segments (the top segment partially, if needed) until $v_{\text{out}}$ is exhausted or the stack is empty.
+1. **Outflow**: pop the gross outflow volume $v_{\text{out}}$ from the top of the stack, consuming segments (the top segment partially, if needed) until $v_{\text{out}}$ is exhausted or the stack is empty. What the stack cannot supply comes out of the step's inflow, so step 2 pushes only the rest.
 2. **Inflow**: push the gross inflow volume $v_{\text{in}}$ as a new top segment at the inflow concentration $c_{\text{in}}$, merging with the existing top segment when the concentrations are within $C_{\text{tol}}$ (§6.3.3).
 
 **Overflow**: when `overflow = true` and the segments then hold more than $V_{\max}$, the surplus spills from the top, the newest water first, and its mass is charged to $M_{\text{demand}}$ (§6.9).
@@ -369,7 +369,7 @@ $$\rho_m = \frac{M_{\text{demand}} + \max(M_{\text{reacted}},\, 0) + M_{\text{fi
 
 where $M_{\text{reacted}} > 0$ represents net decay (mass removed from the water) and $M_{\text{reacted}} < 0$ represents net growth (mass added to the water). Decay contributes to the output side of the ledger; growth contributes to the input side. A value of $\rho_m \approx 1$ confirms conservation. A significant deviation indicates a numerical error or inconsistent reaction parameterisation.
 
-> **Tank overflow**: water spilled by an overflowing tank is charged to $M_{\text{demand}}$ at the concentration its mixing model gives the spill (§6.7), so the balance closes.
+> **Tank overflow**: water spilled by an overflowing tank is charged to $M_{\text{demand}}$ at the concentration its mixing model gives the spill (§6.7), so a spill opens no gap in the balance.
 
 #### 6.9.1 Disaggregated Reaction Rate Accumulators
 
