@@ -3990,6 +3990,92 @@ S1  BC1  1  2000  20  0  60  0
     );
 }
 
+/// Runoff (m³/s) at each hour of a day that opens with a two-hour storm
+/// on a cell or barrel, under a five-minute wet step. The evaporation
+/// matters: it dries the paved surface, whose receding film would keep the
+/// wet step going by itself.
+fn hourly_measure_runoff(control: &str, dry_step: &str) -> Vec<f64> {
+    let inp = format!(
+        "\
+[OPTIONS]
+FLOW_UNITS    CMS
+INFILTRATION  HORTON
+START_DATE    06/01/2020
+START_TIME    00:00
+END_DATE      06/02/2020
+END_TIME      00:00
+WET_STEP      00:05:00
+DRY_STEP      {dry_step}
+ROUTING_STEP  60
+REPORT_STEP   01:00:00
+
+[EVAPORATION]
+CONSTANT  6
+DRY_ONLY  NO
+
+[RAINGAGES]
+G  INTENSITY  1:00  1.0  TIMESERIES  R
+
+[TIMESERIES]
+R  0:00  20
+R  1:00  20
+R  2:00  0
+
+[SUBCATCHMENTS]
+S  G  O  1  100  100  1  0
+
+[SUBAREAS]
+S  0.01  0.1  1  5  100  OUTLET
+
+[INFILTRATION]
+S  75  10  4  7  0
+
+[OUTFALLS]
+O  19  FREE  NO
+
+[LID_CONTROLS]
+{control}
+
+[LID_USAGE]
+S  T  1  1000  10  0  100  0
+"
+    );
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    sim.snapshots.iter().map(|s| s.subcatch[0].runoff).collect()
+}
+
+/// §10.1: a draining control measure holds the hydrology clock to its wet
+/// step. An hour-long dry step used to begin with the rain's end, and the
+/// drain hydrograph came out up to a fifth low while it rose.
+#[test]
+fn a_draining_measure_keeps_the_wet_step() {
+    for control in [
+        "T  BC
+T  SURFACE  150  0  0.1  1  5
+T  SOIL     600  0.5  0.2  0.1  50  10  80
+T  STORAGE  300  0.75  0.5  0
+T  DRAIN    2.0  0.5  0  6",
+        // Still closed for four dry hours, then a drain nothing else about
+        // the surface announces.
+        "T  RB
+T  STORAGE  1000  0.75  0  0
+T  DRAIN    20  0.5  0  4",
+    ] {
+        let fine = hourly_measure_runoff(control, "00:05:00");
+        let coarse = hourly_measure_runoff(control, "01:00:00");
+        let peak = fine[2..].iter().copied().fold(0.0, f64::max);
+        assert!(peak > 1e-3, "nothing drained: {fine:?}");
+        for (hour, (f, c)) in fine.iter().zip(&coarse).enumerate() {
+            assert!(
+                (f - c).abs() < 0.01 * peak,
+                "hour {}: {c} on an hourly dry step, {f} on five minutes\n{fine:?}\n{coarse:?}",
+                hour + 1
+            );
+        }
+    }
+}
+
 #[test]
 fn a_swale_attenuates_and_infiltrates_captured_runoff() {
     // A fully impervious 2 ha parcel routes all runoff through a
