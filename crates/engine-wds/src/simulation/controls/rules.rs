@@ -85,9 +85,10 @@ pub(crate) fn eval_rules(
 ///
 /// A pipe's setting only means closed (zero) or open, and a status action
 /// leaves the stored setting alone, so for a pipe the status is compared too.
+/// An `ACTIVE` action never changes a link: it only holds it as it is.
 fn action_changes_link(value: &ActionValue, kind: &LinkKind, state: &LinkState) -> bool {
     match value {
-        ActionValue::Status(s) => *s != state.status,
+        ActionValue::Status(s) => *s != LinkStatus::Active && *s != state.status,
         ActionValue::Setting(v) => {
             let implied = if *v == 0.0 {
                 LinkStatus::Closed

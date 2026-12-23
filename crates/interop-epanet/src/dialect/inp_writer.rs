@@ -1376,6 +1376,7 @@ fn rule_action_str(value: &ActionValue, link_1based: usize, links: &[Link], ucf:
     match value {
         ActionValue::Status(LinkStatus::Open) => "STATUS IS OPEN".to_string(),
         ActionValue::Status(LinkStatus::Closed) => "STATUS IS CLOSED".to_string(),
+        ActionValue::Status(LinkStatus::Active) => "STATUS IS ACTIVE".to_string(),
         ActionValue::Status(_) => "STATUS IS OPEN".to_string(),
         ActionValue::Setting(s) => {
             let link = links.get(link_1based.saturating_sub(1));

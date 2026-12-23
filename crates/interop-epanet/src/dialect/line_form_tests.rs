@@ -1,11 +1,12 @@
-//! Every line form §4.3 accepts in `[STATUS]`, `[CONTROLS]`, `[RULES]` and
-//! `[TIMES]`, and the refusals beside them. The accepted forms are the ones
-//! EPANET 2.3 opens; the refused ones used to be skipped or read as a default.
+//! Every line form §4.3 accepts in `[STATUS]`, `[CONTROLS]`, `[RULES]`,
+//! `[TIMES]`, `[OPTIONS]` and `[REPORT]`, the quotes it accepts everywhere, and
+//! the refusals beside them. The accepted forms are the ones EPANET 2.3 opens;
+//! the refused ones used to be skipped or read as a default.
 
 use super::{parse, ParseError, ReadError};
 use crate::engine_api::{
-    ActionValue, LinkBase, LinkStatus, Network, Premise, PremiseAttribute, PremiseOperator,
-    TriggerType,
+    ActionValue, LinkBase, LinkKind, LinkStatus, Network, NodeKind, Premise, PremiseAttribute,
+    PremiseOperator, ReportSelection, ReportStatus, StatisticType, TriggerType,
 };
 
 fn model(extra: &str) -> String {
@@ -474,7 +475,10 @@ fn a_rule_action_is_read_from_its_link_and_value() {
         ("PUMP PU1 STATUS = 1.5", set(1.5)),
         ("PUMP PU1 SPEED = 1.5", set(1.5)),
         ("VALVE V1 SETTING IS 5", set(5.0)),
-        ("VALVE V1 STATUS IS ACTIVE", None),
+        (
+            "VALVE V1 STATUS IS ACTIVE",
+            Some(ActionValue::Status(LinkStatus::Active)),
+        ),
         ("LINK C1 STATUS IS OPEN", open),
         ("LINK G1 SETTING IS 5", set(5.0)),
     ] {
@@ -559,4 +563,267 @@ fn pump_parameters_are_pairs_and_a_lone_last_field_is_ignored() {
     for line in ["U9 R1 J1 HEAD PC1 COLOUR red", "U9 R1 J1 3 HEAD PC1"] {
         refused("PUMPS", line);
     }
+}
+
+// ── Keywords of several words ────────────────────────────────────────────────
+
+#[test]
+fn a_report_value_is_the_last_field() {
+    let report = |body: &str| read("REPORT", body).report;
+    for line in ["Page 30", "Pagesize 30", "Page Size 30", "Page Size is 30"] {
+        assert_eq!(report(line).page_size, 30, "{line}");
+    }
+    refused("REPORT", "Page Size banana");
+
+    assert_eq!(report("Status Report Full").status, ReportStatus::Full);
+    assert_eq!(report("Status = Yes").status, ReportStatus::Yes);
+    let kept = report("Status Full\nStatus banana").status;
+    assert_eq!(kept, ReportStatus::Full);
+    assert_eq!(report("Status Full\nStatus None").status, ReportStatus::No);
+
+    for (word, on) in [("Yes", true), ("No", false), ("None", false)] {
+        let r = report(&format!(
+            "Summary Table {word}\nMessages Shown {word}\nEnergy Table {word}\n\
+             Summary banana\nMessages banana\nEnergy banana"
+        ));
+        assert_eq!((r.summary, r.messages, r.energy), (on, on, on), "{word}");
+    }
+
+    assert_eq!(report("Nodes = All").nodes, ReportSelection::All);
+    assert_eq!(report("Links = None").links, ReportSelection::None);
+    let ids = ReportSelection::Some(vec!["J1".into(), "J2".into()]);
+    assert_eq!(report("Nodes J1 \"J2\"").nodes, ids);
+    let flow = report("Flow Prec 4\nFlow No\nFlow").fields["FLOW"].clone();
+    assert_eq!((flow.precision, flow.enabled), (Some(4), true));
+}
+
+#[test]
+fn a_times_keyword_is_known_by_how_it_begins() {
+    let two = 7200.0;
+    // Long pattern, report and hydraulic steps, so that no step is capped.
+    let times = |line: &str| {
+        let base = "Pattern Timestep 4\nReport Timestep 4\nHydraulic Timestep 3\nDuration 24";
+        read("TIMES", &format!("{base}\n{line}")).options
+    };
+    for line in ["Hydraulic Time Step 2:00", "Hydraulics 2:00", "HYDR 2:00"] {
+        assert_eq!(times(line).hyd_step, two, "{line}");
+    }
+    assert_eq!(times("Hyd Step 2:00").hyd_step, 10800.0, "not a keyword");
+    assert_eq!(times("Quality Time Step 2:00").qual_step, two);
+    assert_eq!(times("Rule Time Step 2:00").rule_timestep, two);
+    assert_eq!(times("Pattern Time Step 2:00").pattern_step, two);
+    assert_eq!(times("Pattern Start Time 2:00").pattern_start, two);
+    assert_eq!(times("Report Time Step 3:00").report_step, 10800.0);
+    assert_eq!(times("Report Start Time 2:00").report_start, two);
+    assert_eq!(times("Report 2:00").report_step, 14400.0, "not a keyword");
+    assert_eq!(times("Start Clock Time 6 AM").start_clocktime, 21600.0);
+    assert_eq!(times("Durations 2:00").duration, two);
+    for line in ["Statistic Maximum", "Statistic is Max", "Stat = MAXIMUM"] {
+        assert_eq!(times(line).statistic, StatisticType::Maximum, "{line}");
+    }
+}
+
+#[test]
+fn an_option_keyword_is_known_by_how_it_begins() {
+    let plain = read("TITLE", "").options;
+    let net = read(
+        "OPTIONS",
+        "Specific Grav 0.9\nDemand Mult 2\nMinimum Press 3\nRequired Press 30\n\
+         Pressure Exp 0.7\nEmitter Exp 0.6\nBackflow Allow No\nUnbal Cont 10\nTrial 77",
+    );
+    let exponent = net.nodes.iter().find_map(|n| match &n.kind {
+        NodeKind::Junction(j) => Some(j.emitter_exp),
+        _ => None,
+    });
+    assert_eq!(exponent, Some(0.6));
+    let o = net.options;
+    assert_eq!(o.specific_gravity, 0.9);
+    assert_eq!(o.demand_multiplier, 2.0);
+    assert!(o.pda_min_pressure > plain.pda_min_pressure);
+    assert!(o.pda_required_pressure > o.pda_min_pressure);
+    assert_eq!(o.pda_pressure_exponent, 0.7);
+    assert!(!o.emitter_backflow);
+    assert_eq!((o.extra_iter, o.max_iter), (10, 77));
+    // Pressure units are not an exponent, and a lone word sets nothing.
+    let o = read("OPTIONS", "Pressure Meters\nDemand\nSpecific\nBackflow").options;
+    assert_eq!(o.pda_pressure_exponent, plain.pda_pressure_exponent);
+    assert_eq!(o.demand_multiplier, plain.demand_multiplier);
+    refused("OPTIONS", "Specific Grav banana");
+}
+
+#[test]
+fn an_unbalanced_count_is_the_whole_number_it_begins_with() {
+    for (count, extra) in [
+        ("", 0),
+        ("10", 10),
+        ("10.5", 10),
+        ("+7", 7),
+        ("inf", 0),
+        ("nan", 0),
+        ("banana", 0),
+        ("99999999999", i32::MAX),
+    ] {
+        let net = read("OPTIONS", &format!("Unbalanced Continue {count}"));
+        assert_eq!(net.options.extra_iter, extra, "{count:?}");
+    }
+}
+
+#[test]
+fn a_plain_number_of_hours_may_be_negative_in_times() {
+    assert_eq!(read("TIMES", "Duration -1").options.duration, -3600.0);
+    refused("TIMES", "Duration -1 HOURS");
+    refused("TIMES", "Duration -1:30");
+}
+
+// ── Quotes ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn quoted_pump_values_open() {
+    for (line, speed) in [
+        ("U9 R1 J1 HEAD \"PC1\"", 1.0),
+        ("U9 R1 J1 HEAD PC1 SPEED \"1.2\"", 1.2),
+        (
+            "\"U9\" \"R1\" \"J1\" \"HEAD\" \"PC1\" \"SPEED\" \"1.2\"",
+            1.2,
+        ),
+    ] {
+        let net = read("PUMPS", line);
+        assert_eq!(link(&net, "U9").initial_setting, Some(speed), "{line}");
+        let curve = net.links.iter().find_map(|l| match &l.kind {
+            LinkKind::Pump(p) if l.base.id == "U9" => p.head_curve.clone(),
+            _ => None,
+        });
+        assert_eq!(curve.as_deref(), Some("PC1"), "{line}");
+    }
+}
+
+/// The model as saved. Tolerant, so a node may stand unconnected.
+fn saved(section: &str, line: &str) -> String {
+    let shared = "[PATTERNS]\nPAT 1 1\n[CURVES]\nVC 0 1\nVC 100 9";
+    let text = model(&format!("{shared}\n[{section}]\n{line}"));
+    let (net, _) = super::parse_tolerant(text.as_bytes())
+        .unwrap_or_else(|e| panic!("[{section}] {line} must open: {e}"));
+    String::from_utf8(super::write_inp(&net)).unwrap()
+}
+
+#[test]
+fn a_quoted_field_reads_as_the_same_field_unquoted() {
+    for (section, line) in [
+        ("JUNCTIONS", "J9 1 2 PAT"),
+        ("RESERVOIRS", "R9 1 PAT"),
+        ("TANKS", "T9 0 5 0 20 50 0 VC YES"),
+        ("PIPES", "P9 J1 J2 100 300 100 0 Closed"),
+        ("PIPES", "P9 J1 J2 100 300 100 CV"),
+        ("VALVES", "V9 J2 J3 300 GPV GC 1"),
+        ("VALVES", "V9 J2 J3 300 PCV 50 1 VC"),
+        ("DEMANDS", "J1 3 PAT"),
+        ("EMITTERS", "J1 3"),
+        ("QUALITY", "J1 3"),
+        ("QUALITY", "J1 J3 3"),
+        ("MIXING", "T1 2COMP 0.5"),
+        ("SOURCES", "J1 MASS 3 PAT"),
+        ("LEAKAGE", "P1 3 4"),
+        ("PATTERNS", "Z 1 2"),
+        ("CURVES", "Z 1 2"),
+        ("ENERGY", "Pump PU1 Effic VC"),
+        ("ENERGY", "Pump PU1 Pattern PAT"),
+        ("ENERGY", "Global Pattern PAT"),
+        ("REACTIONS", "Global Bulk 3"),
+        ("REACTIONS", "Bulk P1 3"),
+        ("REACTIONS", "Tank T1 3"),
+        ("OPTIONS", "Pattern PAT"),
+        ("OPTIONS", "Quality Trace J1"),
+        ("OPTIONS", "Emitter Exponent 0.7"),
+        ("COORDINATES", "J1 3 4"),
+        ("VERTICES", "P1 3 4"),
+        ("TAGS", "NODE J1 zone"),
+        ("TAGS", "LINK P1 zone"),
+        ("REPORT", "Nodes J1 J2"),
+        ("REPORT", "Links P1 P2"),
+    ] {
+        let plain = saved(section, line);
+        assert_ne!(plain, saved("TITLE", ""), "[{section}] {line} says nothing");
+        let quoted = format!("\"{}\"", line.replace(' ', "\" \""));
+        assert_eq!(saved(section, &quoted), plain, "[{section}] {quoted}");
+    }
+}
+
+#[test]
+fn an_id_is_found_however_either_side_quotes_it() {
+    for (defined, used) in [
+        ("\"K1\"", "K1"),
+        ("K1", "\"K1\""),
+        ("\"K1\"", "\"K1\""),
+        ("\"K 1\"", "\"K 1\""),
+    ] {
+        let net = read(
+            "PIPES",
+            &format!(
+                "{defined} J1 J2 10 300 100 0 Open\n[STATUS]\n{used} CLOSED\n\
+                 [CONTROLS]\nLINK {used} OPEN AT TIME 5\n\
+                 [RULES]\nRULE 1\nIF LINK {used} FLOW > 1\nTHEN LINK {used} STATUS IS OPEN"
+            ),
+        );
+        let index = net.controls[0].link;
+        let base = &net.links[index - 1].base;
+        assert_eq!(base.id.trim_matches('"'), defined.trim_matches('"'));
+        assert_eq!(base.initial_status, LinkStatus::Closed, "{defined} {used}");
+        assert_eq!(net.rules[0].then_actions[0].link, index);
+    }
+    refused(
+        "PIPES",
+        "K1 J1 J2 10 300 100 0 Open\n\"K1\" J1 J2 10 300 100 0 Open",
+    );
+}
+
+#[test]
+fn text_that_needs_its_quotes_survives_a_save() {
+    let first = saved(
+        "JUNCTIONS",
+        "\"J 9\" 1 2 \"my pat\"\n\"[x\" 1 0\n[PATTERNS]\n\"my pat\" 1 2\n\
+         [PIPES]\n\"P 9\" J1 \"J 9\" 10 300 100 0 Open\n\
+         [COORDINATES]\n\"J 9\" 3 4\n[TAGS]\nNODE \"J 9\" \"north zone\"\n\
+         [REPORT]\nNodes \"J 9\"",
+    );
+    for text in [
+        "\"J 9\"",
+        "\"[x\"",
+        "\"my pat\"",
+        "\"P 9\"",
+        "\"north zone\"",
+    ] {
+        assert!(first.contains(text), "{text} is missing from:\n{first}");
+    }
+    let (net, _) = super::parse_tolerant(first.as_bytes()).unwrap();
+    let again = String::from_utf8(super::write_inp(&net)).unwrap();
+    assert_eq!(again, first);
+}
+
+/// A range compares the ID itself. Kept, the quote of `"K 1"` would sort it
+/// before every letter and hide the number `"7 a"` begins with.
+#[test]
+fn a_status_range_ignores_the_quotes_of_an_id() {
+    let pipes = "\"K 1\" J1 J2 10 300 100 0 Open\n\"7 a\" J1 J2 10 300 100 0 Open";
+    let net = read("PIPES", &format!("{pipes}\n[STATUS]\nK L CLOSED"));
+    assert_eq!(link(&net, "\"K 1\"").initial_status, LinkStatus::Closed);
+    let net = read("PIPES", &format!("{pipes}\n[STATUS]\n5 8 CLOSED"));
+    assert_eq!(link(&net, "\"7 a\"").initial_status, LinkStatus::Closed);
+    assert_eq!(link(&net, "\"K 1\"").initial_status, LinkStatus::Open);
+}
+
+#[test]
+fn a_quality_range_ignores_the_quotes_of_an_id() {
+    let line = "\"K 1\" 1 2\n[PIPES]\nP9 J1 \"K 1\" 10 300 100 0 Open\n[QUALITY]\nK L 3";
+    let net = read("JUNCTIONS", line);
+    let node = net.nodes.iter().find(|n| n.base.id == "\"K 1\"").unwrap();
+    assert!(node.base.initial_quality > 0.0);
+}
+
+#[test]
+fn an_active_action_survives_a_save() {
+    let rule = "RULE 1\nIF TANK T1 LEVEL > 5\nTHEN VALVE V1 STATUS IS ACTIVE\nPRIORITY 5";
+    let first = read("RULES", rule);
+    let again = parse(&super::write_inp(&first)).unwrap();
+    let value = &again.rules[0].then_actions[0].value;
+    assert!(matches!(value, ActionValue::Status(LinkStatus::Active)));
 }

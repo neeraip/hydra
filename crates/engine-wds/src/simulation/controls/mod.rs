@@ -661,6 +661,33 @@ mod tests {
         }
     }
 
+    /// §4.2.3: an ACTIVE action never changes a link, but it takes part in the
+    /// conflict, so where it wins it holds the link as it is.
+    #[test]
+    fn rule_active_action_holds_the_link_it_wins() {
+        let active = |priority| {
+            let action = RuleAction {
+                link: 1,
+                value: ActionValue::Status(LinkStatus::Active),
+            };
+            make_rule(priority, always(), vec![action], vec![])
+        };
+        let close = |priority| make_rule(priority, always(), vec![close_action(1)], vec![]);
+
+        for rules in [
+            vec![active(5.0)],
+            vec![active(5.0), close(1.0)],
+            vec![close(1.0), active(5.0)],
+            vec![active(1.0), close(1.0)],
+        ] {
+            assert!(eval_on_link(rules, open_state()).is_none());
+        }
+        for rules in [vec![active(1.0), close(5.0)], vec![close(1.0), active(1.0)]] {
+            let (actions, _) = eval_on_link(rules, open_state()).expect("the close wins");
+            assert_only_status(&actions, LinkStatus::Closed);
+        }
+    }
+
     #[test]
     fn rule_then_that_changes_nothing_still_outranks_lower_else() {
         // §4.2.3: no-op winners are dropped after resolution. Dropping them

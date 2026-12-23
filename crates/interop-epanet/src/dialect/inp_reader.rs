@@ -5,6 +5,7 @@
 //   Pass 2: Process sections in dependency order — nodes first, then links,
 //           then controls/rules that reference both.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use hydra_common::Recognition;
@@ -588,15 +589,10 @@ fn build_network(bytes: &[u8], mode: ReadMode) -> Result<Network, ReadError> {
         let option_lines = sections.get("OPTIONS").map(|v| v.as_slice()).unwrap_or(&[]);
         let mut global_emit_exp: f64 = 0.5; // default
         for &(_, line) in option_lines {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 3
-                && fields[0].eq_ignore_ascii_case("EMITTER")
-                && fields[1].eq_ignore_ascii_case("EXPONENT")
-            {
-                if let Ok(v) = fields[2].parse::<f64>() {
-                    if v > 0.0 {
-                        global_emit_exp = v;
-                    }
+            let fields = quoted_fields(line);
+            if let Some(v) = emitter_exponent(&fields).and_then(finite) {
+                if v > 0.0 {
+                    global_emit_exp = v;
                 }
             }
         }
@@ -712,11 +708,11 @@ fn parse_patterns(lines: &[SecLine<'_>]) -> Result<Vec<Pattern>, ReadError> {
     let mut order: Vec<String> = Vec::new();
 
     for_each_line(lines, "PATTERNS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Ok(());
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if !map.contains_key(&id) {
             order.push(id.clone());
             map.insert(id.clone(), Vec::new());
@@ -746,11 +742,11 @@ fn parse_curves(lines: &[SecLine<'_>]) -> Result<Vec<Curve>, ReadError> {
     let mut order: Vec<String> = Vec::new();
 
     for_each_line(lines, "CURVES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 3 {
             return Ok(());
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if !map.contains_key(&id) {
             order.push(id.clone());
             map.insert(id.clone(), Vec::new());
@@ -777,6 +773,35 @@ fn parse_curves(lines: &[SecLine<'_>]) -> Result<Vec<Curve>, ReadError> {
 
 // ── Options ───────────────────────────────────────────────────────────────────
 
+/// How each `[OPTIONS]` keyword begins (spec §4.3).
+const OPTION_WORDS: &[&str] = &[
+    "UNIT",
+    "HEADL",
+    "VISC",
+    "DIFF",
+    "SPEC",
+    "TRIAL",
+    "ACCU",
+    "UNBA",
+    "PATT",
+    "DEMAND",
+    "MINI",
+    "REQ",
+    "PRESSURE",
+    "EMIT",
+    "QUAL",
+    "TOLER",
+    "CHECKFREQ",
+    "MAXCHECK",
+    "DAMPLIMIT",
+    "FLOWCHANGE",
+    "HEADERROR",
+    "HTOL",
+    "QTOL",
+    "RQTOL",
+    "BACK",
+];
+
 fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> {
     let mut opts = SimulationOptions::default();
     // Track whether HTOL/QTOL were explicitly set so we can convert them
@@ -786,18 +811,21 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
     let mut qtol: Option<f64> = None;
 
     for_each_line(lines, "OPTIONS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.is_empty() {
             return Ok(());
         }
-        let key = fields[0].to_ascii_uppercase();
-        match key.as_str() {
-            "UNITS" => {
+        let second = |word| fields.get(1).is_some_and(|field| is_word(field, word));
+        // A two-word option takes the third field whatever the second says.
+        // Without a third, only the full name is a value left out.
+        let two_words = |word| fields.len() > 2 || second(word);
+        match keyword(fields[0], OPTION_WORDS) {
+            "UNIT" => {
                 if let Some(&val) = fields.get(1) {
                     opts.flow_units = parse_flow_units(val)?;
                 }
             }
-            "HEADLOSS" => {
+            "HEADL" => {
                 if let Some(&val) = fields.get(1) {
                     opts.head_loss_formula = match val.to_ascii_uppercase().as_str() {
                         "H-W" => HeadLossFormula::HazenWilliams,
@@ -812,17 +840,16 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
                     };
                 }
             }
-            "VISCOSITY" => {
+            "VISC" => {
                 opts.viscosity = opt_f64(&fields, 1, "OPTIONS.Viscosity")?;
             }
-            "DIFFUSIVITY" => {
+            "DIFF" => {
                 opts.diffusivity = opt_f64(&fields, 1, "OPTIONS.Diffusivity")?;
             }
-            "SPECIFIC" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "GRAVITY") =>
-            {
+            "SPEC" if two_words("GRAVITY") => {
                 opts.specific_gravity = opt_f64(&fields, 2, "OPTIONS.Specific Gravity")?;
             }
-            "TRIALS" => {
+            "TRIAL" => {
                 // Spec §2.1: max_iter ≥ 1.  A bare `as u32` cast would turn
                 // 0/negative/NaN into 0, silently disabling the solver loop.
                 let v = opt_f64(&fields, 1, "OPTIONS.Trials")?;
@@ -834,7 +861,7 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
                 }
                 opts.max_iter = v as u32;
             }
-            "ACCURACY" => {
+            "ACCU" => {
                 // Spec §2.1: EPANET silently clamps Accuracy to [1e-5, 0.1] at
                 // the file boundary (input3.c) rather than rejecting it, so a
                 // file carrying an out-of-range value loads and runs. Matched
@@ -843,33 +870,22 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
                 let v = opt_f64(&fields, 1, "OPTIONS.Accuracy")?;
                 opts.flow_tol = v.clamp(1e-5, 0.1);
             }
-            "UNBALANCED" => {
+            "UNBA" => {
                 // "Continue N" where N is extra iterations.
                 if let Some(&val) = fields.get(1) {
-                    match val.to_ascii_uppercase().as_str() {
-                        "STOP" => {
-                            opts.extra_iter = -1;
-                        }
-                        "CONTINUE" => {
-                            opts.extra_iter = fields
-                                .get(2)
-                                .and_then(|s| s.parse::<i32>().ok())
-                                .unwrap_or(0);
-                        }
-                        _ => {}
+                    if is_word(val, "STOP") {
+                        opts.extra_iter = -1;
+                    } else if is_word(val, "CONT") {
+                        opts.extra_iter = fields.get(2).map_or(0, |count| leading_count(count));
                     }
                 }
             }
-            "PATTERN" => {
+            "PATT" => {
                 if let Some(&val) = fields.get(1) {
-                    opts.default_pattern = Some(val.to_string());
+                    opts.default_pattern = Some(stored_id(val).into_owned());
                 }
             }
-            "DEMAND" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "MULTIPLIER") =>
-            {
-                opts.demand_multiplier = opt_f64(&fields, 2, "OPTIONS.Demand Multiplier")?;
-            }
-            "DEMAND" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "MODEL") => {
+            "DEMAND" if second("MODEL") => {
                 if let Some(&val) = fields.get(2) {
                     opts.demand_model = match val.to_ascii_uppercase().as_str() {
                         "DDA" => DemandModel::DemandDriven,
@@ -883,23 +899,22 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
                     };
                 }
             }
-            "MINIMUM" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "PRESSURE") =>
-            {
+            "DEMAND" if two_words("MULTIPLIER") => {
+                opts.demand_multiplier = opt_f64(&fields, 2, "OPTIONS.Demand Multiplier")?;
+            }
+            "MINI" if two_words("PRESSURE") => {
                 opts.pda_min_pressure = opt_f64(&fields, 2, "OPTIONS.Minimum Pressure")?;
             }
-            "REQUIRED" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "PRESSURE") =>
-            {
+            "REQ" if two_words("PRESSURE") => {
                 opts.pda_required_pressure = opt_f64(&fields, 2, "OPTIONS.Required Pressure")?;
             }
-            "PRESSURE" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "EXPONENT") =>
-            {
+            "PRESSURE" if second("EXP") && two_words("EXPONENT") => {
                 opts.pda_pressure_exponent = opt_f64(&fields, 2, "OPTIONS.Pressure Exponent")?;
             }
-            "EMITTER" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "EXPONENT") =>
-            {
+            "EMIT" => {
                 // Applied to the junctions in build_network; checked here so a
                 // bad value names its line.
-                let Some(value) = fields.get(2) else {
+                let Some(value) = emitter_exponent(&fields) else {
                     return Ok(());
                 };
                 let v = parse_f64(value, "OPTIONS.Emitter Exponent")?;
@@ -910,7 +925,7 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
                     ));
                 }
             }
-            "QUALITY" => {
+            "QUAL" => {
                 // "Quality Chemical mg/L" or "Quality Age" or "Quality Trace <node>"
                 if let Some(&val) = fields.get(1) {
                     match val.to_ascii_uppercase().as_str() {
@@ -922,20 +937,20 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
                         }
                         "TRACE" => {
                             opts.quality_mode = QualityMode::Trace;
-                            opts.trace_node = fields.get(2).map(|s| s.to_string());
+                            opts.trace_node = fields.get(2).map(|s| stored_id(s).into_owned());
                         }
                         _ => {
                             // Named chemical: "Chlorine mg/L" → Chemical mode.
                             opts.quality_mode = QualityMode::Chemical;
-                            opts.chem_name = val.to_string();
+                            opts.chem_name = stored_id(val).into_owned();
                             if let Some(&u) = fields.get(2) {
-                                opts.chem_units = u.to_string();
+                                opts.chem_units = stored_id(u).into_owned();
                             }
                         }
                     }
                 }
             }
-            "TOLERANCE" => {
+            "TOLER" => {
                 opts.quality_tolerance = opt_f64(&fields, 1, "OPTIONS.Tolerance")?;
             }
             "CHECKFREQ" => {
@@ -978,7 +993,7 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
             "RQTOL" => {
                 opts.rq_tol = opt_f64(&fields, 1, "OPTIONS.RQTOL")?;
             }
-            "BACKFLOW" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "ALLOWED") => {
+            "BACK" if second("ALLOW") => {
                 if let Some(&val) = fields.get(2) {
                     match val.to_ascii_uppercase().as_str() {
                         "YES" => opts.emitter_backflow = true,
@@ -1019,60 +1034,53 @@ fn parse_options(lines: &[SecLine<'_>]) -> Result<SimulationOptions, ReadError> 
 // ── Times ─────────────────────────────────────────────────────────────────────
 
 fn apply_times(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<(), ReadError> {
+    const WORDS: &[&str] = &[
+        "DURA", "HYDR", "QUAL", "RULE", "PATT", "REPO", "STAR", "STAT",
+    ];
     for_each_line(lines, "TIMES", |line| {
         let fields = quoted_fields(line);
-        if fields.is_empty() {
+        let Some((first, rest)) = fields.split_first() else {
+            return Ok(());
+        };
+        let second = |word| rest.first().is_some_and(|field| is_word(field, word));
+        let key = keyword(first, WORDS);
+        // A keyword with nothing after it sets nothing, but a duration was
+        // plainly meant.
+        if rest.is_empty() && key != "DURA" {
             return Ok(());
         }
-        let key = fields[0].to_ascii_uppercase();
-        match key.as_str() {
-            "DURATION" => {
-                opts.duration = parse_time_setting(&fields[1..], "TIMES.Duration")?;
+        match key {
+            "DURA" => opts.duration = parse_time_setting(rest, "TIMES.Duration")?,
+            "HYDR" => opts.hyd_step = parse_time_setting(rest, "TIMES.Hydraulic Timestep")?,
+            "QUAL" => opts.qual_step = parse_time_setting(rest, "TIMES.Quality Timestep")?,
+            "RULE" => opts.rule_timestep = parse_time_setting(rest, "TIMES.Rule Timestep")?,
+            "PATT" if second("TIME") => {
+                opts.pattern_step = parse_time_setting(&rest[1..], "TIMES.Pattern Timestep")?;
             }
-            "HYDRAULIC" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
-            {
-                opts.hyd_step = parse_time_setting(&fields[2..], "TIMES.Hydraulic Timestep")?;
+            "PATT" if second("STAR") => {
+                opts.pattern_start = parse_time_setting(&rest[1..], "TIMES.Pattern Start")?;
             }
-            "QUALITY" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
-            {
-                opts.qual_step = parse_time_setting(&fields[2..], "TIMES.Quality Timestep")?;
+            "REPO" if second("TIME") => {
+                opts.report_step = parse_time_setting(&rest[1..], "TIMES.Report Timestep")?;
             }
-            "PATTERN" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
-            {
-                opts.pattern_step = parse_time_setting(&fields[2..], "TIMES.Pattern Timestep")?;
+            "REPO" if second("STAR") => {
+                opts.report_start = parse_time_setting(&rest[1..], "TIMES.Report Start")?;
             }
-            "PATTERN" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "START") =>
-            {
-                opts.pattern_start = parse_time_setting(&fields[2..], "TIMES.Pattern Start")?;
-            }
-            "REPORT" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
-            {
-                opts.report_step = parse_time_setting(&fields[2..], "TIMES.Report Timestep")?;
-            }
-            "REPORT" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "START") =>
-            {
-                opts.report_start = parse_time_setting(&fields[2..], "TIMES.Report Start")?;
-            }
-            "START" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "CLOCKTIME") =>
-            {
-                let t = parse_time_setting(&fields[2..], "TIMES.Start ClockTime")?;
+            "STAR" => {
+                let t = parse_time_setting(rest, "TIMES.Start ClockTime")?;
                 opts.start_clocktime = t.rem_euclid(SECONDS_PER_DAY);
             }
-            "STATISTIC" | "STATISTICS" => {
-                if let Some(mode) = fields.get(1) {
-                    opts.statistic = match mode.to_ascii_uppercase().as_str() {
-                        "NONE" => StatisticType::Series,
+            "STAT" => {
+                if let Some(mode) = rest.last() {
+                    opts.statistic = match keyword(mode, &["AVERAGE", "AVG", "MIN", "MAX", "RANGE"])
+                    {
                         "AVERAGE" | "AVG" => StatisticType::Average,
-                        "MINIMUM" | "MIN" => StatisticType::Minimum,
-                        "MAXIMUM" | "MAX" => StatisticType::Maximum,
+                        "MIN" => StatisticType::Minimum,
+                        "MAX" => StatisticType::Maximum,
                         "RANGE" => StatisticType::Range,
                         _ => StatisticType::Series,
                     };
                 }
-            }
-            "RULE" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "TIMESTEP") =>
-            {
-                opts.rule_timestep = parse_time_setting(&fields[2..], "TIMES.Rule Timestep")?;
             }
             _ => {}
         }
@@ -1084,7 +1092,7 @@ fn apply_times(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<()
 
 fn apply_reactions(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<(), ReadError> {
     for_each_line(lines, "REACTIONS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Ok(());
         }
@@ -1146,14 +1154,14 @@ fn apply_per_element_reactions(
     link_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "REACTIONS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 3 {
             return Ok(());
         }
         let key = fields[0].to_ascii_uppercase();
         match key.as_str() {
             "BULK" => {
-                if let Some(&idx) = link_map.get(fields[1]) {
+                if let Some(idx) = lookup(link_map, fields[1]) {
                     let val = parse_f64(fields[2], "REACTIONS.Bulk")?;
                     if let LinkKind::Pipe(ref mut p) = links[idx].kind {
                         p.bulk_coeff = Some(val);
@@ -1161,7 +1169,7 @@ fn apply_per_element_reactions(
                 }
             }
             "WALL" => {
-                if let Some(&idx) = link_map.get(fields[1]) {
+                if let Some(idx) = lookup(link_map, fields[1]) {
                     let val = parse_f64(fields[2], "REACTIONS.Wall")?;
                     if let LinkKind::Pipe(ref mut p) = links[idx].kind {
                         p.wall_coeff = Some(val);
@@ -1169,7 +1177,7 @@ fn apply_per_element_reactions(
                 }
             }
             "TANK" => {
-                if let Some(&idx) = node_map.get(fields[1]) {
+                if let Some(idx) = lookup(node_map, fields[1]) {
                     let val = parse_f64(fields[2], "REACTIONS.Tank")?;
                     if let NodeKind::Tank(ref mut t) = nodes[idx].kind {
                         t.bulk_coeff = val;
@@ -1186,7 +1194,7 @@ fn apply_per_element_reactions(
 
 fn apply_energy(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<(), ReadError> {
     for_each_line(lines, "ENERGY", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Ok(());
         }
@@ -1207,7 +1215,7 @@ fn apply_energy(opts: &mut SimulationOptions, lines: &[SecLine<'_>]) -> Result<(
             }
             "GLOBAL" if matches!(fields.get(1).map(|s| s.to_ascii_uppercase()), Some(ref s) if s == "PATTERN") =>
             {
-                opts.energy_price_pattern = fields.get(2).map(|s| s.to_string());
+                opts.energy_price_pattern = fields.get(2).map(|s| stored_id(s).into_owned());
             }
             "PUMP" => {
                 // Per-pump energy settings — pump ID, field, value.
@@ -1235,7 +1243,7 @@ fn apply_pump_energy(
         .collect();
 
     for_each_line(lines, "ENERGY", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 4 {
             return Ok(());
         }
@@ -1244,8 +1252,8 @@ fn apply_pump_energy(
             return Ok(());
         }
         let pump_id = fields[1];
-        let idx = match link_id_to_idx.get(pump_id) {
-            Some(&i) => i,
+        let idx = match lookup(link_id_to_idx, pump_id) {
+            Some(i) => i,
             None => return Ok(()), // unknown pump ID — skip silently (EPANET does)
         };
         let field_name = fields[2].to_ascii_uppercase();
@@ -1254,9 +1262,9 @@ fn apply_pump_energy(
         if let LinkKind::Pump(ref mut pump) = links[idx].kind {
             match field_name.as_str() {
                 s if s.starts_with("EFFIC") => {
-                    pump.efficiency_curve = Some(value.to_string());
+                    pump.efficiency_curve = Some(stored_id(value).into_owned());
                     // Tag this curve as PumpEfficiency if it exists.
-                    if let Some(&ci) = curve_index.get(value) {
+                    if let Some(ci) = lookup(&curve_index, value) {
                         curves[ci].kind = CurveKind::PumpEfficiency;
                     }
                 }
@@ -1264,7 +1272,7 @@ fn apply_pump_energy(
                     pump.energy_price = Some(parse_f64(value, "ENERGY.Pump Price")?);
                 }
                 "PATTERN" => {
-                    pump.price_pattern = Some(value.to_string());
+                    pump.price_pattern = Some(stored_id(value).into_owned());
                 }
                 _ => {}
             }
@@ -1282,14 +1290,14 @@ fn parse_junctions(
     id_map: &mut HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "JUNCTIONS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "JUNCTIONS".into(),
                 reason: format!("need at least 2 fields (ID Elev), got {}", fields.len()),
             });
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if id_map.contains_key(&id) {
             return Err(ReadError::DuplicateId { object: "node", id });
         }
@@ -1300,7 +1308,7 @@ fn parse_junctions(
             0.0
         };
         let pattern = if fields.len() > 3 && !fields[3].is_empty() {
-            Some(fields[3].to_string())
+            Some(stored_id(fields[3]).into_owned())
         } else {
             None
         };
@@ -1344,20 +1352,20 @@ fn parse_reservoirs(
     id_map: &mut HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "RESERVOIRS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "RESERVOIRS".into(),
                 reason: format!("need at least 2 fields (ID Head), got {}", fields.len()),
             });
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if id_map.contains_key(&id) {
             return Err(ReadError::DuplicateId { object: "node", id });
         }
         let head = parse_f64(fields[1], "RESERVOIRS.Head")?;
         let pattern = if fields.len() > 2 && !fields[2].is_empty() {
-            Some(fields[2].to_string())
+            Some(stored_id(fields[2]).into_owned())
         } else {
             None
         };
@@ -1389,14 +1397,14 @@ fn parse_tanks(
     id_map: &mut HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "TANKS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "TANKS".into(),
                 reason: format!("need at least 2 fields (ID Elev), got {}", fields.len()),
             });
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if id_map.contains_key(&id) {
             return Err(ReadError::DuplicateId { object: "node", id });
         }
@@ -1435,7 +1443,7 @@ fn parse_tanks(
             0.0
         };
         let vol_curve = if fields.len() > 7 && !fields[7].is_empty() && fields[7] != "*" {
-            Some(fields[7].to_string())
+            Some(stored_id(fields[7]).into_owned())
         } else {
             None
         };
@@ -1488,7 +1496,7 @@ fn apply_demands(
     let mut first_replaced: HashSet<usize> = HashSet::new();
 
     for_each_line(lines, "DEMANDS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "DEMANDS".into(),
@@ -1501,7 +1509,7 @@ fn apply_demands(
         let idx = resolve_node(id_map, fields[0])?;
         let demand = parse_f64(fields[1], "DEMANDS.Demand")?;
         let pattern = if fields.len() > 2 && !fields[2].is_empty() {
-            Some(fields[2].to_string())
+            Some(stored_id(fields[2]).into_owned())
         } else {
             None
         };
@@ -1541,7 +1549,7 @@ fn apply_emitters(
     id_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "EMITTERS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "EMITTERS".into(),
@@ -1577,7 +1585,7 @@ fn apply_quality(
         .collect();
 
     for_each_line(lines, "QUALITY", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "QUALITY".into(),
@@ -1614,7 +1622,8 @@ fn apply_quality(
             } else {
                 // Lexicographic range: assign to all nodes whose ID is in [tok0, tok1].
                 for node in nodes.iter_mut() {
-                    if node.base.id.as_str() >= fields[0] && node.base.id.as_str() <= fields[1] {
+                    let id = node.base.id.trim_matches('"');
+                    if (fields[0]..=fields[1]).contains(&id) {
                         node.base.initial_quality = qual;
                     }
                 }
@@ -1633,7 +1642,7 @@ fn apply_mixing(
     id_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "MIXING", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "MIXING".into(),
@@ -1676,7 +1685,7 @@ fn apply_sources(
     id_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "SOURCES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 2 {
             return Err(ReadError::InvalidField {
                 field: "SOURCES".into(),
@@ -1714,7 +1723,7 @@ fn apply_sources(
         let base_value = parse_f64(fields[quality_idx], "SOURCES.Quality")?;
         let pattern_idx = quality_idx + 1;
         let pattern = if fields.len() > pattern_idx && !fields[pattern_idx].is_empty() {
-            Some(fields[pattern_idx].to_string())
+            Some(stored_id(fields[pattern_idx]).into_owned())
         } else {
             None
         };
@@ -1739,7 +1748,7 @@ fn parse_pipes(
     node_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "PIPES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 6 {
             return Err(ReadError::InvalidField {
                 field: "PIPES".into(),
@@ -1749,7 +1758,7 @@ fn parse_pipes(
                 ),
             });
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if link_map.contains_key(&id) {
             return Err(ReadError::DuplicateId { object: "link", id });
         }
@@ -1830,7 +1839,7 @@ fn parse_pumps(
     mode: ReadMode,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "PUMPS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         let unfinished = mode == ReadMode::Tolerant && fields.len() == 3;
         if fields.len() < 4 && !unfinished {
             return Err(ReadError::InvalidField {
@@ -1841,7 +1850,7 @@ fn parse_pumps(
                 ),
             });
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if link_map.contains_key(&id) {
             return Err(ReadError::DuplicateId { object: "link", id });
         }
@@ -1860,9 +1869,9 @@ fn parse_pumps(
             if is_word(kw, "POWER") {
                 power = Some(parse_f64(value, "PUMPS.POWER")?);
             } else if is_word(kw, "HEAD") {
-                head_curve = Some(value.to_string());
+                head_curve = Some(stored_id(value).into_owned());
             } else if is_word(kw, "PATT") {
-                speed_pattern = Some(value.to_string());
+                speed_pattern = Some(stored_id(value).into_owned());
             } else if is_word(kw, "SPEE") {
                 init_setting = parse_f64(value, "PUMPS.SPEED")?;
             } else {
@@ -1917,7 +1926,7 @@ fn parse_valves(
     node_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "VALVES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 6 {
             return Err(ReadError::InvalidField {
                 field: "VALVES".into(),
@@ -1927,7 +1936,7 @@ fn parse_valves(
                 ),
             });
         }
-        let id = fields[0].to_string();
+        let id = stored_id(fields[0]).into_owned();
         if link_map.contains_key(&id) {
             return Err(ReadError::DuplicateId { object: "link", id });
         }
@@ -1938,7 +1947,7 @@ fn parse_valves(
 
         // GPV: setting field is a curve ID reference (string), not a number.
         let (mut curve, setting) = if valve_type == ValveType::Gpv {
-            (Some(fields[5].to_string()), 0.0)
+            (Some(stored_id(fields[5]).into_owned()), 0.0)
         } else {
             (None, parse_f64(fields[5], "VALVES.Setting")?)
         };
@@ -1949,7 +1958,7 @@ fn parse_valves(
         };
         // PCV: optional 8th field is a loss-ratio curve ID.
         if valve_type == ValveType::Pcv && fields.len() > 7 {
-            curve = Some(fields[7].to_string());
+            curve = Some(stored_id(fields[7]).into_owned());
         }
 
         // EPANET convention: valve InitStatus is always ACTIVE; the raw
@@ -2121,7 +2130,7 @@ fn apply_leakage(
     link_map: &HashMap<String, usize>,
 ) -> Result<(), ReadError> {
     for_each_line(lines, "LEAKAGE", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 3 {
             return Err(ReadError::InvalidField {
                 field: "LEAKAGE".into(),
@@ -2322,8 +2331,8 @@ fn parse_rules(
         } else if is_word(word, "AND") {
             match phase {
                 P::Premises => rule.premises.push(premise(Some(LogicOp::And))?),
-                P::Then => rule.then_actions.extend(action()?),
-                P::Else => rule.else_actions.extend(action()?),
+                P::Then => rule.then_actions.push(action()?),
+                P::Else => rule.else_actions.push(action()?),
                 _ => return misplaced("it must follow a premise or an action"),
             }
         } else if is_word(word, "OR") {
@@ -2337,13 +2346,13 @@ fn parse_rules(
                 return misplaced("it must follow a premise");
             }
             phase = P::Then;
-            rule.then_actions.extend(action()?);
+            rule.then_actions.push(action()?);
         } else if is_word(word, "ELSE") {
             if !matches!(phase, P::Premises | P::Then | P::Else) {
                 return misplaced("it must follow a THEN action");
             }
             phase = P::Else;
-            rule.else_actions.extend(action()?);
+            rule.else_actions.push(action()?);
         } else if is_word(word, "PRIO") {
             if !matches!(phase, P::Premises | P::Then | P::Else) {
                 return misplaced("it must follow an action");
@@ -2478,11 +2487,12 @@ fn parse_rule_premise(
 
 /// Read an action from the fields after its clause word:
 /// `LINK <id> STATUS|SETTING = <value>`. Only the ID and the value are read
-/// (spec §4.3). `None` is an `ACTIVE` action, which has no effect.
+/// (spec §4.3). `ACTIVE` is kept: it changes nothing, but it can win the link
+/// from a lower-priority rule (§2.8.2).
 fn parse_rule_action(
     fields: &[&str],
     link_map: &HashMap<String, usize>,
-) -> Result<Option<RuleAction>, ReadError> {
+) -> Result<RuleAction, ReadError> {
     const CTX: &str = "RULES action";
     let &[_, id, _, _, value] = fields else {
         return Err(invalid(
@@ -2495,7 +2505,10 @@ fn parse_rule_action(
     };
     let link = resolve_link(link_map, id)? + 1;
     if is_word(value, "ACTIVE") {
-        return Ok(None);
+        return Ok(RuleAction {
+            link,
+            value: ActionValue::Status(LinkStatus::Active),
+        });
     }
     let value = match parse_link_value(value, CTX)? {
         LinkValue::Status(status) => ActionValue::Status(status),
@@ -2504,7 +2517,7 @@ fn parse_rule_action(
             ActionValue::Setting(v)
         }
     };
-    Ok(Some(RuleAction { link, value }))
+    Ok(RuleAction { link, value })
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -2612,12 +2625,51 @@ fn opt_f64(fields: &[&str], idx: usize, ctx: &str) -> Result<f64, ReadError> {
         .and_then(|s| parse_f64(s, ctx))
 }
 
-/// Look an ID up. The object sections keep the quotes of a quoted ID while
-/// [`quoted_fields`] drops them, so a miss is retried with them.
+/// The form an ID or other text is stored in (spec §4.3): bare, or with its
+/// quotes when it could not be written back without them.
+fn stored_id(field: &str) -> Cow<'_, str> {
+    if field.is_empty() || field.contains(char::is_whitespace) || field.starts_with('[') {
+        Cow::Owned(format!("\"{field}\""))
+    } else {
+        Cow::Borrowed(field)
+    }
+}
+
+/// Look up an ID as [`quoted_fields`] gives it.
 fn lookup(map: &HashMap<String, usize>, id: &str) -> Option<usize> {
-    map.get(id)
-        .or_else(|| map.get(&format!("\"{id}\"")))
+    map.get(stored_id(id).as_ref()).copied()
+}
+
+/// The keyword of `words` that `field` begins with, or `""`.
+fn keyword(field: &str, words: &[&'static str]) -> &'static str {
+    words
+        .iter()
         .copied()
+        .find(|word| is_word(field, word))
+        .unwrap_or("")
+}
+
+/// The whole number `field` begins with, or 0 (spec §4.3): how EPANET reads
+/// the count after `UNBALANCED CONTINUE`.
+fn leading_count(field: &str) -> i32 {
+    let (sign, digits) = match field.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, field.strip_prefix('+').unwrap_or(field)),
+    };
+    digits
+        .chars()
+        .map_while(|c| c.to_digit(10))
+        .fold(0_i32, |n, d| {
+            n.saturating_mul(10).saturating_add(sign * d as i32)
+        })
+}
+
+/// The value of an `EMITTER EXPONENT` option line, if it is one.
+fn emitter_exponent<'a>(fields: &[&'a str]) -> Option<&'a str> {
+    let &[key, _, value, ..] = fields else {
+        return None;
+    };
+    is_word(key, "EMIT").then_some(value)
 }
 
 fn resolve_node(map: &HashMap<String, usize>, id: &str) -> Result<usize, ReadError> {
@@ -2811,19 +2863,19 @@ fn parse_coordinates(
 ) -> Result<HashMap<String, (f64, f64)>, ReadError> {
     let mut coords = HashMap::new();
     for_each_line(lines, "COORDINATES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 3 {
             return Ok(());
         }
         let id = fields[0];
         // Only store coordinates for known nodes (silently skip unknown IDs,
         // matching EPANET behaviour).
-        if !node_id_to_idx.contains_key(id) {
+        if lookup(node_id_to_idx, id).is_none() {
             return Ok(());
         }
         let x = parse_f64(fields[1], "COORDINATES X")?;
         let y = parse_f64(fields[2], "COORDINATES Y")?;
-        coords.insert(id.to_string(), (x, y));
+        coords.insert(stored_id(id).into_owned(), (x, y));
         Ok(())
     })?;
     Ok(coords)
@@ -2839,17 +2891,20 @@ fn parse_vertices(
 ) -> Result<HashMap<String, Vec<(f64, f64)>>, ReadError> {
     let mut verts: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
     for_each_line(lines, "VERTICES", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 3 {
             return Ok(());
         }
         let id = fields[0];
-        if !link_id_to_idx.contains_key(id) {
+        if lookup(link_id_to_idx, id).is_none() {
             return Ok(());
         }
         let x = parse_f64(fields[1], "VERTICES X")?;
         let y = parse_f64(fields[2], "VERTICES Y")?;
-        verts.entry(id.to_string()).or_default().push((x, y));
+        verts
+            .entry(stored_id(id).into_owned())
+            .or_default()
+            .push((x, y));
         Ok(())
     })?;
     Ok(verts)
@@ -2866,7 +2921,7 @@ fn parse_tags(
     let mut node_tags = HashMap::new();
     let mut link_tags = HashMap::new();
     for_each_line(lines, "TAGS", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields = quoted_fields(line);
         if fields.len() < 3 {
             return Ok(());
         }
@@ -2874,12 +2929,12 @@ fn parse_tags(
         let id = fields[1];
         let tag = fields[2];
         match kind.as_str() {
-            "NODE" if node_id_to_idx.contains_key(id) => {
-                node_tags.insert(id.to_string(), tag.to_string());
+            "NODE" if lookup(node_id_to_idx, id).is_some() => {
+                node_tags.insert(stored_id(id).into_owned(), stored_id(tag).into_owned());
             }
             "NODE" => {}
-            "LINK" if link_id_to_idx.contains_key(id) => {
-                link_tags.insert(id.to_string(), tag.to_string());
+            "LINK" if lookup(link_id_to_idx, id).is_some() => {
+                link_tags.insert(stored_id(id).into_owned(), stored_id(tag).into_owned());
             }
             "LINK" => {}
             _ => {} // silently skip unknown prefixes
@@ -2918,125 +2973,106 @@ const REPORT_FIELD_NAMES: &[&str] = &[
 fn parse_report(lines: &[SecLine<'_>]) -> Result<ReportOptions, ReadError> {
     let mut report = ReportOptions::default();
     for_each_line(lines, "REPORT", |line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() {
+        let fields = quoted_fields(line);
+        let Some((first, rest)) = fields.split_first() else {
             return Ok(());
+        };
+        match (
+            keyword(first, &["PAGE", "STATUS", "SUMM", "MESS", "ENER"]),
+            rest.last(),
+        ) {
+            ("", _) => {}
+            (_, None) => return Ok(()),
+            (key, Some(value)) => {
+                match key {
+                    "PAGE" => {
+                        let n = parse_f64(value, "REPORT.Pagesize")?;
+                        require_non_negative(n, "REPORT.Pagesize")?;
+                        report.page_size = n as u32;
+                    }
+                    "STATUS" => {
+                        report.status = match keyword(value, &["FULL", "YES", "NO"]) {
+                            "FULL" => ReportStatus::Full,
+                            "YES" => ReportStatus::Yes,
+                            "NO" => ReportStatus::No,
+                            _ => report.status,
+                        };
+                    }
+                    "SUMM" => report.summary = yes_or_no(value).unwrap_or(report.summary),
+                    "MESS" => report.messages = yes_or_no(value).unwrap_or(report.messages),
+                    _ => report.energy = yes_or_no(value).unwrap_or(report.energy),
+                }
+                return Ok(());
+            }
         }
-        let key = fields[0].to_ascii_uppercase();
+
+        let key = first.to_ascii_uppercase();
         match key.as_str() {
-            "PAGE" | "PAGESIZE" => {
-                if let Some(val) = fields.get(1) {
-                    let n = parse_f64(val, "REPORT.Pagesize")?;
-                    require_non_negative(n, "REPORT.Pagesize")?;
-                    report.page_size = n as u32;
-                }
+            "NODE" | "NODES" => select_reported(&mut report.nodes, rest),
+            "LINK" | "LINKS" => select_reported(&mut report.links, rest),
+            "FILE" if !rest.is_empty() => {
+                let words: Vec<_> = rest.iter().map(|word| stored_id(word)).collect();
+                report.file = Some(words.join(" "));
             }
-            "STATUS" => {
-                if let Some(val) = fields.get(1) {
-                    report.status = match val.to_ascii_uppercase().as_str() {
-                        "FULL" => ReportStatus::Full,
-                        "YES" => ReportStatus::Yes,
-                        _ => ReportStatus::No,
-                    };
-                }
-            }
-            "SUMMARY" => {
-                if let Some(val) = fields.get(1) {
-                    report.summary = !val.eq_ignore_ascii_case("NO");
-                }
-            }
-            "MESSAGES" => {
-                if let Some(val) = fields.get(1) {
-                    report.messages = !val.eq_ignore_ascii_case("NO");
-                }
-            }
-            "ENERGY" => {
-                if let Some(val) = fields.get(1) {
-                    report.energy = val.eq_ignore_ascii_case("YES");
-                }
-            }
-            "NODES" => {
-                if let Some(val) = fields.get(1) {
-                    let upper = val.to_ascii_uppercase();
-                    match upper.as_str() {
-                        "NONE" => report.nodes = ReportSelection::None,
-                        "ALL" => report.nodes = ReportSelection::All,
-                        _ => {
-                            // Collect all IDs from this line.
-                            let ids: Vec<String> =
-                                fields[1..].iter().map(|s| s.to_string()).collect();
-                            match &mut report.nodes {
-                                ReportSelection::Some(v) => v.extend(ids),
-                                _ => report.nodes = ReportSelection::Some(ids),
-                            }
+            name if REPORT_FIELD_NAMES.contains(&name) => {
+                let entry = report.fields.entry(key).or_insert(ReportFieldOption {
+                    enabled: true,
+                    precision: None,
+                    above: None,
+                    below: None,
+                });
+                let Some(option) = rest.first() else {
+                    entry.enabled = true;
+                    return Ok(());
+                };
+                let number = |ctx| rest.get(1).map(|field| parse_f64(field, ctx)).transpose();
+                match keyword(option, &["YES", "NO", "PREC", "BELOW", "ABOVE"]) {
+                    "YES" => entry.enabled = true,
+                    "NO" => entry.enabled = false,
+                    "PREC" => {
+                        if let Some(n) = number("REPORT.Precision")? {
+                            entry.precision = Some(n.round().max(0.0) as u32);
                         }
                     }
+                    "BELOW" => entry.below = number("REPORT.Below")?.or(entry.below),
+                    "ABOVE" => entry.above = number("REPORT.Above")?.or(entry.above),
+                    _ => {}
                 }
             }
-            "LINKS" => {
-                if let Some(val) = fields.get(1) {
-                    let upper = val.to_ascii_uppercase();
-                    match upper.as_str() {
-                        "NONE" => report.links = ReportSelection::None,
-                        "ALL" => report.links = ReportSelection::All,
-                        _ => {
-                            let ids: Vec<String> =
-                                fields[1..].iter().map(|s| s.to_string()).collect();
-                            match &mut report.links {
-                                ReportSelection::Some(v) => v.extend(ids),
-                                _ => report.links = ReportSelection::Some(ids),
-                            }
-                        }
-                    }
-                }
-            }
-            "FILE" => {
-                if fields.len() > 1 {
-                    report.file = Some(fields[1..].join(" "));
-                }
-            }
-            _ => {
-                // Check if this is a field-level option (e.g. "FLOW YES", "PRESSURE PRECISION 4").
-                if REPORT_FIELD_NAMES.contains(&key.as_str()) {
-                    let entry = report
-                        .fields
-                        .entry(key.clone())
-                        .or_insert(ReportFieldOption {
-                            enabled: true,
-                            precision: None,
-                            above: None,
-                            below: None,
-                        });
-                    if let Some(val) = fields.get(1) {
-                        let upper = val.to_ascii_uppercase();
-                        match upper.as_str() {
-                            "YES" => entry.enabled = true,
-                            "NO" => entry.enabled = false,
-                            "PRECISION" => {
-                                if let Some(val) = fields.get(2) {
-                                    let n = parse_f64(val, "REPORT.Precision")?;
-                                    entry.precision = Some(n.round().max(0.0) as u32);
-                                }
-                            }
-                            "BELOW" => {
-                                if let Some(val) = fields.get(2) {
-                                    entry.below = Some(parse_f64(val, "REPORT.Below")?);
-                                }
-                            }
-                            "ABOVE" => {
-                                if let Some(val) = fields.get(2) {
-                                    entry.above = Some(parse_f64(val, "REPORT.Above")?);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            _ => {}
         }
         Ok(())
     })?;
     Ok(report)
+}
+
+/// `YES` or `NO` by how the word begins; `None` when it is neither, which
+/// leaves a setting as it was (spec §4.3).
+fn yes_or_no(field: &str) -> Option<bool> {
+    match keyword(field, &["YES", "NO"]) {
+        "YES" => Some(true),
+        "NO" => Some(false),
+        _ => None,
+    }
+}
+
+/// A `NODES` or `LINKS` line of `[REPORT]`: `NONE` or `ALL` when its last
+/// field says so, otherwise IDs added to those already listed.
+fn select_reported(selection: &mut ReportSelection, fields: &[&str]) {
+    let Some(last) = fields.last() else {
+        return;
+    };
+    if last.eq_ignore_ascii_case("NONE") {
+        *selection = ReportSelection::None;
+    } else if last.eq_ignore_ascii_case("ALL") {
+        *selection = ReportSelection::All;
+    } else {
+        let ids = fields.iter().map(|id| stored_id(id).into_owned());
+        match selection {
+            ReportSelection::Some(listed) => listed.extend(ids),
+            _ => *selection = ReportSelection::Some(ids.collect()),
+        }
+    }
 }
 
 #[cfg(test)]

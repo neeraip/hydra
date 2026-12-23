@@ -124,6 +124,7 @@ Actions on different links never conflict, and all of them stand.
 
 **Winners that change nothing are dropped after conflicts are resolved, never before.** A high-priority action that agrees with the link's current state therefore still holds the link against a lower-priority one. A winning action changes nothing when:
 
+- it assigns the status `ACTIVE`, which never changes a link but does hold it against the actions it won over; or
 - it assigns a status equal to the link's current status; or
 - it assigns a setting equal to the link's current setting and, for a pipe, whose setting only means closed (zero) or open (non-zero), that status is also the current one.
 
