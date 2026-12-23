@@ -61,6 +61,10 @@ fn extract(
 /// too slow.
 const SECONDS_PER_DAY: f64 = 86_400.0;
 
+/// Millimetres per hour in one metre per second: the schema's unit for a
+/// seepage rate against the model's.
+const MM_PER_HOUR: f64 = 3.6e6;
+
 /// What the file calls a pattern's period.
 fn pattern_keyword(kind: hydra::uds::model::PatternKind) -> &'static str {
     use hydra::uds::model::PatternKind as K;
@@ -1044,12 +1048,12 @@ fn collection_rows(
                 m.insert("porosity", Number(a.porosity));
                 m.insert("wiltingPoint", Number(a.wilting_point));
                 m.insert("fieldCapacity", Number(a.field_capacity));
-                m.insert("conductivity", Number(a.conductivity));
+                m.insert("conductivity", Number(a.conductivity * MM_PER_HOUR));
                 m.insert("conductivitySlope", Number(a.conductivity_slope));
                 m.insert("tensionSlope", Number(a.tension_slope));
                 m.insert("upperEvapFrac", Number(a.upper_evap_frac));
                 m.insert("lowerEvapDepth", Number(a.lower_evap_depth));
-                m.insert("lowerLossCoeff", Number(a.lower_loss_coeff));
+                m.insert("lowerLossCoeff", Number(a.lower_loss_coeff * MM_PER_HOUR));
                 m.insert("bottomElev", Number(a.bottom_elev));
                 m.insert("waterTableElev", Number(a.water_table_elev));
                 m.insert("upperMoisture", Number(a.upper_moisture));
@@ -2655,12 +2659,13 @@ fn set_record_attribute(
             "porosity" => a.porosity = value,
             "wiltingPoint" => a.wilting_point = value,
             "fieldCapacity" => a.field_capacity = value,
-            "conductivity" => a.conductivity = value,
+            // Per hour on the screen, per second in the model.
+            "conductivity" => a.conductivity = value / MM_PER_HOUR,
             "conductivitySlope" => a.conductivity_slope = value,
             "tensionSlope" => a.tension_slope = value,
             "upperEvapFrac" => a.upper_evap_frac = value,
             "lowerEvapDepth" => a.lower_evap_depth = value,
-            "lowerLossCoeff" => a.lower_loss_coeff = value,
+            "lowerLossCoeff" => a.lower_loss_coeff = value / MM_PER_HOUR,
             "bottomElev" => a.bottom_elev = value,
             "waterTableElev" => a.water_table_elev = value,
             "upperMoisture" => a.upper_moisture = value,
@@ -2815,6 +2820,32 @@ mod write_tests {
             "0.5 per day stored as {}",
             net.constituents[0].decay
         );
+    }
+
+    /// An aquifer's two rates cross the same kind of boundary.
+    ///
+    /// The model holds them in metres per second and the schema declares
+    /// them in millimetres per hour. They were served raw, so 5 mm/hr
+    /// showed as nothing, and typing 5 stored 5 m/s.
+    #[test]
+    fn an_aquifers_rates_read_and_write_in_mm_per_hour() {
+        let model = "[OPTIONS]\nFLOW_UNITS CMS\n\
+                     [JUNCTIONS]\nJ1 10 3 0 0 0\n\
+                     [AQUIFERS]\nAQ1 0.5 0.15 0.30 5.0 10 15 0.35 3.0 0.05 0 0 0.30\n";
+        let (mut net, _) = hydra::swmm::objects::parse_network(model);
+        for (key, in_file) in [("conductivity", 5.0), ("lowerLossCoeff", 0.05)] {
+            let shown = table_value(&net, "aquifer", key);
+            assert!(
+                (shown - in_file).abs() < 1e-9,
+                "{key} of {in_file} mm/hr reads as {shown}"
+            );
+            // 36 mm/hr is a hundred-thousandth of a metre per second.
+            set_attribute(&mut net, "AQ1", key, &serde_json::json!(36.0))
+                .expect("the rate takes a value");
+        }
+        let aquifer = &net.aquifers[0];
+        assert!((aquifer.conductivity - 1.0e-5).abs() < 1e-15);
+        assert!((aquifer.lower_loss_coeff - 1.0e-5).abs() < 1e-15);
     }
 
     /// A pattern's period decides how many multipliers it has, so

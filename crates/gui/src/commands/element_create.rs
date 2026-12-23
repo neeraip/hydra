@@ -701,6 +701,45 @@ mod tests {
         }
     }
 
+    /// An aquifer added without typing anything is one that can be run.
+    ///
+    /// Every parameter used to open at zero, which describes ground with
+    /// no pores. The answers here are only what the catalog declares,
+    /// because that is all the dialog sends for a field nobody touched.
+    #[test]
+    fn an_aquifer_added_as_offered_holds_the_declared_values() {
+        let mut net = uds_model();
+        let mut element = new("aquifer", "AQ1");
+        for attr in hydra::uds::descriptors::attribute_schema("aquifer") {
+            if let hydra::common::OptionKind::Number {
+                default: Some(v), ..
+            } = attr.kind
+            {
+                element.fields.insert(attr.key, serde_json::json!(v));
+            }
+        }
+        let class = creatable_class("uds", "aquifer").expect("creatable");
+        let consumed =
+            build_uds(&mut net, &element, "AQ1", &Placement::Nowhere, class).expect("builds");
+        apply_fields(&element, consumed, |key, value| {
+            super::super::uds_attrs::set_attribute(&mut net, "AQ1", key, value)
+        })
+        .expect("takes its values");
+
+        let a = &net.aquifers[0];
+        assert_eq!(
+            (a.porosity, a.field_capacity, a.wilting_point),
+            (0.5, 0.30, 0.15)
+        );
+        assert_eq!(a.upper_moisture, 0.30);
+        // 5 in/hr, 15 ft, 14 ft and 0.002 in/hr: held in SI whatever the reader sees.
+        assert!((a.conductivity - 5.0 * 0.0254 / 3600.0).abs() < 1e-12);
+        assert!((a.tension_slope - 15.0 * 0.3048).abs() < 1e-9);
+        assert!((a.lower_evap_depth - 14.0 * 0.3048).abs() < 1e-9);
+        assert!((a.lower_loss_coeff - 0.002 * 0.0254 / 3600.0).abs() < 1e-15);
+        assert_eq!((a.conductivity_slope, a.upper_evap_frac), (10.0, 0.35));
+    }
+
     /// A divider's diverted link is a declared reference, so the form
     /// asks for it and the create applies it — the kind needs no special
     /// arm for that, because a reference supplied at creation is written

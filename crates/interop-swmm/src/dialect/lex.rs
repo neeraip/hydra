@@ -23,6 +23,12 @@ pub enum LexError {
     },
 }
 
+/// A file's text without the byte-order mark an editor may have opened it
+/// with (§14.2): exactly one, and only at the very start.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// The portion of a raw line the parser sees: everything before the first
 /// `;`. A line whose first token begins with `;` is thereby empty — skipped
 /// whole — and a comment may follow data on the same line.

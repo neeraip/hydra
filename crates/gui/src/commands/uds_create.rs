@@ -816,12 +816,10 @@ pub(crate) fn create_uds_container(net: &mut Network, kind: &str, id: &str) -> R
         "aquifer" => {
             net.aquifers.push(hydra::uds::model::Aquifer {
                 id: id.to_string(),
-                // Every one of these is asked for by the form and
-                // arrives as an ordinary attribute write. They open at
-                // zero because the engine declares no default for any of
-                // them, and a groundwater parameter has no conventional
-                // value the way a roughness does — which is why the form
-                // asks rather than this inventing.
+                // Every one of these is asked for by the form, which
+                // opens at the values the engine's catalog declares, and
+                // arrives as an ordinary attribute write. Zero here is
+                // the value before that write, not one an aquifer keeps.
                 porosity: 0.0,
                 wilting_point: 0.0,
                 field_capacity: 0.0,

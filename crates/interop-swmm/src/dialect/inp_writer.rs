@@ -30,6 +30,12 @@ const FT: f64 = 0.3048;
 /// `v / conductivity` rounds differently each cycle, so the second
 /// export of a model differs from the first — which is exactly how
 /// idempotence caught it.
+///
+/// Dividing once by the factor import multiplied by always lands on a
+/// number that re-reads as the value held. Undoing two such factors, or
+/// one import wrote as another number, does not always, so those
+/// conversions state the importer's own arithmetic and [`exact`] settles
+/// on the neighbour that does.
 pub(crate) struct Units {
     /// True when the file's unit system is US customary.
     us: bool,
@@ -78,7 +84,7 @@ impl Units {
     /// m² → the file's length unit squared. Import multiplies by the
     /// length factor twice, so the inverse divides by it twice.
     fn area(&self, v: f64) -> f64 {
-        v / self.len / self.len
+        exact(v / self.len / self.len, v, |x| x * self.len * self.len)
     }
     /// m³ → the file's length unit cubed, as a Pump1 curve is indexed.
     fn vol(&self, v: f64) -> f64 {
@@ -120,7 +126,8 @@ impl Units {
     /// order import applied it: import scaled then divided by the head
     /// power, so this multiplies by the power then unscales.
     fn gw_coeff(&self, v: f64, head_power: f64) -> f64 {
-        v * self.len.powf(head_power) / self.gw_flow()
+        let (power, scale) = (self.len.powf(head_power), self.gw_flow());
+        exact(v * power / scale, v, |x| x * scale / power)
     }
     /// m/s per °C → the file's melt coefficient (depth per hour per
     /// degree on the file's own temperature scale).
@@ -136,9 +143,23 @@ impl Units {
             v
         }
     }
+    /// The file's temperature *difference* in °C: the scale's factor
+    /// without its zero, because an adjustment is added to a reading
+    /// rather than being one.
+    fn temperature_step(&self) -> f64 {
+        if self.us {
+            5.0 / 9.0
+        } else {
+            1.0
+        }
+    }
+    /// The file's evaporation rate (depth per day) in m/s.
+    fn evap_factor(&self) -> f64 {
+        (if self.us { 0.0254 } else { 0.001 }) / 86_400.0
+    }
     /// m/s → the file's evaporation rate (depth per day).
     fn evap(&self, v: f64) -> f64 {
-        v / ((if self.us { 0.0254 } else { 0.001 }) / 86_400.0)
+        v / self.evap_factor()
     }
     /// m/s → the file's wind speed.
     fn wind(&self, v: f64) -> f64 {
@@ -161,6 +182,47 @@ impl Units {
     fn weir(&self, v: f64) -> f64 {
         v / self.weir_coeff
     }
+}
+
+/// `computed`, or the nearest number to it that import turns back into
+/// exactly `target` (§14.13.3).
+///
+/// Undoing a conversion of several steps rounds at each one, so it can
+/// land a unit in the last place off, and the model that comes back then
+/// differs from the one that was saved. A value that was
+/// read from a file has such a number within a step or two. One that was
+/// computed may have none, and is written as closely as it can be.
+fn exact(computed: f64, target: f64, forward: impl Fn(f64) -> f64) -> f64 {
+    if forward(computed) == target {
+        return computed;
+    }
+    let (mut below, mut above) = (computed, computed);
+    for _ in 0..4 {
+        below = below.next_down();
+        above = above.next_up();
+        for candidate in [below, above] {
+            if forward(candidate) == target {
+                return candidate;
+            }
+        }
+    }
+    computed
+}
+
+/// A fraction as the percentage the file states.
+fn pct(fraction: f64) -> f64 {
+    fraction * 100.0
+}
+
+/// m → the millimetres a surface initial loss is stated in, whatever the
+/// model's own units (§14.15).
+fn loss_depth(v: f64) -> f64 {
+    v / 1e-3
+}
+
+/// m/s → the millimetres per hour a surface continuing loss is stated in.
+fn loss_rate(v: f64) -> f64 {
+    v / (1e-3 / 3600.0)
 }
 
 // ── Formatting primitives ───────────────────────────────────────────────
@@ -497,8 +559,33 @@ fn write_options(network: &Network, u: &Units, out: &mut String) {
         }
         .to_string(),
     );
+    if o.normal_flow != d.normal_flow {
+        put(
+            "NORMAL_FLOW_LIMITED",
+            match o.normal_flow {
+                crate::dialect::options::NormalFlowCriteria::Slope => "SLOPE",
+                crate::dialect::options::NormalFlowCriteria::Froude => "FROUDE",
+                crate::dialect::options::NormalFlowCriteria::Both => "BOTH",
+                crate::dialect::options::NormalFlowCriteria::None => "NONE",
+            }
+            .to_string(),
+        );
+    }
+    if o.force_main != d.force_main {
+        put(
+            "FORCE_MAIN_EQUATION",
+            match o.force_main {
+                crate::dialect::options::ForceMainEquation::HazenWilliams => "H-W",
+                crate::dialect::options::ForceMainEquation::DarcyWeisbach => "D-W",
+            }
+            .to_string(),
+        );
+    }
     if o.min_slope != d.min_slope {
-        put("MIN_SLOPE", num(o.min_slope * 100.0));
+        put(
+            "MIN_SLOPE",
+            stable_inverse(o.min_slope * 100.0, o.min_slope, |v| v / 100.0),
+        );
     }
     put("VARIABLE_STEP", num(o.courant_factor));
     if o.min_routing_step != d.min_routing_step {
@@ -523,6 +610,7 @@ fn write_options(network: &Network, u: &Units, out: &mut String) {
         (o.ignore_rdii, "IGNORE_RDII"),
         (o.ignore_routing, "IGNORE_ROUTING"),
         (o.ignore_quality, "IGNORE_QUALITY"),
+        (o.ignore_overland, "IGNORE_2D"),
     ] {
         if flag {
             put(word, "YES".into());
@@ -814,7 +902,9 @@ fn storage_shape(
 /// coefficient carries an area over a length raised to the exponent.
 fn functional_area_coeff(coeff: f64, exponent: f64, u: &Units) -> f64 {
     if u.us {
-        u.area(coeff) * FT.powf(exponent)
+        exact(u.area(coeff) * FT.powf(exponent), coeff, |x| {
+            x * FT.powf(2.0 - exponent)
+        })
     } else {
         coeff
     }
@@ -945,19 +1035,23 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
                 max_flow,
                 reversed,
                 ..
-            } => conduits.push([
-                id(&l.id),
+            } => {
                 // §14.13.1: a reversed adverse-slope channel is written
                 // in the user's orientation, ends and offsets together.
-                vid(if *reversed { l.to } else { l.from }),
-                vid(if *reversed { l.from } else { l.to }),
-                num(u.len(*length)),
-                num(*roughness),
-                offset(if *reversed { *offset2 } else { *offset1 }, u),
-                offset(if *reversed { *offset1 } else { *offset2 }, u),
-                num(u.flow(*init_flow)),
-                num(u.flow(*max_flow)),
-            ]),
+                let ends = [(l.from, *offset1), (l.to, *offset2)];
+                let [(from, off1), (to, off2)] = if *reversed { [ends[1], ends[0]] } else { ends };
+                conduits.push([
+                    id(&l.id),
+                    vid(from),
+                    vid(to),
+                    num(u.len(*length)),
+                    num(*roughness),
+                    offset(off1, from, network, u),
+                    offset(off2, to, network, u),
+                    num(u.flow(*init_flow)),
+                    num(u.flow(*max_flow)),
+                ]);
+            }
             K::Pump {
                 curve,
                 initial_on,
@@ -988,7 +1082,7 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
                     crate::engine_api::model::OrificeOrientation::Side => "SIDE",
                 }
                 .to_string(),
-                offset(*off, u),
+                offset(*off, l.from, network, u),
                 num(*discharge_coeff),
                 yes_no(*flap_gate),
                 num(*open_close_time / 3600.0),
@@ -1009,7 +1103,7 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
                 vid(l.from),
                 vid(l.to),
                 weir_form(*form),
-                offset(*off, u),
+                offset(*off, l.from, network, u),
                 num(u.weir(*discharge_coeff)),
                 yes_no(*flap_gate),
                 num(*end_contractions),
@@ -1019,7 +1113,15 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
                 match road_surface {
                     crate::engine_api::model::RoadSurface::Paved => "PAVED",
                     crate::engine_api::model::RoadSurface::Gravel => "GRAVEL",
-                    crate::engine_api::model::RoadSurface::Unspecified => "",
+                    // Positional: a coefficient curve after an absent
+                    // surface would shift into its column.
+                    crate::engine_api::model::RoadSurface::Unspecified => {
+                        if coeff_curve.is_some() {
+                            "*"
+                        } else {
+                            ""
+                        }
+                    }
                 }
                 .to_string(),
                 coeff_curve.map_or(String::new(), |c| id(&network.curves[c].id)),
@@ -1035,7 +1137,7 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
                     id(&l.id),
                     vid(l.from),
                     vid(l.to),
-                    offset(*off, u),
+                    offset(*off, l.from, network, u),
                     kind,
                     a,
                     b,
@@ -1051,10 +1153,25 @@ fn write_links(network: &Network, u: &Units, out: &mut String) {
     outlets.write(out);
 }
 
-/// An offset in the convention the model declares (§14.13.1).
-fn offset(o: crate::engine_api::model::Offset, u: &Units) -> String {
+/// The offset of a link's end at `vertex`, in the convention the model
+/// declares (§14.13.1).
+///
+/// §14.7 resolves every offset to a height above the vertex's invert, so
+/// a model that declares elevations needs that invert added back. A model
+/// that has not been validated still holds the elevation as read.
+fn offset(
+    o: crate::engine_api::model::Offset,
+    vertex: usize,
+    network: &Network,
+    u: &Units,
+) -> String {
+    use crate::dialect::options::LinkOffsets;
     use crate::engine_api::model::Offset as O;
     match o {
+        O::Depth(height) if network.options.link_offsets == LinkOffsets::Elevation => {
+            let invert = network.vertices[vertex].invert;
+            stable_inverse(u.len(height + invert), height, |x| x * u.len - invert)
+        }
         O::Depth(v) | O::Elevation(v) => num(u.len(v)),
         O::Missing => "*".into(),
     }
@@ -1216,9 +1333,9 @@ fn write_climate(network: &Network, u: &Units, out: &mut String) {
         }
         Some(T::File { name, start, units }) => {
             let mut line = format!("FILE {}", id(name));
-            if let Some(d) = start {
-                let _ = write!(line, " {}", date(*d));
-            }
+            // The start date is positional, so its absence is written
+            // out or the unit word is read as the date.
+            let _ = write!(line, " {}", start.map_or("*".into(), date));
             // The unit word is part of the declaration, not a default
             // the model can reconstruct, so it is always written.
             let _ = write!(
@@ -1252,13 +1369,13 @@ fn write_climate(network: &Network, u: &Units, out: &mut String) {
             num(m.negative_melt_ratio),
             num(u.len(m.elevation)),
             num(m.latitude),
-            num(m.longitude_correction)
+            // Stated in minutes, held in seconds.
+            stable_inverse(m.longitude_correction / 60.0, m.longitude_correction, |x| {
+                x * 60.0
+            })
         ));
     }
-    for (curve, word) in [
-        (&c.adc_impervious, "IMPERVIOUS"),
-        (&c.adc_pervious, "PERVIOUS"),
-    ] {
+    for (curve, word) in [(&c.adc_impervious, "IMPERV"), (&c.adc_pervious, "PERV")] {
         if let Some(v) = curve {
             let mut line = format!("ADC {word}");
             for x in v {
@@ -1307,22 +1424,44 @@ fn write_climate(network: &Network, u: &Units, out: &mut String) {
 
     // Adjustments default to no adjustment, which for the multiplicative
     // pair is one and for the additive pair is zero, so a section is
-    // written only where something differs from that.
+    // written only where something differs from that. The additive pair
+    // carries a unit and converts; the multiplicative pair does not.
     let mut adjust: Vec<String> = Vec::new();
-    for (word, values, neutral) in [
-        ("TEMPERATURE", &c.adjust_temperature, 0.0),
-        ("EVAPORATION", &c.adjust_evaporation, 0.0),
-        ("RAINFALL", &c.adjust_rainfall, 1.0),
-        ("CONDUCTIVITY", &c.adjust_conductivity, 1.0),
+    for (word, values, neutral, factor) in [
+        (
+            "TEMPERATURE",
+            &c.adjust_temperature,
+            0.0,
+            u.temperature_step(),
+        ),
+        ("EVAPORATION", &c.adjust_evaporation, 0.0, u.evap_factor()),
+        ("RAINFALL", &c.adjust_rainfall, 1.0, 1.0),
+        ("CONDUCTIVITY", &c.adjust_conductivity, 1.0, 1.0),
     ] {
         if values.iter().all(|v| *v == neutral) {
             continue;
         }
         let mut line = word.to_string();
         for v in values.iter() {
-            let _ = write!(line, " {}", num(*v));
+            let _ = write!(line, " {}", stable_inverse(*v / factor, *v, |x| x * factor));
         }
         adjust.push(line);
+    }
+    // A subcatchment's own monthly patterns live in this section too.
+    for p in &network.parcels {
+        for (word, pattern) in [
+            ("N-PERV", p.n_perv_pattern),
+            ("DSTORE", p.dstore_pattern),
+            ("INFIL", p.infil_pattern),
+        ] {
+            if let Some(i) = pattern {
+                adjust.push(format!(
+                    "{word} {} {}",
+                    id(&p.id),
+                    id(&network.patterns[i].id)
+                ));
+            }
+        }
     }
     if !adjust.is_empty() {
         let _ = writeln!(out, "\n[ADJUSTMENTS]");
@@ -1461,9 +1600,9 @@ fn write_lid(network: &Network, u: &Units, out: &mut String) {
                     "{name} SURFACE {} {} {} {} {}",
                     num(u.depth(l.thickness)),
                     // Stated as the fraction vegetation occupies.
-                    num(1.0 - l.void_frac),
+                    num(exact(1.0 - l.void_frac, l.void_frac, |x| 1.0 - x)),
                     num(l.roughness),
-                    num(l.slope * 100.0),
+                    num(pct(l.slope)),
                     num(l.side_slope)
                 );
             }
@@ -1510,7 +1649,11 @@ fn write_lid(network: &Network, u: &Units, out: &mut String) {
                     "{name} DRAIN {} {} {} {} {} {} {}",
                     // Undone in the order import applied it: it scaled
                     // by conductivity then divided by the head power.
-                    num(l.coeff * u.head_power(l.exponent) / u.conductivity_of()),
+                    num(exact(
+                        l.coeff * u.head_power(l.exponent) / u.conductivity_of(),
+                        l.coeff,
+                        |x| x * u.conductivity_of() / u.head_power(l.exponent),
+                    )),
                     num(l.exponent),
                     num(u.depth(l.offset)),
                     num(l.delay / 3600.0),
@@ -1535,7 +1678,7 @@ fn write_lid(network: &Network, u: &Units, out: &mut String) {
                         line,
                         " {} {}",
                         id(&network.constituents[*ci].id),
-                        num(frac * 100.0)
+                        num(pct(*frac))
                     );
                 }
                 let _ = writeln!(out, "{line}");
@@ -1566,12 +1709,12 @@ fn write_lid(network: &Network, u: &Units, out: &mut String) {
             lu.count.to_string(),
             num(u.area(lu.area)),
             num(u.len(lu.width)),
-            num(lu.init_saturation * 100.0),
-            num(lu.from_impervious * 100.0),
+            num(pct(lu.init_saturation)),
+            num(pct(lu.from_impervious)),
             u8::from(lu.to_pervious).to_string(),
             // Positional again: a drain target after an absent report
             // file would shift into its column.
-            lu.report_file.clone().unwrap_or_else(|| "*".into()),
+            lu.report_file.as_deref().map_or("*".into(), id),
             match lu.drain_to {
                 Some(ParcelOutlet::Vertex(v)) => id(&network.vertices[v].id),
                 Some(ParcelOutlet::Parcel(p)) => id(&network.parcels[p].id),
@@ -1579,7 +1722,7 @@ fn write_lid(network: &Network, u: &Units, out: &mut String) {
                 // match whole.
                 None | Some(ParcelOutlet::Surface) => "*".into(),
             },
-            num(lu.from_pervious * 100.0),
+            num(pct(lu.from_pervious)),
         ]);
     }
     usage.write(out);
@@ -1607,9 +1750,8 @@ fn void_ratio(void_frac: f64) -> String {
 /// once: it lands on the value the author wrote, because a clean value
 /// is short and reproduces the target exactly, and what it returns is
 /// by construction a value that re-reads as the model already holds. It
-/// falls back to the computed inverse when nothing round-trips, so a
-/// figure with no exact spelling is still written as closely as it can
-/// be rather than not at all.
+/// falls back to the computed inverse, or the neighbour of it that
+/// re-reads exactly ([`exact`]), when no rounding of it round-trips.
 fn stable_inverse(computed: f64, target: f64, forward: impl Fn(f64) -> f64) -> String {
     for digits in 1..=17 {
         let text = format!("{computed:.*}", digits);
@@ -1621,7 +1763,7 @@ fn stable_inverse(computed: f64, target: f64, forward: impl Fn(f64) -> f64) -> S
             }
         }
     }
-    num(computed)
+    num(exact(computed, target, forward))
 }
 
 /// The subsurface sections: aquifers, the parcels connected to them,
@@ -1790,31 +1932,49 @@ fn write_admin(network: &Network, out: &mut String) {
             report.push([word.to_string(), yes_no(flag)]);
         }
     }
-    let mut selection = |word: &str, sel: &Sel, names: Vec<String>| match sel {
-        Sel::None => {}
-        Sel::All => report.push([word.to_string(), "ALL".into()]),
-        Sel::Ids(ids) => {
+    let parcels = network.parcels.iter().map(|p| id(&p.id)).collect();
+    let vertices = network.vertices.iter().map(|v| id(&v.id)).collect();
+    let links = network.links.iter().map(|l| id(&l.id)).collect();
+    let selections = [
+        ("SUBCATCHMENTS", &r.parcels, parcels),
+        ("NODES", &r.vertices, vertices),
+        ("LINKS", &r.links, links),
+    ]
+    .map(|(word, sel, names): (_, _, Vec<String>)| {
+        let listed: Vec<String> = match sel {
+            Sel::None => Vec::new(),
+            Sel::All => vec!["ALL".into()],
+            Sel::Ids(ids) => ids.iter().filter_map(|i| names.get(*i).cloned()).collect(),
+        };
+        (word, listed)
+    });
+    // The lists share the section's columns, so the widest name in any of
+    // them sets how many each of them fits on a line.
+    let listed = selections.iter().flat_map(|(_, listed)| listed);
+    let per_line = names_per_report_line(listed.map(String::len).max().unwrap_or(0));
+    for (word, listed) in &selections {
+        for line in listed.chunks(per_line) {
             let mut row = vec![word.to_string()];
-            row.extend(ids.iter().filter_map(|i| names.get(*i).cloned()));
+            row.extend_from_slice(line);
             report.rows.push(row);
         }
-    };
-    selection(
-        "SUBCATCHMENTS",
-        &r.parcels,
-        network.parcels.iter().map(|p| id(&p.id)).collect(),
-    );
-    selection(
-        "NODES",
-        &r.vertices,
-        network.vertices.iter().map(|v| id(&v.id)).collect(),
-    );
-    selection(
-        "LINKS",
-        &r.links,
-        network.links.iter().map(|l| id(&l.id)).collect(),
-    );
+    }
     report.write(out);
+}
+
+/// How many names one `[REPORT]` line takes when the widest name listed
+/// anywhere in the section is `widest` long.
+///
+/// A line past §14.2's token or length limit is not read whole, and the
+/// reader accumulates the lines of one directive, so a long list continues
+/// on further ones. Every column is padded to the section's widest entry,
+/// so the length allowed for is that of the widest.
+fn names_per_report_line(widest: usize) -> usize {
+    const PER_LINE: usize = 20;
+    // The directive's own column, wider than the longest directive.
+    const DIRECTIVE: usize = 16;
+    let fit = (crate::dialect::lex::MAX_LINE - DIRECTIVE) / (widest + 1);
+    fit.clamp(1, PER_LINE)
 }
 
 /// `[INFLOWS]` and `[DWF]`: what enters the network at its boundaries.
@@ -2034,7 +2194,7 @@ fn write_quality(network: &Network, out: &mut String) {
     let mut loadings = Rows::new("[LOADINGS]", &["Subcatch", "Pollutant", "InitBuildup"]);
     for p in &network.parcels {
         for (lu, frac) in &p.land_cover {
-            coverages.push([id(&p.id), id(&network.land_uses[*lu].id), num(frac * 100.0)]);
+            coverages.push([id(&p.id), id(&network.land_uses[*lu].id), num(pct(*frac))]);
         }
         for (ci, load) in &p.init_buildup {
             loadings.push([id(&p.id), id(&network.constituents[*ci].id), num(*load)]);
@@ -2067,6 +2227,7 @@ fn write_quality(network: &Network, out: &mut String) {
 /// The hydrology sections that describe a surface: its gages, its
 /// parcels, their sub-areas and their infiltration.
 fn write_hydrology(network: &Network, u: &Units, out: &mut String) {
+    use crate::dialect::options::InfiltrationModel as Im;
     use crate::engine_api::model::{
         GageSource, Infiltration as I, ParcelOutlet, RainFileUnit, RainForm,
     };
@@ -2157,9 +2318,9 @@ fn write_hydrology(network: &Network, u: &Units, out: &mut String) {
                 ParcelOutlet::Surface => id(&p.id),
             },
             num(u.land(p.area)),
-            num(p.frac_imperv * 100.0),
+            num(pct(p.frac_imperv)),
             num(u.len(p.width)),
-            num(p.slope * 100.0),
+            num(pct(p.slope)),
             num(u.len(p.curb_length)),
             p.snowpack
                 .map_or(String::new(), |s| id(&network.snowpacks[s].id)),
@@ -2171,19 +2332,19 @@ fn write_hydrology(network: &Network, u: &Units, out: &mut String) {
                 num(sa.n_perv),
                 num(u.depth(sa.dstore_imperv)),
                 num(u.depth(sa.dstore_perv)),
-                num(sa.frac_zero_store * 100.0),
+                num(pct(sa.frac_zero_store)),
                 match sa.routing {
                     crate::engine_api::model::SubareaRouting::Outlet => "OUTLET",
                     crate::engine_api::model::SubareaRouting::Impervious => "IMPERVIOUS",
                     crate::engine_api::model::SubareaRouting::Pervious => "PERVIOUS",
                 }
                 .to_string(),
-                num(sa.frac_routed * 100.0),
+                num(pct(sa.frac_routed)),
             ]);
         }
-        // The relation's own parameters, and the model word naming which
-        // relation they belong to — a parcel may override the global
-        // selection, so the word is written rather than inferred from it.
+        // The relation's own parameters, and, where a parcel overrides
+        // the global selection, the word naming which relation they
+        // belong to (§14.13.4).
         if let Some(infil) = &p.infiltration {
             let row = match infil {
                 I::Horton {
@@ -2226,6 +2387,19 @@ fn write_hydrology(network: &Network, u: &Units, out: &mut String) {
             };
             let mut fields = vec![id(&p.id)];
             fields.extend(row.into_iter().filter(|f| !f.is_empty()));
+            let (word, selected) = match (infil, network.options.infiltration) {
+                (I::Horton { .. }, Im::Horton | Im::ModifiedHorton) => ("HORTON", true),
+                (I::Horton { .. }, _) => ("HORTON", false),
+                (I::GreenAmpt { .. }, Im::GreenAmpt | Im::ModifiedGreenAmpt) => {
+                    ("GREEN_AMPT", true)
+                }
+                (I::GreenAmpt { .. }, _) => ("GREEN_AMPT", false),
+                (I::CurveNumber { .. }, Im::CurveNumber) => ("CURVE_NUMBER", true),
+                (I::CurveNumber { .. }, _) => ("CURVE_NUMBER", false),
+            };
+            if !selected {
+                fields.push(word.into());
+            }
             infiltration.rows.push(fields);
         }
     }
@@ -2296,13 +2470,13 @@ fn write_streets(network: &Network, u: &Units, out: &mut String) {
             id(&st.id),
             num(u.len(st.crown_width)),
             num(u.len(st.curb_height)),
-            num(st.cross_slope * 100.0),
+            num(pct(st.cross_slope)),
             num(st.roughness),
             num(u.len(st.gutter_depression)),
             num(u.len(st.gutter_width)),
             st.sides.to_string(),
             num(u.len(st.backing_width)),
-            num(st.backing_slope * 100.0),
+            num(pct(st.backing_slope)),
             num(st.backing_roughness),
         ]);
     }
@@ -2420,6 +2594,17 @@ fn write_xsections(network: &Network, out: &mut String) {
     rows.write(out);
 }
 
+/// A series time as a clock, or as decimal hours when no clock states it
+/// (§14.13.3): import rounds a clock to the whole second and takes decimal
+/// hours as given.
+fn series_time(seconds: f64) -> String {
+    if seconds >= 0.0 && seconds.fract() == 0.0 {
+        hms(seconds)
+    } else {
+        stable_inverse(seconds / 3600.0, seconds, |h| h * 3600.0)
+    }
+}
+
 /// `[TIMESERIES]`, whose values the model keeps in the consumer's own
 /// units as written (§2.5), so they too are written back unconverted.
 fn write_timeseries(network: &Network, out: &mut String) {
@@ -2438,8 +2623,10 @@ fn write_timeseries(network: &Network, out: &mut String) {
                 let mut current: Option<Date> = None;
                 for p in points {
                     let (d, t) = match p.time {
-                        SeriesTime::Elapsed(sec) => (None, hms(sec)),
-                        SeriesTime::Absolute { date: dt, seconds } => (Some(dt), hms(seconds)),
+                        SeriesTime::Elapsed(sec) => (None, series_time(sec)),
+                        SeriesTime::Absolute { date: dt, seconds } => {
+                            (Some(dt), series_time(seconds))
+                        }
                     };
                     let stamp = match d {
                         Some(dt) if current != Some(dt) => {
@@ -2636,14 +2823,14 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
         );
     }
     if let Some(file) = &o.output_file {
-        opt("OUTPUT_FILE", file.clone());
+        opt("OUTPUT_FILE", id(file));
     }
 
     let _ = writeln!(out, "\n[2D_VERTICES]");
     for v in &mesh.verts {
         match &v.tag {
             Some(tag) => {
-                let _ = writeln!(out, "{} {} {} {tag}", v.x, v.y, v.z);
+                let _ = writeln!(out, "{} {} {} {}", v.x, v.y, v.z, id(tag));
             }
             None => {
                 let _ = writeln!(out, "{} {} {}", v.x, v.y, v.z);
@@ -2659,8 +2846,13 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
             (Some(tag), _) => {
                 let _ = writeln!(
                     out,
-                    "{} {} {} {} {} {tag}",
-                    c.v[0], c.v[1], c.v[2], c.n, c.h0
+                    "{} {} {} {} {} {}",
+                    c.v[0],
+                    c.v[1],
+                    c.v[2],
+                    c.n,
+                    c.h0,
+                    id(tag)
                 );
             }
             (None, true) => {
@@ -2682,10 +2874,11 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
     // would pin a row that COUPLING_AREA AUTO is entitled to derive
     // (§15.6), and the grammar carries a coefficient without an area.
     let coupling_line = |out: &mut String, r: &crate::engine_api::overland::CouplingRow| {
+        let (address, node) = (id(&r.address), id(&r.node));
         if r.area_authored {
-            let _ = writeln!(out, "{} {} {} {}", r.address, r.node, r.cd, r.area);
+            let _ = writeln!(out, "{address} {node} {} {}", r.cd, r.area);
         } else {
-            let _ = writeln!(out, "{} {} {}", r.address, r.node, r.cd);
+            let _ = writeln!(out, "{address} {node} {}", r.cd);
         }
     };
     if !mesh.vertex_couplings.is_empty() {
@@ -2717,7 +2910,7 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
                 crate::engine_api::overland::SurfaceKind::Vertex => "VERTEX",
                 crate::engine_api::overland::SurfaceKind::Cell => "TRIANGLE",
             };
-            let _ = writeln!(out, "{} {kind} {}", id(&r.parcel), r.address);
+            let _ = writeln!(out, "{} {kind} {}", id(&r.parcel), id(&r.address));
         }
     }
     if !inlet_rows.is_empty() {
@@ -2727,7 +2920,7 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
             let _ = writeln!(
                 out,
                 "{kind} {} {} {} {} {} {} {}",
-                r.address,
+                id(&r.address),
                 id(&i.design),
                 i.count,
                 i.pct_clogged,
@@ -2746,17 +2939,17 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
                 BoundaryCondition::Stage(SeriesOrValue::Value(v)) => {
                     ("SPECIFIED_STAGE", format!("{v}"))
                 }
-                BoundaryCondition::Stage(SeriesOrValue::Series(name)) => ("TS_STAGE", name.clone()),
+                BoundaryCondition::Stage(SeriesOrValue::Series(name)) => ("TS_STAGE", id(name)),
                 // A flow is not a length: the header does not cover it,
                 // and import converts it by the model's flow unit, so
                 // that is the unit it must be written in (§14.15).
                 BoundaryCondition::Flow(SeriesOrValue::Value(v)) => {
                     ("SPECIFIED_FLOW", format!("{}", u.flow(*v)))
                 }
-                BoundaryCondition::Flow(SeriesOrValue::Series(name)) => ("TS_FLOW", name.clone()),
-                BoundaryCondition::RatingCurve { curve } => ("RATING_CURVE", curve.clone()),
+                BoundaryCondition::Flow(SeriesOrValue::Series(name)) => ("TS_FLOW", id(name)),
+                BoundaryCondition::RatingCurve { curve } => ("RATING_CURVE", id(curve)),
             };
-            let group = b.group.as_deref().unwrap_or("*");
+            let group = b.group.as_deref().map_or("*".into(), id);
             let _ = writeln!(out, "{} {} {ty} {p1} * {group}", b.cell, b.edge);
         }
     }
@@ -2771,7 +2964,8 @@ fn write_overland(network: &Network, u: &Units, out: &mut String) {
         // millimetres per hour, the SI rain conventions.
         let _ = writeln!(out, "\n[2D_INFILTRATION]");
         for r in &mesh.infiltration {
-            let _ = writeln!(out, "{} {} {}", r.address, r.il * 1000.0, r.cl * 3.6e6);
+            let (il, cl) = (loss_depth(r.il), loss_rate(r.cl));
+            let _ = writeln!(out, "{} {il} {cl}", id(&r.address));
         }
     }
 }
@@ -3217,5 +3411,210 @@ O1  9  FREE  NO
         assert!((pa - 30.0).abs() < 1e-9, "major {pa}");
         assert!((pb - 12.0).abs() < 1e-9, "minor {pb}");
         assert!((pc - 2.5).abs() < 1e-9, "slope {pc}");
+    }
+
+    /// §14.13.3: every inverse lands on a number that re-reads as exactly
+    /// the value held, whatever number the file stated.
+    ///
+    /// The forward column restates the reader's own arithmetic in
+    /// literals, factor by factor and in its order, so an inverse is
+    /// tested against the reader rather than against itself. The sweep is
+    /// long because undoing a compound conversion step by step is right for
+    /// most numbers: a single value per quantity says nothing about the
+    /// ones it misses.
+    #[test]
+    fn every_unit_inverse_re_reads_as_the_value_held() {
+        type Map<'a> = Box<dyn Fn(f64) -> f64 + 'a>;
+        for flow_units in [
+            FlowUnits::Cfs,
+            FlowUnits::Gpm,
+            FlowUnits::Mgd,
+            FlowUnits::Cms,
+            FlowUnits::Lps,
+            FlowUnits::Mld,
+        ] {
+            let u = Units::of(&AnalysisOptions {
+                flow_units,
+                ..AnalysisOptions::default()
+            });
+            let us = flow_units.is_us();
+            let pick = |a: f64, b: f64| if us { a } else { b };
+            let len = pick(0.3048, 1.0);
+            let depth = pick(0.0254, 0.001);
+            let rate = pick(0.0254 / 3600.0, 0.001 / 3600.0);
+            let flow = match flow_units {
+                FlowUnits::Cfs => 0.028_316_846_592,
+                FlowUnits::Gpm => 6.309_019_64e-5,
+                FlowUnits::Mgd => 0.043_812_636_4,
+                FlowUnits::Cms => 1.0,
+                FlowUnits::Lps => 0.001,
+                FlowUnits::Mld => 1.0 / 86.4,
+            };
+            let gw = pick(0.028_316_846_592 / 4_046.856_422_4, 1.0e-4);
+            let evap = pick(0.0254, 0.001) / 86_400.0;
+            let land = pick(4_046.856_422_4, 10_000.0);
+            let weir = pick(0.3048_f64.sqrt(), 1.0);
+            let wind = pick(0.447_04, 1.0 / 3.6);
+            let melt = rate * pick(9.0 / 5.0, 1.0);
+            let relation = pick(0.3048_f64.powf(2.0 - 0.7), 1.0);
+            let table: Vec<(&str, Map, Map)> = vec![
+                ("len", Box::new(|v| u.len(v)), Box::new(|x| x * len)),
+                ("area", Box::new(|v| u.area(v)), Box::new(|x| x * len * len)),
+                ("vol", Box::new(|v| u.vol(v)), Box::new(|x| x * len.powi(3))),
+                ("flow", Box::new(|v| u.flow(v)), Box::new(|x| x * flow)),
+                ("depth", Box::new(|v| u.depth(v)), Box::new(|x| x * depth)),
+                (
+                    "suction",
+                    Box::new(|v| u.suction(v)),
+                    Box::new(|x| x * depth),
+                ),
+                ("rate", Box::new(|v| u.rate(v)), Box::new(|x| x * rate)),
+                ("land", Box::new(|v| u.land(v)), Box::new(|x| x * land)),
+                (
+                    "gw_coeff",
+                    Box::new(|v| u.gw_coeff(v, 1.7)),
+                    Box::new(|x| x * gw / len.powf(1.7)),
+                ),
+                ("melt", Box::new(|v| u.melt(v)), Box::new(|x| x * melt)),
+                (
+                    "temperature",
+                    Box::new(|v| u.temperature(v)),
+                    Box::new(|x| if us { (x - 32.0) * 5.0 / 9.0 } else { x }),
+                ),
+                ("evap", Box::new(|v| u.evap(v)), Box::new(|x| x * evap)),
+                ("wind", Box::new(|v| u.wind(v)), Box::new(|x| x * wind)),
+                ("weir", Box::new(|v| u.weir(v)), Box::new(|x| x * weir)),
+                (
+                    "functional area",
+                    Box::new(|v| functional_area_coeff(v, 0.7, &u)),
+                    Box::new(|x| x * relation),
+                ),
+                ("percent", Box::new(pct), Box::new(|x| x / 100.0)),
+                (
+                    "surface initial loss",
+                    Box::new(loss_depth),
+                    Box::new(|x| x * 1e-3),
+                ),
+                (
+                    "surface continuing loss",
+                    Box::new(loss_rate),
+                    Box::new(|x| x * (1e-3 / 3600.0)),
+                ),
+                (
+                    "per day",
+                    Box::new(|v| v * 86_400.0),
+                    Box::new(|x| x / 86_400.0),
+                ),
+                ("hours", Box::new(|v| v / 3600.0), Box::new(|x| x * 3600.0)),
+            ];
+            for (what, inverse, forward) in &table {
+                for i in 0..=5000_i32 {
+                    let stated = f64::from(i) / 100.0;
+                    let held = forward(stated);
+                    let written = inverse(held);
+                    assert_eq!(
+                        forward(written),
+                        held,
+                        "{what} of {stated} in {flow_units:?}, written {written}"
+                    );
+                    assert!(
+                        (written - stated).abs() <= 1e-12 * stated.max(1.0),
+                        "{what} of {stated} in {flow_units:?} moved to {written}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// §14.13.3: a value a file stated in a few digits is written back in
+    /// those digits, not as the longer number the arithmetic leaves.
+    #[test]
+    fn a_stated_number_is_written_back_in_its_own_digits() {
+        use crate::engine_api::model::Offset;
+        let (mut network, _) = crate::dialect::objects::parse_network(
+            "[OPTIONS]\nFLOW_UNITS CFS\nLINK_OFFSETS ELEVATION\n\n[JUNCTIONS]\nJ1 101.37\n",
+        );
+        let u = Units::of(&network.options);
+        let invert = network.vertices[0].invert;
+        for i in 1..=500_i32 {
+            let stated = f64::from(i) / 100.0;
+
+            network.options.min_slope = stated / 100.0;
+            let text = write_inp(&network).expect("export");
+            let slope = text
+                .lines()
+                .find_map(|l| l.strip_prefix("MIN_SLOPE"))
+                .expect("a MIN_SLOPE line");
+            assert_eq!(slope.trim(), num(stated), "minimum slope");
+
+            let elevation = f64::from(10_137 + i) / 100.0;
+            let held = Offset::Depth(elevation * 0.3048 - invert);
+            assert_eq!(offset(held, 0, &network, &u), num(elevation), "elevation");
+
+            // Hours no clock states: a part of a second is left over.
+            let hours = f64::from(i) + 0.0001;
+            assert_eq!(series_time(hours * 3600.0), num(hours), "series time");
+        }
+    }
+
+    /// §14.13.3: a series time is a clock when a whole second states it. A
+    /// clock has no sign, so a time before the start is written in hours.
+    #[test]
+    fn a_series_time_is_a_clock_only_when_a_clock_can_state_it() {
+        assert_eq!(series_time(0.0), "00:00:00");
+        assert_eq!(series_time(5_400.0), "01:30:00");
+        assert_eq!(series_time(5_400.5), num(5_400.5 / 3600.0));
+        assert_eq!(series_time(-1_800.0), "-0.5");
+    }
+
+    /// A row is as full as the limits allow: 20 short names, fewer as the
+    /// names widen, and always at least one.
+    #[test]
+    fn a_report_row_holds_as_many_names_as_fit() {
+        assert_eq!(names_per_report_line(3), 20);
+        assert_eq!(names_per_report_line(62), 16);
+        assert_eq!(names_per_report_line(500), 2);
+        assert_eq!(names_per_report_line(2000), 1);
+    }
+
+    /// §14.13.5: a selection too long for one line continues on further
+    /// ones, and none of them is past §14.2's limits. The two selections
+    /// share the section's columns, so long names in one list widen the
+    /// rows of the other.
+    #[test]
+    fn long_report_selections_come_back_whole_whatever_their_neighbours() {
+        use crate::dialect::objects::parse_network;
+        use crate::engine_api::model::ReportSelection as Sel;
+        for width in [3, 40, 62, 63, 64, 200, 500] {
+            let mut inp = String::from("[OPTIONS]\nFLOW_UNITS LPS\n\n[JUNCTIONS]\n");
+            for i in 0..45 {
+                let _ = writeln!(inp, "J{i} {i}");
+            }
+            inp.push_str("\n[CONDUITS]\n");
+            let link = |i: usize| format!("C{i:0>w$}", w = width - 1);
+            for i in 0..44 {
+                let _ = writeln!(inp, "{} J{i} J{} 100 0.013", link(i), i + 1);
+            }
+            inp.push_str("\n[REPORT]\n");
+            for i in 0..45 {
+                let _ = writeln!(inp, "NODES J{i}");
+            }
+            for i in 0..44 {
+                let _ = writeln!(inp, "LINKS {}", link(i));
+            }
+            let (a, _) = parse_network(&inp);
+            assert!(matches!(&a.report.vertices, Sel::Ids(v) if v.len() == 45));
+            assert!(matches!(&a.report.links, Sel::Ids(v) if v.len() == 44));
+            let text = write_inp(&a).expect("export");
+            for line in text.lines() {
+                assert!(
+                    crate::dialect::lex::check_line_length(line).is_ok(),
+                    "names of {width}: a line of {} characters",
+                    line.len()
+                );
+            }
+            let (b, _) = parse_network(&text);
+            assert_eq!(a.report, b.report, "names of {width}");
+        }
     }
 }
