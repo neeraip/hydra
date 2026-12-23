@@ -13,7 +13,7 @@ Water infrastructure simulation: EPANET-compatible water distribution and SWMM-c
 
 ```toml
 [dependencies]
-hydra-sdk = "17"
+hydra-sdk = "18"
 ```
 
 ## Quick start

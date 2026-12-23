@@ -15,9 +15,9 @@ keywords = ["water", "hydraulics", "simulation", "engine"]
 categories = ["science", "simulation"]
 
 [dependencies]
-hydra-common = { path = "../common", version = "17.0.2" }
-hydra-engine-uds = { path = "../engine-uds", version = "17.0.2" }
-hydra-interop-swmm = { path = "../interop-swmm", version = "17.0.2" }
-hydra-interop-epanet = { path = "../interop-epanet", version = "17.0.2" }
-hydra-engine-wds = { path = "../engine-wds", version = "17.0.2" }
+hydra-common = { path = "../common", version = "18.0.0" }
+hydra-engine-uds = { path = "../engine-uds", version = "18.0.0" }
+hydra-interop-swmm = { path = "../interop-swmm", version = "18.0.0" }
+hydra-interop-epanet = { path = "../interop-epanet", version = "18.0.0" }
+hydra-engine-wds = { path = "../engine-wds", version = "18.0.0" }
 serde_json = "1"
