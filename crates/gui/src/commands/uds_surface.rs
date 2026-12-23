@@ -642,6 +642,38 @@ mod tests {
         assert!(meta.variables[1].max >= 10.0);
     }
 
+    /// Make `path` the sidecar an older resumed run left: the first record
+    /// is gone, and the header still states the whole run's first instant.
+    fn drop_first_record(path: &Path) {
+        let r = OverlandResults::open(path).expect("open");
+        let mut bytes = std::fs::read(path).expect("read");
+        // §14.16: six u32 and three f64, the geometry, then equal records
+        // and an eight-byte epilog that opens with their count.
+        let head = 24 + 24 + 24 * r.verts.len() + 12 * r.cells.len() + 4 * r.point_cells.len();
+        let record = (bytes.len() - head - 8) / r.periods;
+        bytes.drain(head..head + record);
+        let epilog = bytes.len() - 8;
+        bytes[epilog..epilog + 4].copy_from_slice(&(r.periods as i32 - 1).to_le_bytes());
+        std::fs::write(path, bytes).expect("write");
+    }
+
+    /// Sidecars written before the header stated a resume's own first
+    /// instant are still on disk. Their records say when they start and
+    /// their header does not, so the records are what place them.
+    #[test]
+    fn an_older_resumed_sidecar_is_placed_by_its_records_not_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sidecar(dir.path());
+        drop_first_record(&path);
+
+        let r = OverlandResults::open(&path).expect("open");
+        assert_eq!(r.first_report_t, 300.0, "the whole run's first instant");
+        assert_eq!(r.record(0).expect("record").t, 600.0, "a later start");
+
+        let meta = surface_meta_of(&path, &network_beside(&path), None).expect("meta");
+        assert_eq!((meta.leading_periods, meta.periods), (1, 1));
+    }
+
     #[test]
     fn geometry_payload_round_trips_the_mesh() {
         let dir = tempfile::tempdir().unwrap();
