@@ -33,7 +33,7 @@ pub(crate) fn eval_rules(
     let mut winners: Vec<Pending> = Vec::new();
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
 
-    for rule in &network.rules {
+    for rule in network.rules.iter().filter(|rule| rule.enabled) {
         let premise_true = evaluate_premises(&rule.premises, network, node_states, link_states, t);
         let actions = if premise_true {
             &rule.then_actions
@@ -189,7 +189,8 @@ mod tests {
     use super::*;
     use crate::{
         ActionValue, DemandCategory, Junction, Link, LinkBase, LinkKind, LinkStatus, Network, Node,
-        NodeBase, NodeKind, NodeState, Pump, PumpCurveType, Rule, RuleAction, SimulationOptions,
+        NodeBase, NodeKind, NodeState, Premise, PremiseAttribute, PremiseObject, PremiseOperator,
+        Pump, PumpCurveType, Rule, RuleAction, SimulationOptions,
     };
     use std::collections::HashMap;
 
@@ -261,6 +262,7 @@ mod tests {
                 link: 1,
                 value: ActionValue::Setting(2.0),
             }],
+            enabled: true,
         }]);
         let node_states = vec![NodeState::default()];
         let link_states = vec![LinkState::default()];
@@ -277,6 +279,54 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_rule_contributes_nothing() {
+        // §4.2.3: neither its THEN nor its ELSE actions, and it does not hold
+        // a link against a lower-priority rule.
+        let act = |value| {
+            vec![RuleAction {
+                link: 1,
+                value: ActionValue::Setting(value),
+            }]
+        };
+        let rule = |priority, then, otherwise, enabled| Rule {
+            priority,
+            // Always true: a junction's level is never above this.
+            premises: vec![Premise {
+                object: PremiseObject::Node(1),
+                attribute: PremiseAttribute::Level,
+                operator: PremiseOperator::Lt,
+                value: 1.0,
+                connective: None,
+            }],
+            then_actions: act(then),
+            else_actions: act(otherwise),
+            enabled,
+        };
+        let run = |rules: Vec<Rule>| {
+            let network = pump_network_with_rules(rules);
+            let fired = eval_rules(
+                &network,
+                &[NodeState::default()],
+                &[LinkState::default()],
+                0.0,
+            );
+            match fired?.0.as_slice() {
+                [(0, ActionValue::Setting(v))] => Some(*v),
+                other => panic!("one setting expected, got {other:?}"),
+            }
+        };
+        let mut never_true = rule(5.0, 2.0, 3.0, false);
+        never_true.premises.clear();
+        assert_eq!(run(vec![rule(5.0, 2.0, 3.0, true)]), Some(2.0));
+        assert_eq!(run(vec![rule(5.0, 2.0, 3.0, false)]), None);
+        assert_eq!(run(vec![never_true]), None);
+        assert_eq!(
+            run(vec![rule(5.0, 2.0, 3.0, false), rule(1.0, 4.0, 5.0, true)]),
+            Some(4.0)
+        );
+    }
+
+    #[test]
     fn actions_naming_no_link_are_skipped() {
         // Link indices are 1-based: 0 and one past the end name nothing, and
         // must not stop the rule's other action from standing.
@@ -289,6 +339,7 @@ mod tests {
             premises: vec![],
             then_actions: vec![],
             else_actions: vec![close(0), close(2), close(1)],
+            enabled: true,
         }]);
         let open = LinkState {
             status: LinkStatus::Open,
@@ -313,6 +364,7 @@ mod tests {
                 link: 1,
                 value: ActionValue::Setting(1.2),
             }],
+            enabled: true,
         }]);
         let state = |setting| LinkState {
             status: LinkStatus::XHead,

@@ -526,6 +526,17 @@ fn rule_clauses_follow_epanets_order() {
     }
     let net = read("RULES", &format!("{head}\nTHEN {act}\nPRIORITY"));
     assert_eq!(net.rules[0].priority, 0.0);
+    // DISABLED switches the rule off wherever it stands, and only that rule.
+    for (body, enabled) in [
+        (format!("{head}\nTHEN {act}"), true),
+        (format!("{head}\nTHEN {act}\ndisabled"), false),
+        (format!("{head}\nTHEN {act}\nDISABLED\nELSE {act}"), false),
+        (format!("{head}\nTHEN {act}\nPRIORITY 3\nDISABLED"), false),
+    ] {
+        let net = read("RULES", &format!("{body}\n{head}\nTHEN {act}"));
+        let read: Vec<bool> = net.rules.iter().map(|r| r.enabled).collect();
+        assert_eq!(read, [enabled, true], "{body}");
+    }
     for body in [
         "IF TANK T1 LEVEL > 5".to_string(),
         "banana".to_string(),
@@ -897,6 +908,35 @@ fn a_quality_range_ignores_the_quotes_of_an_id() {
     let net = read("JUNCTIONS", line);
     let node = net.nodes.iter().find(|n| n.base.id == "\"K 1\"").unwrap();
     assert!(node.base.initial_quality > 0.0);
+}
+
+#[test]
+fn a_disabled_rule_stays_disabled_through_a_save() {
+    let act = "THEN PIPE P1 STATUS IS OPEN";
+    for body in [
+        format!("{act}\nDISABLED"),
+        format!("{act}\nPRIORITY 3\nDISABLED"),
+        act.to_string(),
+    ] {
+        let mut first = read("RULES", &format!("RULE 1\nIF TANK T1 LEVEL > 5\n{body}"));
+        for with_action in [true, false] {
+            if !with_action {
+                // Not a rule a file can state, but one an edit can leave.
+                first.rules[0].then_actions.clear();
+            }
+            let text = super::write_inp(&first);
+            // A zero priority is stated only where DISABLED needs it.
+            let stated = !with_action && body == format!("{act}\nDISABLED");
+            assert_eq!(
+                String::from_utf8_lossy(&text).contains("PRIORITY 0"),
+                stated,
+                "{body}"
+            );
+            let again = parse(&text).unwrap();
+            assert_eq!(again.rules[0].enabled, body == act, "{body}");
+            assert_eq!(again.rules[0].priority, first.rules[0].priority, "{body}");
+        }
+    }
 }
 
 #[test]

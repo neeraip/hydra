@@ -352,6 +352,7 @@ mod tests {
             premises,
             then_actions,
             else_actions,
+            enabled: true,
         }
     }
 

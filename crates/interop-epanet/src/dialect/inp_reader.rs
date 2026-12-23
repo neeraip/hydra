@@ -2304,6 +2304,7 @@ fn parse_rules(
         premises: Vec::new(),
         then_actions: Vec::new(),
         else_actions: Vec::new(),
+        enabled: true,
     };
     let mut rules = Vec::new();
     let mut rule = new_rule();
@@ -2378,10 +2379,10 @@ fn parse_rules(
                 None => 0.0,
             };
         } else if is_word(word, "DISABLED") {
-            // Read but not acted on; see the DEVIATION note in spec §4.3.
             if !matches!(phase, P::Then | P::Else | P::Priority) {
                 return misplaced("it must follow an action or a priority");
             }
+            rule.enabled = false;
         } else {
             return Err(invalid(
                 "RULES",

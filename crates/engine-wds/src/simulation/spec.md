@@ -113,7 +113,7 @@ where $Q_{\text{net}}$ is the net inflow (positive = filling, m³/s) and $V$, $V
 
 #### 4.2.3 Action Application and Conflict Resolution
 
-A rule whose premise is satisfied contributes its THEN actions; a rule whose premise is not satisfied contributes its ELSE actions (if any). At each sub-step these contributions form one pending set, in which THEN and ELSE actions stand on equal terms.
+A disabled rule contributes nothing, neither its THEN nor its ELSE actions, and takes no part in what follows. Of the enabled rules, a rule whose premise is satisfied contributes its THEN actions; a rule whose premise is not satisfied contributes its ELSE actions (if any). At each sub-step these contributions form one pending set, in which THEN and ELSE actions stand on equal terms.
 
 **Conflicts are per link.** Two pending actions conflict when they name the same link, whether each assigns a status or a setting: a numeric setting also determines a link's status, and a status also determines a pump's or valve's setting, so the two cannot be applied independently. Each link takes exactly one action:
 
