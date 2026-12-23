@@ -727,6 +727,253 @@ S1  LATERAL  0.02
     );
 }
 
+/// A custom relation that asks the vertex for `demand` m³/s per hectare
+/// over 2 ha, against `inflow` m³/s fed to an upstream vertex so that it
+/// reaches the aquifer's own vertex as an arriving link flow.
+fn gw_withdrawal_model(demand: f64, inflow: f64) -> String {
+    gw_model(0.0, 1.0, 98.0)
+        .replace("J1  98.0  3", "J1  98.0  3\nJ0  98.2  3")
+        .replace(
+            "C1  J1  O1  200  0.013  0  0",
+            "C1  J1  O1  200  0.013  0  0\nC0  J0  J1  200  0.013  0  0",
+        )
+        .replace(
+            "C1  RECT_OPEN  2  2  0  0",
+            "C1  RECT_OPEN  2  2  0  0\nC0  RECT_OPEN  2  2  0  0",
+        )
+        + &format!(
+            "
+[INFLOWS]
+J0  FLOW  \"\"  FLOW  1.0  1.0  {inflow}
+
+[GWF]
+S1  LATERAL  0 - {demand}
+"
+        )
+}
+
+/// §4.1: an aquifer takes from its vertex no more than the vertex has.
+/// Unbounded, a dry vertex supplied whatever the relation asked for and
+/// the flow ledger did not close.
+#[test]
+fn a_dry_vertex_supplies_no_groundwater() {
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open(&gw_withdrawal_model(0.05, 0.0)).expect("open");
+    sim.run();
+    let led = sim.report();
+    assert!(
+        led.inflow.abs() < 1e-6 && led.outflow.abs() < 1e-6,
+        "in {} out {}",
+        led.inflow,
+        led.outflow
+    );
+    let gw = sim.snapshots.last().expect("snapshots").subcatch[0].gw_flow;
+    assert!(gw.abs() < 1e-9, "groundwater flow {gw}");
+}
+
+/// §4.1: and it does take what is there. The inflow arrives by a link, and
+/// a demand of twice that inflow takes all of it and no more.
+#[test]
+fn a_withdrawal_is_limited_to_the_flow_that_arrives() {
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open(&gw_withdrawal_model(0.02, 0.02)).expect("open");
+    sim.run();
+    let led = sim.ledgers().network;
+    let last = sim.snapshots.last().expect("snapshots");
+    let gw = last.subcatch[0].gw_flow;
+    assert!((gw + 0.02).abs() < 0.001, "groundwater flow {gw}");
+    assert!(
+        last.flows[0].abs() < 0.001,
+        "outfall link {}",
+        last.flows[0]
+    );
+    assert!(
+        led.error_percent.abs() < 1.0,
+        "flow continuity {}%: in {} out {}",
+        led.error_percent,
+        led.inflow,
+        led.outflow
+    );
+}
+
+/// §4.1: every link flow arriving at the vertex is supply, whether a
+/// channel or a structure carries it and whichever way the link is drawn.
+#[test]
+fn flow_arriving_by_any_link_is_supply() {
+    const LINK: &str = "C0  J0  J1  200  0.013  0  0";
+    const SECTION: &str = "C0  RECT_OPEN  2  2  0  0";
+    let base = gw_withdrawal_model(0.02, 0.02);
+    // Drawn from the aquifer's vertex to one below it, so the inflow there
+    // has to run backwards up the channel to leave.
+    let channel_backwards = base
+        .replace(LINK, "C0  J1  J0  200  0.013  0  0")
+        .replace("J0  98.2  3", "J0  97.9  3");
+    let orifice = |from: &str, to: &str| {
+        let section = format!("[ORIFICES]\nC0  {from}  {to}  SIDE  0  0.65  NO\n\n[XSECTIONS]");
+        base.replace(&format!("\n{LINK}"), "")
+            .replace("[XSECTIONS]", &section)
+            .replace(SECTION, "C0  CIRCULAR  0.5  0  0  0")
+    };
+    for (name, inp, forward) in [
+        ("channel backwards", channel_backwards, false),
+        ("orifice forwards", orifice("J0", "J1"), true),
+        ("orifice backwards", orifice("J1", "J0"), false),
+    ] {
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        let last = sim.snapshots.last().expect("snapshots");
+        // The case is what it says: the link runs the way it is named for.
+        let q = last.flows[1];
+        let along = if forward { q } else { -q };
+        assert!((along - 0.02).abs() < 0.001, "{name}: link flow {q}");
+        let gw = last.subcatch[0].gw_flow;
+        assert!((gw + 0.02).abs() < 0.001, "{name}: groundwater flow {gw}");
+    }
+}
+
+/// §4.1: with no fixed depth given, the surface-water height is the
+/// vertex's live water surface above the aquifer bottom.
+#[test]
+fn the_surface_water_height_is_the_vertex_s_live_stage() {
+    // Storage at invert 98 m holding 1 m, its links joining 2 m up so it
+    // stays there, over an aquifer bottom at 95 m: HSW is 4 m. The relation
+    // is small enough that what it adds does not move the stage.
+    let inp = gw_withdrawal_model(0.0, 0.0)
+        .replace("J1  98.0  3\n", "")
+        .replace(
+            "[OUTFALLS]",
+            "[STORAGE]\nJ1  98.0  3  1  FUNCTIONAL  0  0  500\n\n[OUTFALLS]",
+        )
+        .replace(
+            "C1  J1  O1  200  0.013  0  0",
+            "C1  J1  O1  200  0.013  2  0",
+        )
+        .replace(
+            "C0  J0  J1  200  0.013  0  0",
+            "C0  J0  J1  200  0.013  2  2",
+        )
+        .replace("LATERAL  0 - 0", "LATERAL  0.000001 * HSW");
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let gw = sim.snapshots.last().expect("snapshots").subcatch[0].gw_flow;
+    // Per hectare, over 2 ha.
+    let expect = 1.0e-6 * 4.0 * 2.0;
+    assert!((gw - expect).abs() < 0.01 * expect, "{gw} against {expect}");
+}
+
+/// §4.1: a demand the vertex can meet is met in full, so the bound does
+/// not shave a withdrawal it has no reason to limit.
+#[test]
+fn a_withdrawal_within_the_supply_is_not_limited() {
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open(&gw_withdrawal_model(0.004, 0.02)).expect("open");
+    sim.run();
+    let last = sim.snapshots.last().expect("snapshots");
+    let gw = last.subcatch[0].gw_flow;
+    assert!((gw + 0.008).abs() < 1e-9, "groundwater flow {gw}");
+    assert!((last.flows[0] - 0.012).abs() < 0.001, "{}", last.flows[0]);
+}
+
+/// §4.1: what enters at the vertex itself is supply as well. Nothing
+/// arrives by a link here, and the draw is a fraction of the local inflow.
+#[test]
+fn a_vertex_s_own_lateral_inflow_is_supply() {
+    let inp = gw_withdrawal_model(0.004, 0.02).replace("J0  FLOW", "J1  FLOW");
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let last = sim.snapshots.last().expect("snapshots");
+    let gw = last.subcatch[0].gw_flow;
+    assert!((gw + 0.008).abs() < 1e-9, "groundwater flow {gw}");
+    assert!((last.flows[0] - 0.012).abs() < 0.001, "{}", last.flows[0]);
+}
+
+/// §4.1: stored volume is supply too, spread over the step.
+#[test]
+fn a_withdrawal_takes_the_vertex_s_stored_volume() {
+    // 1 m over 500 m², with both links joining 2 m up: 500 m³ that only
+    // the aquifer can remove.
+    let model = |demand: f64| {
+        gw_withdrawal_model(demand, 0.0)
+            .replace("J1  98.0  3\n", "")
+            .replace(
+                "[OUTFALLS]",
+                "[STORAGE]\nJ1  98.0  3  1  FUNCTIONAL  0  0  500\n\n[OUTFALLS]",
+            )
+            .replace(
+                "C1  J1  O1  200  0.013  0  0",
+                "C1  J1  O1  200  0.013  2  0",
+            )
+            .replace(
+                "C0  J0  J1  200  0.013  0  0",
+                "C0  J0  J1  200  0.013  2  2",
+            )
+    };
+    // Asked for far more than it holds, the vertex offers what it holds
+    // over the 15 minute hydrology step.
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&model(10.0)).expect("open");
+    sim.run();
+    let first = sim
+        .snapshots
+        .iter()
+        .map(|s| s.subcatch[0].gw_flow)
+        .find(|f| *f != 0.0)
+        .expect("a withdrawal");
+    assert!((first + 500.0 / 900.0).abs() < 1e-6, "first draw {first}");
+
+    // Asked for 864 m³ over the day in 9 m³ steps, it gives the 500 m³ it
+    // has, stops, and the flow ledger closes to within a step's draw.
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&model(0.005)).expect("open");
+    sim.run();
+    let led = sim.ledgers();
+    assert!(led.network.error_percent.abs() < 1.8, "{:?}", led.network);
+    let last = sim.snapshots.last().expect("snapshots");
+    let left: f64 = last.node_volume.iter().sum();
+    assert!(left.abs() < 9.0, "still holds {left}");
+    let taken = sim.report().negative_out;
+    assert!((taken - 500.0).abs() < 9.0, "withdrew {taken}");
+}
+
+/// §4.1: two parcels on one vertex are each offered its whole supply, as
+/// the predecessor offers it. They can overdraw it between them, and the
+/// spec says so.
+#[test]
+fn parcels_sharing_a_vertex_do_not_divide_its_supply() {
+    let one = gw_withdrawal_model(0.02, 0.02);
+    let two = one
+        .replace(
+            "S1  G1  J1  2  0  100  0.5  0",
+            "S1  G1  J1  2  0  100  0.5  0\nS2  G1  J1  2  0  100  0.5  0",
+        )
+        .replace(
+            "S1  0.012  0.1  0.05  0.05  25  OUTLET",
+            "S1  0.012  0.1  0.05  0.05  25  OUTLET\nS2  0.012  0.1  0.05  0.05  25  OUTLET",
+        )
+        .replace("S1  90  20  0.3", "S1  90  20  0.3\nS2  90  20  0.3")
+        .replace(
+            "S1  AQ1  J1  100  0  1  0  0  0  0  *",
+            "S1  AQ1  J1  100  0  1  0  0  0  0  *\nS2  AQ1  J1  100  0  1  0  0  0  0  *",
+        )
+        .replace(
+            "S1  LATERAL  0 - 0.02",
+            "S1  LATERAL  0 - 0.02\nS2  LATERAL  0 - 0.02",
+        );
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&two).expect("open");
+    // One hour in, before the shared draw has moved the levels around.
+    while sim.snapshots.len() < 4 {
+        assert!(sim.step(), "the run ended early");
+    }
+    let flows: Vec<f64> = sim.snapshots[3]
+        .subcatch
+        .iter()
+        .map(|s| s.gw_flow)
+        .collect();
+    assert_eq!(flows.len(), 2);
+    assert!(
+        flows[0] < -0.01 && flows[0] == flows[1],
+        "each parcel is bounded alone: {flows:?}"
+    );
+}
+
 #[test]
 fn a_domain_guarded_expression_warns_once_and_reads_zero() {
     // sqrt of a negative argument is guarded to zero (§9.3): deep
@@ -6685,4 +6932,566 @@ fn a_mesh_model_is_served() {
         };
         assert!(err.to_string().contains("Manning"), "{err}");
     }
+}
+
+/// §3.2: re-routing runoff onto a plane that has no area keeps the water.
+///
+/// The routed share used to be deducted from the source plane and handed
+/// to nothing, so half the runoff left the model in either direction. The
+/// parcel routes to its outlet instead, which is the same model with
+/// `OUTLET` written.
+#[test]
+fn runoff_rerouted_to_a_plane_with_no_area_reaches_the_outlet() {
+    for (imperv, direction) in [(100.0, "PERVIOUS"), (0.0, "IMPERVIOUS")] {
+        let run = |route: &str| {
+            // No infiltration, so everything the source plane sheds is runoff.
+            let inp = runoff_model(imperv, 25.0, "HORTON")
+                .replace("25  OUTLET", &format!("25  {route}"))
+                .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0");
+            let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+            sim.run();
+            let surf = sim.ledgers().surface.expect("surface ledger");
+            (sim.report().inflow, surf.error_percent)
+        };
+        let (outlet, _) = run("OUTLET");
+        let (rerouted, error) = run(&format!("{direction}  50"));
+        assert!(outlet > 0.0);
+        assert!(
+            error.abs() < 0.01,
+            "{direction} at {imperv}% impervious leaves {error}% of the surface unaccounted"
+        );
+        assert_eq!(
+            rerouted, outlet,
+            "{direction} at {imperv}% impervious delivered {rerouted} m³, not {outlet}"
+        );
+    }
+}
+
+/// §3.2: where the receiving plane does have area, re-routing still
+/// happens. The guard above must not turn a declared re-routing off.
+#[test]
+fn runoff_rerouted_to_a_plane_with_area_still_crosses_it() {
+    for direction in ["PERVIOUS", "IMPERVIOUS"] {
+        let run = |route: &str| {
+            let inp = runoff_model(50.0, 25.0, "HORTON")
+                .replace("25  OUTLET", &format!("25  {route}"))
+                .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0");
+            let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+            sim.run();
+            let surf = sim.ledgers().surface.expect("surface ledger");
+            assert!(surf.error_percent.abs() < 0.01, "{}", surf.error_percent);
+            sim.report().inflow
+        };
+        let outlet = run("OUTLET");
+        let rerouted = run(&format!("{direction}  50"));
+        assert!(
+            (rerouted - outlet).abs() > 1e-6 * outlet,
+            "{direction} re-routing changed nothing: {rerouted} against {outlet}"
+        );
+    }
+}
+
+/// §3.2: the impervious plane is two sub-areas, with and without
+/// depression storage, and either one alone is somewhere to route to.
+#[test]
+fn runoff_is_rerouted_to_either_part_of_the_impervious_plane() {
+    for percent_without_storage in [0, 100] {
+        let run = |route: &str| {
+            let inp = runoff_model(50.0, 25.0, "HORTON")
+                .replace("25  OUTLET", &format!("{percent_without_storage}  {route}"))
+                .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0");
+            let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+            sim.run();
+            sim.report().inflow
+        };
+        let outlet = run("OUTLET");
+        let rerouted = run("IMPERVIOUS  50");
+        assert!(
+            (rerouted - outlet).abs() > 1e-6 * outlet,
+            "with {percent_without_storage}% of it lacking storage, \
+             re-routing changed nothing: {rerouted} against {outlet}"
+        );
+    }
+}
+
+// ── §10.1 evaporation change dates ──────────────────────────────────────
+
+/// Three rainless days over a tank of constant 10 000 m² surface, so the
+/// evaporated volume is the evaporated depth times ten thousand and
+/// nothing else moves the water.
+fn evaporating_tank(evaporation: &str, parcel: bool, files: &str) -> String {
+    let parcel = if parcel {
+        "
+[RAINGAGES]
+G1  INTENSITY  1:00  1.0  TIMESERIES  NORAIN
+
+[SUBCATCHMENTS]
+S1  G1  O1  1  0  50  0.5  0
+
+[SUBAREAS]
+S1  0.01  0.1  0.05  0.05  25  OUTLET
+
+[INFILTRATION]
+S1  3  0.5  4  7  0
+
+[TIMESERIES]
+NORAIN  0:00  0
+"
+    } else {
+        ""
+    };
+    format!(
+        "\
+[OPTIONS]
+FLOW_UNITS    CMS
+INFILTRATION  HORTON
+START_DATE    06/01/2024
+START_TIME    00:00
+END_DATE      06/04/2024
+END_TIME      00:00
+WET_STEP      07:00:00
+DRY_STEP      07:00:00
+ROUTING_STEP  300
+REPORT_STEP   06:00:00
+
+{files}
+{evaporation}
+
+[STORAGE]
+P1  0  10  5  FUNCTIONAL  0  0  10000  0  1
+
+[OUTFALLS]
+O1  9  FREE
+
+[WEIRS]
+W1  P1  O1  TRANSVERSE  9  3.3
+
+[XSECTIONS]
+W1  RECT_OPEN  1  1  0  0
+{parcel}"
+    )
+}
+
+/// Daily records whose evaporation is 2, 5 and 3 mm on the three days.
+fn three_unequal_days() -> Vec<hydra_engine_uds::model::DailyClimate> {
+    hydra_interop_swmm::climate::parse_climate_file(
+        "\
+STA  2024  6  1  30  20  2
+STA  2024  6  2  34  20  5
+STA  2024  6  3  26  20  3
+",
+    )
+    .expect("parse")
+}
+
+const FILE_EVAPORATION: &str = "\
+[EVAPORATION]
+FILE  1 1 1 1 1 1 1 1 1 1 1 1
+
+[TEMPERATURE]
+FILE  climate.txt";
+
+const HARGREAVES_EVAPORATION: &str = "\
+[EVAPORATION]
+TEMPERATURE
+
+[TEMPERATURE]
+FILE  climate.txt";
+
+/// The volume (m³) the network's water surfaces evaporated.
+fn network_evaporation(sim: &hydra_engine_uds::simulation::engine::Simulation) -> f64 {
+    sim.report_inputs().flow[7]
+}
+
+/// §10.1: with no surface compartment the climate state still advances.
+///
+/// It did not: the day was only ever turned by a parcel's own step, so a
+/// tank in a model with no parcels lost nothing to a climate file or to a
+/// temperature record, however long the run.
+#[test]
+fn a_model_with_no_parcels_still_evaporates_its_storage() {
+    let run = |evaporation: &str, parcel: bool| {
+        let inp = evaporating_tank(evaporation, parcel, "");
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&inp, three_unequal_days())
+                .expect("open");
+        sim.run();
+        network_evaporation(&sim)
+    };
+
+    // 2 + 5 + 3 mm over 10 000 m².
+    let from_file = run(FILE_EVAPORATION, false);
+    assert!(
+        (from_file - 100.0).abs() < 1e-6,
+        "the climate file evaporates 100 m³ and the tank lost {from_file}"
+    );
+    // A parcel that sheds nothing must not change what the tank loses.
+    assert!((run(FILE_EVAPORATION, true) - from_file).abs() < 1e-6);
+
+    let hargreaves = run(HARGREAVES_EVAPORATION, false);
+    assert!(hargreaves > 50.0, "Hargreaves took {hargreaves} m³");
+    assert!((run(HARGREAVES_EVAPORATION, true) - hargreaves).abs() < 1e-6);
+}
+
+/// A supplied series moves on in a model with no parcels too, and its new
+/// rate applies from its own timestamp. The first entry used to hold for
+/// the whole run.
+#[test]
+fn a_model_with_no_parcels_follows_its_evaporation_series() {
+    let inp = evaporating_tank(
+        "[EVAPORATION]
+TIMESERIES  EVP
+
+[TIMESERIES]
+EVP  0:00   1
+EVP  24:00  5",
+        false,
+        "",
+    );
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    // 1 + 5 + 5 mm over 10 000 m².
+    let lost = network_evaporation(&sim);
+    assert!((lost - 110.0).abs() < 1e-6, "lost {lost} m³, not 110");
+}
+
+/// A run replaying its hydrology from a file has no parcel step either,
+/// and evaporates its storage the same as the run that wrote the file.
+/// Past the file's end the clock is the model's own, and must still turn
+/// the day at midnight.
+#[test]
+fn a_replayed_run_still_evaporates_its_storage() {
+    let save = evaporating_tank(FILE_EVAPORATION, true, "[FILES]\nSAVE RUNOFF runoff.bin\n");
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open_with_climate(&save, three_unequal_days()).expect("open");
+    sim.run();
+    let mut whole = Vec::new();
+    assert!(hydra_interop_swmm::session::write_runoff(&sim, &mut whole).expect("write"));
+
+    // One record of 300 s, against a run of three days.
+    let mut short = b"SWMM5-RUNOFF".to_vec();
+    for v in [1i32, 0, 3, 1] {
+        short.extend_from_slice(&v.to_le_bytes());
+    }
+    for x in [300.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        short.extend_from_slice(&x.to_le_bytes());
+    }
+
+    let replay = evaporating_tank(FILE_EVAPORATION, true, "[FILES]\nUSE RUNOFF runoff.bin\n");
+    for (what, bytes) in [("whole", whole), ("short", short)] {
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&replay, three_unequal_days())
+                .expect("open");
+        hydra_interop_swmm::session::supply_runoff(&mut sim, &bytes).expect("supply");
+        sim.run();
+        let lost = network_evaporation(&sim);
+        assert!(
+            (lost - 100.0).abs() < 1e-6,
+            "replaying the {what} file lost {lost} m³, not 100"
+        );
+    }
+}
+
+/// §10.1: a hydrology step ends exactly at an evaporation-change date.
+///
+/// Seven-hour steps, after the first hour the gage's one record closes,
+/// land on none of the instants below by themselves. The saved runoff file
+/// carries each step's length, so it is where the boundaries can be read.
+#[test]
+fn hydrology_steps_end_at_evaporation_change_dates() {
+    // The instants, in hours, at which each hydrology step ended.
+    let step_ends = |evaporation: &str, edit: &dyn Fn(String) -> String| -> Vec<f64> {
+        let inp = edit(evaporating_tank(
+            evaporation,
+            true,
+            "[FILES]\nSAVE RUNOFF runoff.bin\n",
+        ));
+        let records = if evaporation.contains("climate.txt") {
+            three_unequal_days()
+        } else {
+            Vec::new()
+        };
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&inp, records).expect("open");
+        sim.run();
+        let mut bytes = Vec::new();
+        hydra_interop_swmm::session::write_runoff(&sim, &mut bytes).expect("write");
+        let mut t = 0.0;
+        // Twelve bytes of stamp, four counts, then nine floats a step.
+        bytes[28..]
+            .chunks_exact(36)
+            .map(|r| {
+                t += f64::from(f32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+                t / 3600.0
+            })
+            .collect()
+    };
+    let same = |inp: String| inp;
+
+    // Daily sources change at midnight.
+    let daily = [
+        1., 8., 15., 22., 24., 31., 38., 45., 48., 55., 62., 69., 72.,
+    ];
+    assert_eq!(step_ends(FILE_EVAPORATION, &same), daily);
+    assert_eq!(step_ends(HARGREAVES_EVAPORATION, &same), daily);
+
+    // A series changes where its value does: not at the entry that
+    // repeats the rate in force.
+    let series = "[EVAPORATION]
+TIMESERIES  EVP
+
+[TIMESERIES]
+EVP  0:00   1
+EVP  5:00   1
+EVP  10:00  4
+EVP  60:00  2";
+    assert_eq!(
+        step_ends(series, &same),
+        [1., 8., 10., 17., 24., 31., 38., 45., 52., 59., 60., 67., 74.]
+    );
+
+    // Dated entries stand at their own date and hour of the run.
+    let dated = "[EVAPORATION]
+TIMESERIES  EVP
+
+[TIMESERIES]
+EVP  06/01/2024  0:00   1
+EVP  06/01/2024  10:00  4
+EVP  06/03/2024  12:00  2";
+    assert_eq!(step_ends(dated, &same), step_ends(series, &same));
+
+    // Monthly averages change at the month boundary, here twelve hours
+    // in, and only where the two months differ.
+    let from_may = |inp: String| {
+        inp.replace("START_DATE    06/01/2024", "START_DATE    05/31/2024")
+            .replace("START_TIME    00:00", "START_TIME    12:00")
+            .replace("END_DATE      06/04/2024", "END_DATE      06/01/2024")
+    };
+    let untouched = [1., 8., 15.];
+    assert_eq!(
+        step_ends("[EVAPORATION]\nMONTHLY 1 1 1 1 1 2 1 1 1 1 1 1", &from_may),
+        [1., 8., 12.]
+    );
+    assert_eq!(
+        step_ends("[EVAPORATION]\nMONTHLY 1 1 1 1 1 1 2 1 1 1 1 1", &from_may),
+        untouched
+    );
+    // Over New Year the next month belongs to the next year.
+    let from_december = |inp: String| {
+        inp.replace("START_DATE    06/01/2024", "START_DATE    12/31/2024")
+            .replace("START_TIME    00:00", "START_TIME    12:00")
+            .replace("END_DATE      06/04/2024", "END_DATE      01/01/2025")
+    };
+    assert_eq!(
+        step_ends(
+            "[EVAPORATION]\nMONTHLY 2 1 1 1 1 1 1 1 1 1 1 1",
+            &from_december
+        ),
+        [1., 8., 12.]
+    );
+    // A monthly adjustment moves a constant rate the same way.
+    assert_eq!(
+        step_ends(
+            "[EVAPORATION]
+CONSTANT 1
+
+[ADJUSTMENTS]
+EVAPORATION 0 0 0 0 0 1 0 0 0 0 0 0",
+            &from_may
+        ),
+        [1., 8., 12.]
+    );
+    // And a constant one changes nowhere.
+    assert_eq!(step_ends("[EVAPORATION]\nCONSTANT 1", &from_may), untouched);
+}
+
+/// The rate a step applies is the rate of the day it starts in.
+///
+/// The surface used to read the rate before turning the day, so the first
+/// step of every day evaporated at the day before's.
+#[test]
+fn the_first_step_of_a_day_evaporates_at_that_days_rate() {
+    // A closed depression 50 mm deep under 20 mm of water: nothing runs
+    // off and nothing infiltrates, so the surface loses what evaporates.
+    let inp = evaporating_tank(FILE_EVAPORATION, true, "")
+        .replace("END_DATE      06/04/2024", "END_DATE      06/03/2024")
+        .replace("0.05  0.05  25  OUTLET", "50  50  25  OUTLET")
+        .replace("S1  3  0.5  4  7  0", "S1  0  0  4  7  0")
+        .replace("NORAIN  0:00  0", "NORAIN  0:00  20\nNORAIN  1:00  0");
+    let (mut sim, _, _) =
+        hydra_interop_swmm::session::open_with_climate(&inp, three_unequal_days()).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    // 2 mm then 5 mm, over one hectare.
+    let lost = surface[2];
+    assert!(
+        (lost - 70.0).abs() < 1e-6,
+        "the surface lost {lost} m³, not 70"
+    );
+}
+
+// ── §3.1 evaporation and infiltration share one supply ──────────────────
+
+/// §3.1/§3.3: evaporation takes the water on the plane first and
+/// infiltration is limited to what is left.
+///
+/// Under light rain on dry ground both used to be granted the whole
+/// supply: 2 mm fell, 2 mm infiltrated, and 1 mm evaporated as well.
+#[test]
+fn evaporation_and_infiltration_do_not_claim_the_same_rain() {
+    let run = |evaporation: &str| {
+        // 1 mm/h for two hours on 2 ha, far below the infiltration capacity.
+        let inp = format!("{}\n{evaporation}", runoff_model(0.0, 1.0, "HORTON"));
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        let surface = sim.report_inputs().surface.expect("surface ledger");
+        assert!(
+            surface[8].abs() < 1e-9,
+            "{evaporation:?} leaves {}% unaccounted",
+            surface[8]
+        );
+        (surface[2], surface[3])
+    };
+    // 12 mm/day is half the rain: 20 m³ evaporates and 20 m³ soaks in.
+    let (evaporated, infiltrated) = run("[EVAPORATION]\nCONSTANT 12\nDRY_ONLY NO");
+    assert!((evaporated - 20.0).abs() < 1e-9, "{evaporated}");
+    assert!((infiltrated - 20.0).abs() < 1e-9, "{infiltrated}");
+    // More evaporation than rain leaves infiltration nothing.
+    let (evaporated, infiltrated) = run("[EVAPORATION]\nCONSTANT 48\nDRY_ONLY NO");
+    assert!((evaporated - 40.0).abs() < 1e-9, "{evaporated}");
+    assert_eq!(infiltrated, 0.0);
+    // And with none, infiltration takes it all.
+    let (evaporated, infiltrated) = run("");
+    assert_eq!(evaporated, 0.0);
+    assert!((infiltrated - 40.0).abs() < 1e-9, "{infiltrated}");
+}
+
+/// §3.1: what evaporates from runoff re-routed onto the other plane is
+/// booked. The receiving plane evaporated it, and the ledger did not say so.
+#[test]
+fn evaporation_of_rerouted_runoff_is_booked() {
+    let mut errors = Vec::new();
+    // The source plane is the rough one, so it is still shedding when the
+    // receiving plane has run dry and has only that water to evaporate.
+    for (direction, roughness) in [("PERVIOUS", "0.1  0.012"), ("IMPERVIOUS", "0.012  0.1")] {
+        let inp = runoff_model(50.0, 25.0, "HORTON")
+            .replace("S1  0.012  0.1", &format!("S1  {roughness}"))
+            .replace("25  OUTLET", &format!("25  {direction}  100"))
+            .replace("S1  20  5  4  7  0", "S1  0  0  4  7  0")
+            + "\n[EVAPORATION]\nCONSTANT 100\nDRY_ONLY NO\n";
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        let error = sim.report_inputs().surface.expect("surface ledger")[8];
+        errors.push((direction, error));
+    }
+    assert!(errors.iter().all(|(_, e)| e.abs() < 1e-6), "{errors:?}");
+}
+
+/// §3.1/§3.3: water standing on the plane is shared the same way. Both
+/// draw on it at their own rates while it lasts, and the step that empties
+/// it gives evaporation its share before infiltration takes the rest.
+#[test]
+fn evaporation_and_infiltration_share_ponded_water() {
+    // 40 mm falls on a depression that sheds none of it. Infiltration
+    // takes 5 mm/h and evaporation 2 mm/h, so the water is gone within the
+    // run and five sevenths of it went into the ground.
+    let inp = runoff_model(0.0, 20.0, "HORTON")
+        .replace(
+            "WET_STEP      0:05:00",
+            "WET_STEP      0:05:00\nDRY_STEP      0:05:00",
+        )
+        .replace("0.05  0.05  25  OUTLET", "50  50  25  OUTLET")
+        .replace("S1  20  5  4  7  0", "S1  5  5  4  7  0")
+        + "\n[EVAPORATION]\nCONSTANT 48\nDRY_ONLY NO\n";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let report = sim.report_inputs();
+    let surface = report.surface.expect("surface ledger");
+    let (evaporated, infiltrated) = (surface[2], surface[3]);
+    assert!(
+        (evaporated + infiltrated - 800.0).abs() < 1e-6,
+        "{evaporated} m³ evaporated and {infiltrated} m³ infiltrated of 800"
+    );
+    // Within one five-minute step's evaporation of the even share.
+    let share = 800.0 * 2.0 / 7.0;
+    assert!(
+        (evaporated - share).abs() < 2.0 / 12.0 / 1000.0 * 20_000.0,
+        "{evaporated} m³ evaporated, not about {share}"
+    );
+    // The one parcel's own totals are the whole surface's.
+    let parcel = report.parcel_totals[0];
+    assert!((parcel.evap - evaporated).abs() < 1e-9, "{}", parcel.evap);
+    assert!(
+        (parcel.infil - infiltrated).abs() < 1e-9,
+        "{}",
+        parcel.infil
+    );
+}
+
+/// §3.2/§3.3: a pervious plane receiving re-routed runoff infiltrates it,
+/// and the ledger still closes with evaporation drawing on it too.
+#[test]
+fn rerouted_runoff_that_infiltrates_closes_the_surface_ledger() {
+    let inp = runoff_model(50.0, 25.0, "HORTON").replace("25  OUTLET", "25  PERVIOUS  100")
+        + "\n[EVAPORATION]\nCONSTANT 24\nDRY_ONLY NO\n";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    assert!(surface[3] > 0.0, "nothing infiltrated: {surface:?}");
+    assert!(surface[8].abs() < 1e-6, "{}% unaccounted", surface[8]);
+}
+
+/// §3.4: a trench's evaporation, exfiltration and drain cannot take more
+/// than its storage holds, so the surface ledger closes over wet and dry
+/// spells alike.
+#[test]
+fn a_trench_drying_out_under_evaporation_closes_the_surface_ledger() {
+    let inp = runoff_model(100.0, 20.0, "HORTON")
+        .replace("END_DATE      06/01/2024", "END_DATE      06/15/2024")
+        + "
+[EVAPORATION]
+CONSTANT 6
+DRY_ONLY NO
+
+[LID_CONTROLS]
+T1  IT
+T1  SURFACE  50   0     0.1  1  5
+T1  STORAGE  500  0.75  2    0
+T1  DRAIN    0    0.5   0    6
+
+[LID_USAGE]
+S1  T1  1  2000  10  0  100  0
+";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    assert!(surface[2] > 0.0 && surface[3] > 0.0, "{surface:?}");
+    assert!(surface[8].abs() < 1e-6, "{}% unaccounted", surface[8]);
+}
+
+/// §3.4: a swale without Green–Ampt soil infiltrates at the parcel's native
+/// rate. What evaporation leaves on the pervious plane limits that plane,
+/// not the swale, which holds water of its own.
+#[test]
+fn evaporation_off_the_plane_does_not_limit_a_swale() {
+    // Evaporation of 2 mm/h takes all of a 1 mm/h rain off the plane, so
+    // whatever infiltrates did so under the swale.
+    let inp = runoff_model(0.0, 1.0, "HORTON")
+        + "
+[EVAPORATION]
+CONSTANT 48
+DRY_ONLY NO
+
+[LID_CONTROLS]
+V1  VS
+V1  SURFACE  300  0  0.1  1  3
+
+[LID_USAGE]
+S1  V1  1  2000  10  0  0  0
+";
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    let surface = sim.report_inputs().surface.expect("surface ledger");
+    assert!(surface[3] > 0.0, "nothing infiltrated: {surface:?}");
+    assert!(surface[8].abs() < 1e-6, "{}% unaccounted", surface[8]);
 }

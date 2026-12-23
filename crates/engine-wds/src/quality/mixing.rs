@@ -110,7 +110,9 @@ pub(super) fn update_tank_mix(
                     *mix_conc = (*mix_conc * *mix_vol + w_in + *stag_conc * v_t) / denom;
                 }
                 *stag_vol = (*stag_vol - v_t).max(0.0);
-                *mix_vol = (v_mz + v_t + v_net).max(0.0);
+                // Step 3: grouped so that v_t = -v_net leaves a full zone
+                // exactly full, which the filling branch relies on.
+                *mix_vol = (*mix_vol + (v_t + v_net)).clamp(0.0, v_mz);
             }
 
             // §6.7.2: apply bulk reactions to each zone after mixing.
@@ -393,5 +395,160 @@ mod tests {
             &mut tq, &net, &tank, 0.0, 10.0, 10.0, 0.0, 0.0, 1.0, 0.0, 1.0, false, &mut mb, false,
         );
         approx::assert_abs_diff_eq!(c_out, 5000.0 / 1010.0, epsilon = 1e-12);
+    }
+
+    /// Drives a two-compartment tank, 0.8 full with a mixing zone of 0.3,
+    /// through `(v_in, v_out, steps)` phases and checks, after every sub-step,
+    /// that its stored volume and mass equal what has gone in less what has come
+    /// out. Returns `(mix_vol, mix_conc, stag_vol, stag_conc)`. All volumes are
+    /// fractions of the full tank.
+    fn run_two_comp(phases: &[(f64, f64, usize)]) -> (f64, f64, f64, f64) {
+        let (net, _, _) = crate::test_support::TestNetworkBuilder::new()
+            .reservoir("R1", 100.0)
+            .tank_with_mixing(
+                "T1",
+                0.0,
+                10.0,
+                0.0,
+                10.0,
+                20.0,
+                crate::MixModel::TwoCompartment,
+                0.3,
+            )
+            .hw_pipe("P1", "R1", "T1", 100.0, 12.0, 100.0)
+            .build();
+        let crate::NodeKind::Tank(tank) = &net.nodes[1].kind else {
+            panic!("expected a tank")
+        };
+        let v_max = tank.volume_from_level(tank.max_level, &net.curves);
+        let v_mz = tank.mix_fraction * v_max;
+
+        let c_in = 7.0;
+        let mut volume = 0.8 * v_max;
+        let mut mass = 4.0 * v_mz + (volume - v_mz);
+        let (mut mv, mut mc, mut sv, mut sc) = (v_mz, 4.0, volume - v_mz, 1.0);
+        let mut mb = MassBalance::default();
+        for &(f_in, f_out, steps) in phases {
+            let (v_in, v_out) = (f_in * v_max, f_out * v_max);
+            for _ in 0..steps {
+                let mut tq = Some(TankQuality::TwoComp {
+                    mix_vol: mv,
+                    mix_conc: mc,
+                    stag_vol: sv,
+                    stag_conc: sc,
+                });
+                let c_out = update_tank_mix(
+                    &mut tq,
+                    &net,
+                    tank,
+                    c_in,
+                    v_in,
+                    v_out,
+                    v_in - v_out,
+                    0.0,
+                    1.0,
+                    0.0,
+                    1.0,
+                    false,
+                    &mut mb,
+                    false,
+                );
+                let Some(TankQuality::TwoComp {
+                    mix_vol,
+                    mix_conc,
+                    stag_vol,
+                    stag_conc,
+                }) = tq
+                else {
+                    panic!("expected two compartments")
+                };
+                (mv, mc, sv, sc) = (mix_vol, mix_conc, stag_vol, stag_conc);
+
+                volume += v_in - v_out;
+                mass += c_in * v_in - c_out * v_out;
+                approx::assert_abs_diff_eq!(mv + sv, volume, epsilon = 1e-9 * v_max);
+                approx::assert_abs_diff_eq!(mc * mv + sc * sv, mass, epsilon = 1e-9 * v_max);
+                // The stagnant zone holds water only while the mixing zone is
+                // exactly full: an ulp short would discard it at zero net flow.
+                if sv > 0.0 {
+                    assert_eq!(mv, v_mz);
+                }
+            }
+        }
+        (mv / v_max, mc, sv / v_max, sc)
+    }
+
+    #[test]
+    fn two_comp_drain_through_mixing_zone_conserves_mass() {
+        // The stagnant 0.5 runs out part-way through step 8, after which the
+        // mixing zone itself drains.
+        let (mix_vol, _, stag_vol, _) = run_two_comp(&[(0.02, 0.09, 10)]);
+        approx::assert_abs_diff_eq!(mix_vol, 0.1, epsilon = 1e-9);
+        assert_eq!(stag_vol, 0.0);
+    }
+
+    #[test]
+    fn two_comp_drain_and_refill_conserves_mass() {
+        // Drain to 0.1, refill to 0.6 (past the zone's capacity), stand at zero
+        // net flow, then draw part of the stagnant zone back.
+        let (mix_vol, mix_conc, stag_vol, stag_conc) = run_two_comp(&[
+            (0.0, 0.07, 10),
+            (0.06, 0.01, 10),
+            (0.03, 0.03, 3),
+            (0.0, 0.05, 2),
+        ]);
+        approx::assert_abs_diff_eq!(mix_vol, 0.3, epsilon = 1e-9);
+        approx::assert_abs_diff_eq!(stag_vol, 0.2, epsilon = 1e-9);
+        assert!(mix_conc < 7.0 && stag_conc < mix_conc);
+
+        // The same cycle drained into the mixing zone a second time.
+        let (mix_vol, _, stag_vol, _) =
+            run_two_comp(&[(0.0, 0.07, 10), (0.06, 0.01, 10), (0.0, 0.05, 9)]);
+        approx::assert_abs_diff_eq!(mix_vol, 0.15, epsilon = 1e-9);
+        assert_eq!(stag_vol, 0.0);
+    }
+
+    #[test]
+    fn two_comp_stagnant_draw_leaves_mixing_zone_exactly_full() {
+        // Whether a sum rounds depends on the step, so sweep many of them. Each
+        // draws on the stagnant zone alone, then stands at zero net flow, which
+        // would discard that zone if the mixing zone were an ulp short.
+        for i in 1..=50 {
+            let out = 0.0097 * f64::from(i);
+            let (_, _, stag_vol, _) = run_two_comp(&[(0.0, out, 1), (0.01, 0.01, 1)]);
+            approx::assert_abs_diff_eq!(stag_vol, 0.5 - out, epsilon = 1e-9);
+        }
+    }
+
+    #[test]
+    fn two_comp_overdrawn_mixing_zone_stops_at_empty() {
+        // §6.7.2: the mixing-zone volume is floored at zero.
+        let tank = Tank {
+            min_level: 0.0,
+            max_level: 10.0,
+            initial_level: 1.0,
+            diameter: 10.0,
+            min_volume: 0.0,
+            volume_curve: None,
+            mix_model: crate::MixModel::TwoCompartment,
+            mix_fraction: 0.5,
+            bulk_coeff: 0.0,
+            overflow: false,
+        };
+        let (net, _, _) = crate::test_support::TestNetworkBuilder::new()
+            .reservoir("R1", 1.0)
+            .build();
+        let mut tq = Some(TankQuality::TwoComp {
+            mix_vol: 5.0,
+            mix_conc: 2.0,
+            stag_vol: 0.0,
+            stag_conc: 2.0,
+        });
+        let mut mb = MassBalance::default();
+        let c = update_tank_mix(
+            &mut tq, &net, &tank, 0.0, 0.0, 6.0, -6.0, 0.0, 1.0, 0.0, 1.0, false, &mut mb, false,
+        );
+        assert_eq!(c, 2.0);
+        assert!(matches!(tq, Some(TankQuality::TwoComp { mix_vol, .. }) if mix_vol == 0.0));
     }
 }
