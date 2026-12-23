@@ -1385,6 +1385,145 @@ C1  CIRCULAR  1.0  0  0  0
         );
     }
 
+    /// Rain on a two-cell mesh, ending at `end` and reporting every five
+    /// minutes from 00:15.
+    fn mesh_model(end: &str) -> Vec<u8> {
+        format!(
+            "\
+[OPTIONS]
+FLOW_UNITS         CMS
+START_DATE         01/01/2020
+START_TIME         00:00
+REPORT_START_DATE  01/01/2020
+REPORT_START_TIME  00:15
+END_DATE           01/01/2020
+END_TIME           {end}
+REPORT_STEP        00:05:00
+ROUTING_STEP       10
+
+[RAINGAGES]
+RG1  INTENSITY  0:05  1.0  TIMESERIES  TS1
+
+[TIMESERIES]
+TS1  0:00  50.0
+TS1  2:00  50.0
+
+[JUNCTIONS]
+J1  100  2
+
+[OUTFALLS]
+O1  99  FREE
+
+[CONDUITS]
+C1  J1  O1  100  0.013  0  0
+
+[XSECTIONS]
+C1  CIRCULAR  0.5  0  0  0
+
+[2D_OPTIONS]
+RAINFALL_MODE  SYSTEM
+
+[2D_VERTICES]
+0  0  102.0
+1  0  102.0
+1  1  102.0
+0  1  102.0
+
+[2D_TRIANGLES]
+0  1  2  0.05
+0  2  3  0.05
+
+[2D_VERTEX_NODE_MAP]
+0  J1  0.65  0.05
+"
+        )
+        .into_bytes()
+    }
+
+    /// Run the project as the queue does, to the end or until it has
+    /// simulated `cancel_at` seconds, where it is cancelled and its
+    /// checkpoint kept.
+    fn run_mesh(app_data: &std::path::Path, resume: bool, cancel_at: Option<f64>) {
+        let opened = open_run(app_data, RUN_PROJECT, None, resume).expect("opens");
+        let inputs = opened.context.inputs.clone();
+        let reached = std::cell::Cell::new(0.0);
+        let (es, err, _, _) = run_sim_loops(
+            opened.es,
+            Some(results_path_for(app_data, RUN_PROJECT, None)),
+            opened.context,
+            |_, simulated, _, _, _| reached.set(simulated),
+            || cancel_at.is_some_and(|at| reached.get() >= at),
+        );
+        if cancel_at.is_some() {
+            assert!(matches!(err, Some(RunLoopError::Cancelled)), "{err:?}");
+            write_interrupted_checkpoint(app_data, &es, RUN_PROJECT, None, &inputs);
+        } else {
+            assert!(err.is_none(), "{err:?}");
+        }
+    }
+
+    /// A resumed run's network results hold every period and its surface
+    /// only those after the resume. Read by one index, the surface showed
+    /// at the wrong times.
+    #[test]
+    fn a_resumed_run_says_how_many_periods_its_surface_is_missing() {
+        use super::super::{simulation::surface_results_path, uds_surface::surface_meta_of};
+
+        // Never cancelled, then cancelled before the first instant (at
+        // 900 s), just after it, in the middle, and before the last.
+        for (cancel_at, leading) in [
+            (None, 0),
+            (Some(300.0), 0),
+            (Some(1000.0), 1),
+            (Some(1900.0), 4),
+            (Some(3400.0), 9),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            drainage_project(dir.path(), None, &mesh_model("01:00"));
+            run_mesh(dir.path(), false, cancel_at);
+            if cancel_at.is_some() {
+                run_mesh(dir.path(), true, None);
+            }
+
+            let out = results_path_for(dir.path(), RUN_PROJECT, None);
+            let sidecar = surface_results_path(&out);
+            let meta = surface_meta_of(&sidecar, &out, None).expect("surface meta");
+            assert_eq!(meta.leading_periods, leading, "cancelled at {cancel_at:?}");
+            let network = hydra::swmm::out_reader::read_metadata(&out).expect("network");
+            assert_eq!(network.n_periods, 10);
+            assert_eq!(meta.leading_periods + meta.periods, 10);
+
+            // What the number is for: the paired records share their time.
+            let surface = hydra::swmm::out_reader::OverlandResults::open(&sidecar).unwrap();
+            for i in 0..surface.periods {
+                let at = surface.start_epoch + surface.record(i).unwrap().t;
+                let period = network.period_epoch_s(leading as usize + i);
+                assert!(
+                    (at - period).abs() < 1e-3,
+                    "record {i}: {at} beside {period}"
+                );
+            }
+        }
+    }
+
+    /// Resumed after its last instant, a run leaves a finished surface with
+    /// no records. That is an answer, not an error.
+    #[test]
+    fn a_run_resumed_after_its_last_period_has_an_empty_surface() {
+        use super::super::{simulation::surface_results_path, uds_surface::surface_meta_of};
+
+        let dir = tempfile::tempdir().unwrap();
+        // The run goes on for four minutes after the last instant.
+        drainage_project(dir.path(), None, &mesh_model("01:04"));
+        run_mesh(dir.path(), false, Some(3700.0));
+        run_mesh(dir.path(), true, None);
+
+        let out = results_path_for(dir.path(), RUN_PROJECT, None);
+        let meta =
+            surface_meta_of(&surface_results_path(&out), &out, None).expect("an empty surface");
+        assert_eq!((meta.periods, meta.leading_periods), (0, 0));
+    }
+
     /// A checkpoint kept by an older version has no hash beside it, so
     /// nobody can say which model its first part used.
     #[test]

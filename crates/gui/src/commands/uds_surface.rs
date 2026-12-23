@@ -67,6 +67,12 @@ pub struct SurfaceMetaDto {
     pub periods: u32,
     pub report_step_s: f64,
     pub first_report_t_s: f64,
+    /// Network reporting periods before the first surface record. A
+    /// resumed run writes a surface only for what it simulated itself,
+    /// while its network results hold every period, so surface record `i`
+    /// shows network period `leading_periods + i`. Zero for a run that was
+    /// never resumed, and for a surface with no records.
+    pub leading_periods: u32,
     /// The engine's surface catalog with this run's sampled SI ranges,
     /// in presentation order — the period payload's column order.
     pub variables: Vec<GenericVariableDto>,
@@ -81,10 +87,28 @@ fn sample_indexes(n: usize, budget: usize) -> Vec<usize> {
     }
 }
 
+/// The [`SurfaceMetaDto::leading_periods`] of a sidecar beside the network
+/// results at `out_path`. The two files are paired by time, never by index
+/// (§12.3).
+///
+/// The time is the first record's own. A sidecar written before the header
+/// stated a resume's first instant gives the whole run's there.
+fn leading_periods_of(surface: &OverlandResults, out_path: &Path) -> Result<u32, String> {
+    if surface.periods == 0 {
+        return Ok(0);
+    }
+    let first = surface.record(0).map_err(|e| e.to_string())?;
+    let network = hydra::swmm::out_reader::read_metadata(out_path).map_err(|e| e.to_string())?;
+    let gap_s = surface.start_epoch + first.t - network.start_epoch_s;
+    // A negative count saturates to zero.
+    Ok((gap_s / surface.report_step).round() as u32)
+}
+
 /// The meta for a sidecar on disk: counts, clock, and the catalog with
-/// sampled ranges.
+/// sampled ranges. `out_path` is the network results it sits beside.
 pub(crate) fn surface_meta_of(
     path: &Path,
+    out_path: &Path,
     net: Option<&hydra::uds::model::Network>,
 ) -> Result<SurfaceMetaDto, String> {
     let r = OverlandResults::open(path)?;
@@ -149,6 +173,7 @@ pub(crate) fn surface_meta_of(
         periods: r.periods as u32,
         report_step_s: r.report_step,
         first_report_t_s: r.first_report_t,
+        leading_periods: leading_periods_of(&r, out_path)?,
         variables,
     })
 }
@@ -289,17 +314,24 @@ fn encode_surface_period(rec: &hydra::swmm::out_reader::OverlandRecord) -> Vec<u
     out
 }
 
-/// The target's sidecar path, or `None` when it has none (never run,
+/// A target's sidecar, and the network results it sits beside.
+struct Sidecar {
+    path: std::path::PathBuf,
+    out_path: std::path::PathBuf,
+}
+
+/// The target's sidecar, or `None` when it has none (never run,
 /// not a mesh model, or a wds project — none of which write one).
 fn sidecar_for(
     app: &tauri::AppHandle,
     project_id: &str,
     scenario_id: Option<&str>,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<Option<Sidecar>, String> {
     validate_target_ids(project_id, scenario_id)?;
     let app_data = app_data_dir(app)?;
-    let path = surface_results_path(&results_path_for(&app_data, project_id, scenario_id));
-    Ok(path.exists().then_some(path))
+    let out_path = results_path_for(&app_data, project_id, scenario_id);
+    let path = surface_results_path(&out_path);
+    Ok(path.exists().then_some(Sidecar { path, out_path }))
 }
 
 /// Surface result metadata for a project or scenario, or `None` when the
@@ -313,9 +345,9 @@ pub fn load_surface_meta(
     scenario_id: Option<String>,
 ) -> Result<Option<SurfaceMetaDto>, String> {
     match sidecar_for(&app, &project_id, scenario_id.as_deref())? {
-        Some(path) => {
+        Some(Sidecar { path, out_path }) => {
             let net = mesh_network_for(&app, &state, &project_id, scenario_id.as_deref())?;
-            surface_meta_of(&path, net.as_deref()).map(Some)
+            surface_meta_of(&path, &out_path, net.as_deref()).map(Some)
         }
         None => Ok(None),
     }
@@ -335,12 +367,14 @@ pub fn load_surface_geometry(
     scenario_id: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     match sidecar_for(&app, &project_id, scenario_id.as_deref())? {
-        Some(path) => surface_geometry_of(&path).map(tauri::ipc::Response::new),
+        Some(Sidecar { path, .. }) => surface_geometry_of(&path).map(tauri::ipc::Response::new),
         None => Err("this target has no surface results".into()),
     }
 }
 
-/// One instant's surface values, by period index (binary, see above).
+/// One instant's surface values, by the sidecar's own record index (binary,
+/// see above). That is not the network's period index on a resumed run:
+/// see [`SurfaceMetaDto::leading_periods`].
 #[tauri::command(async)]
 pub fn load_surface_period(
     app: tauri::AppHandle,
@@ -349,7 +383,9 @@ pub fn load_surface_period(
     period: u32,
 ) -> Result<tauri::ipc::Response, String> {
     match sidecar_for(&app, &project_id, scenario_id.as_deref())? {
-        Some(path) => surface_period_of(&path, period as usize).map(tauri::ipc::Response::new),
+        Some(Sidecar { path, .. }) => {
+            surface_period_of(&path, period as usize).map(tauri::ipc::Response::new)
+        }
         None => Err("this target has no surface results".into()),
     }
 }
@@ -454,13 +490,25 @@ mod tests {
                      [JUNCTIONS]\nJ1 9 4 0 0 0\n[OUTFALLS]\nO1 8 FREE\n\
                      [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n\
                      [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n";
+        finished_run(model, dir)
+    }
+
+    /// Run `model`, writing the sidecar it returns and, beside it, the
+    /// network results at [`network_beside`].
+    fn finished_run(model: &str, dir: &Path) -> std::path::PathBuf {
         let (mut sim, _, _) = hydra::swmm::session::open(model).expect("open");
         let path = dir.join("results.2d.out");
-        let sink = Box::new(std::fs::File::create(&path).expect("create"));
-        hydra::swmm::session::begin_overland_results(&mut sim, sink).expect("begin");
+        let create = |p: &Path| Box::new(std::fs::File::create(p).expect("create"));
+        hydra::swmm::session::begin_results(&mut sim, create(&network_beside(&path)), true)
+            .expect("begin network");
+        hydra::swmm::session::begin_overland_results(&mut sim, create(&path)).expect("begin");
         sim.run();
         sim.finish_results().expect("finish");
         path
+    }
+
+    fn network_beside(sidecar: &Path) -> std::path::PathBuf {
+        sidecar.with_file_name("results.out")
     }
 
     /// The same little mesh model, declaring a pollutant, so its run
@@ -477,13 +525,7 @@ mod tests {
          [XSECTIONS]\nC1 CIRCULAR 1 0 0 0\n";
 
     fn polluted_sidecar(dir: &Path) -> std::path::PathBuf {
-        let (mut sim, _, _) = hydra::swmm::session::open(POLLUTED_MODEL).expect("open");
-        let path = dir.join("polluted.2d.out");
-        let sink = Box::new(std::fs::File::create(&path).expect("create"));
-        hydra::swmm::session::begin_overland_results(&mut sim, sink).expect("begin");
-        sim.run();
-        sim.finish_results().expect("finish");
-        path
+        finished_run(POLLUTED_MODEL, dir)
     }
 
     /// hydra-common §6.3: a pollutant's series is named by the model, so
@@ -494,7 +536,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = polluted_sidecar(dir.path());
         let (net, _) = hydra::swmm::objects::parse_network(POLLUTED_MODEL);
-        let meta = surface_meta_of(&path, Some(&net)).expect("meta");
+        let meta = surface_meta_of(&path, &network_beside(&path), Some(&net)).expect("meta");
         let ids: Vec<&str> = meta.variables.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["depth", "elevation", "speed", "pollutant:TSS"]);
         let tss = meta.variables.last().expect("the pollutant series");
@@ -524,12 +566,12 @@ mod tests {
         let (mut net, _) = hydra::swmm::objects::parse_network(POLLUTED_MODEL);
         let extra = net.constituents[0].clone();
         net.constituents.push(extra);
-        let meta = surface_meta_of(&path, Some(&net)).expect("meta");
+        let meta = surface_meta_of(&path, &network_beside(&path), Some(&net)).expect("meta");
         let ids: Vec<&str> = meta.variables.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, fixed, "a changed pollutant list publishes neither");
 
         // And with no model to ask at all.
-        let meta = surface_meta_of(&path, None).expect("meta");
+        let meta = surface_meta_of(&path, &network_beside(&path), None).expect("meta");
         let ids: Vec<&str> = meta.variables.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, fixed);
     }
@@ -581,7 +623,12 @@ mod tests {
     #[test]
     fn meta_carries_the_engine_catalog_with_sampled_ranges() {
         let dir = tempfile::tempdir().unwrap();
-        let meta = surface_meta_of(&sidecar(dir.path()), None).expect("meta");
+        let path = sidecar(dir.path());
+        let meta = surface_meta_of(&path, &network_beside(&path), None).expect("meta");
+        assert_eq!(meta.leading_periods, 0, "this run was never resumed");
+        // The frontend's `SurfaceMeta` reads it by this name.
+        let json = serde_json::to_value(&meta).expect("json");
+        assert_eq!(json["leadingPeriods"], 0);
         assert_eq!(meta.n_vertices, 4);
         assert_eq!(meta.n_cells, 2);
         assert!(meta.periods > 0);
@@ -593,6 +640,38 @@ mod tests {
         assert!(depth.quantity.is_some(), "quantity resolved for display");
         // Elevation sits at the terrain's scale, never collapsed to 0..0.
         assert!(meta.variables[1].max >= 10.0);
+    }
+
+    /// Make `path` the sidecar an older resumed run left: the first record
+    /// is gone, and the header still states the whole run's first instant.
+    fn drop_first_record(path: &Path) {
+        let r = OverlandResults::open(path).expect("open");
+        let mut bytes = std::fs::read(path).expect("read");
+        // §14.16: six u32 and three f64, the geometry, then equal records
+        // and an eight-byte epilog that opens with their count.
+        let head = 24 + 24 + 24 * r.verts.len() + 12 * r.cells.len() + 4 * r.point_cells.len();
+        let record = (bytes.len() - head - 8) / r.periods;
+        bytes.drain(head..head + record);
+        let epilog = bytes.len() - 8;
+        bytes[epilog..epilog + 4].copy_from_slice(&(r.periods as i32 - 1).to_le_bytes());
+        std::fs::write(path, bytes).expect("write");
+    }
+
+    /// Sidecars written before the header stated a resume's own first
+    /// instant are still on disk. Their records say when they start and
+    /// their header does not, so the records are what place them.
+    #[test]
+    fn an_older_resumed_sidecar_is_placed_by_its_records_not_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sidecar(dir.path());
+        drop_first_record(&path);
+
+        let r = OverlandResults::open(&path).expect("open");
+        assert_eq!(r.first_report_t, 300.0, "the whole run's first instant");
+        assert_eq!(r.record(0).expect("record").t, 600.0, "a later start");
+
+        let meta = surface_meta_of(&path, &network_beside(&path), None).expect("meta");
+        assert_eq!((meta.leading_periods, meta.periods), (1, 1));
     }
 
     #[test]

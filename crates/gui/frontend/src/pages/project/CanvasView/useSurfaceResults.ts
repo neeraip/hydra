@@ -273,26 +273,25 @@ export function useSurfaceResults({
     resultMetaKey,
   ]);
 
-  // One instant's values, on the shared timeline index. The sidecar is
-  // written at the same reporting instants as results.out, so the same
-  // period index addresses both.
+  // The timeline counts the network's periods. Which of the surface's
+  // records that is, `surfaceRecordAt` decides.
+  const record =
+    meta == null || period == null ? null : surfaceRecordAt(meta, period);
+  // At an instant the run wrote no surface for, the mesh is shown as it is
+  // before a run. Its variables are withheld with its values, so the
+  // legend does not name a depth over a picture of the ground.
+  const shownMeta = period != null && record == null ? null : meta;
+
+  // One instant's values.
   useEffect(() => {
-    if (!projectId || !target || meta == null || period == null) {
+    if (!projectId || !target || meta == null || record == null) {
       // Same reason as above: an empty timeline must not leave the last
       // instant painted on the mesh.
       if (target) setPeriodData(target, null);
       return;
     }
     let cancelled = false;
-    // The network timeline can carry more periods than the surface if a
-    // run was interrupted mid-instant; clamp rather than surface an
-    // out-of-range refusal as a toast.
-    const p = Math.min(period, meta.periods - 1);
-    if (p < 0) {
-      setPeriodData(target, null);
-      return;
-    }
-    getSurfacePeriod(projectId, p, scenarioId)
+    getSurfacePeriod(projectId, record, scenarioId)
       .then((r) => {
         if (!cancelled) setPeriodData(target, r);
       })
@@ -302,7 +301,7 @@ export function useSurfaceResults({
     return () => {
       cancelled = true;
     };
-  }, [projectId, scenarioId, target, setPeriodData, meta, period]);
+  }, [projectId, scenarioId, target, setPeriodData, meta, record]);
 
   // Geometry → screen space: the cells to fill and the edges to draw
   // over them. Re-runs on a CRS change or a def registration, never on a
@@ -337,13 +336,13 @@ export function useSurfaceResults({
         ? shownSurface(
             geometry,
             meshInfo?.properties ?? [],
-            meta,
+            shownMeta,
             periodData,
             variableId,
             smooth,
           )
         : null,
-    [geometry, meshInfo, meta, periodData, variableId, smooth],
+    [geometry, meshInfo, shownMeta, periodData, variableId, smooth],
   );
 
   const surface = useMemo(
@@ -373,12 +372,30 @@ export function useSurfaceResults({
   const surfaceVariables = useMemo(
     () =>
       geometry
-        ? surfaceVariableList(geometry, meshInfo?.properties ?? [], meta)
+        ? surfaceVariableList(geometry, meshInfo?.properties ?? [], shownMeta)
         : [],
-    [geometry, meshInfo, meta],
+    [geometry, meshInfo, shownMeta],
   );
 
   return { surface, surfaceMeta: meta, meshInfo, surfaceVariables };
+}
+
+/**
+ * The surface record that shows a network reporting period, or `null` where
+ * the run wrote no surface for it.
+ *
+ * The two files are written at the same instants but need not start at the
+ * same one: a resumed run's network results hold every period and its
+ * surface only those after the resume. Past the end the last record is
+ * held, since a run interrupted mid-instant can leave the network one
+ * period ahead.
+ */
+export function surfaceRecordAt(
+  meta: Pick<SurfaceMeta, "periods" | "leadingPeriods">,
+  period: number,
+): number | null {
+  if (meta.periods === 0 || period < meta.leadingPeriods) return null;
+  return Math.min(period - meta.leadingPeriods, meta.periods - 1);
 }
 
 /**
