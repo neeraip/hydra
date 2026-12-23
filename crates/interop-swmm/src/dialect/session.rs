@@ -275,7 +275,7 @@ pub fn begin_overland_results(
         marcher,
         sim.start_epoch(),
         sim.report_step(),
-        sim.first_report_instant(),
+        sim.first_overland_report_instant(),
     )?;
     sim.attach_overland_results(Box::new(out))
 }

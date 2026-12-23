@@ -698,6 +698,84 @@ fn checkpointing_a_distribution_model_is_refused() {
         .stderr(predicate::str::contains("does not checkpoint"));
 }
 
+// ── Surface results (uds §12.2) ─────────────────────────────────────────
+
+/// Rain on a square mesh of `side` by `side` quads, coupled to one
+/// junction, reporting every minute: a sidecar whose records far outgrow
+/// both its own header and the network results.
+#[cfg(unix)]
+fn square_mesh_model(side: usize) -> String {
+    use std::fmt::Write as _;
+    let mut m = String::from(
+        "[OPTIONS]\nFLOW_UNITS CMS\nSTART_DATE 06/01/2024\nSTART_TIME 00:00\n\
+         END_DATE 06/01/2024\nEND_TIME 00:30\nROUTING_STEP 5\nREPORT_STEP 0:01:00\n\
+         [RAINGAGES]\nRG1 INTENSITY 0:05 1.0 TIMESERIES TS1\n\
+         [TIMESERIES]\nTS1 0:00 50.0\nTS1 0:30 50.0\n\
+         [JUNCTIONS]\nJ1 100.0 2.0\n[OUTFALLS]\nO1 99.0 FREE\n\
+         [CONDUITS]\nC1 J1 O1 100 0.013 0 0\n[XSECTIONS]\nC1 CIRCULAR 0.5 0 0 0\n\
+         [2D_OPTIONS]\nRAINFALL_MODE SYSTEM\n\
+         [2D_VERTEX_NODE_MAP]\n0 J1 0.65 0.05\n[2D_VERTICES]\n",
+    );
+    for y in 0..=side {
+        for x in 0..=side {
+            writeln!(m, "{} {} 102.0", x * 10, y * 10).expect("write");
+        }
+    }
+    m.push_str("[2D_TRIANGLES]\n");
+    for y in 0..side {
+        for x in 0..side {
+            let a = y * (side + 1) + x;
+            let (b, d) = (a + 1, a + side + 1);
+            writeln!(m, "{a} {b} {} 0.05\n{a} {} {d} 0.05", d + 1, d + 1).expect("write");
+        }
+    }
+    m
+}
+
+/// Losing the surface results costs the run neither its network results
+/// nor its report, and the exit code still says an output was lost.
+///
+/// The disk "fills" through the shell's file-size limit, which only the
+/// sidecar is big enough to reach.
+#[cfg(unix)]
+#[test]
+fn a_failed_surface_write_keeps_the_network_results_and_exits_3() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("mesh.inp"), square_mesh_model(30)).expect("write");
+
+    let run = |stem: &str, limit: &str| {
+        Command::new("sh")
+            .args(["-c", &format!("trap '' XFSZ; {limit} exec \"$@\""), "sh"])
+            .arg(assert_cmd::cargo::cargo_bin("hydra"))
+            .arg("run")
+            .arg(at("mesh.inp"))
+            .arg("--results")
+            .arg(at(&format!("{stem}.out")))
+            .arg("--summary")
+            .arg(at(&format!("{stem}.rpt")))
+            .assert()
+    };
+    run("whole", "").success();
+    // Units are 512 or 1024 bytes depending on the shell; both are far
+    // above the network results and far below the sidecar.
+    let size = |name: &str| std::fs::metadata(at(name)).expect("written").len();
+    assert!(size("whole.out") < 40_000 && size("whole.rpt") < 40_000);
+    assert!(size("whole.2d.out") > 250_000, "{}", size("whole.2d.out"));
+
+    run("cut", "ulimit -f 100;")
+        .code(3)
+        .stderr(predicate::str::contains("2D surface results"))
+        .stderr(predicate::str::contains("cut.2d.out"));
+    let read = |name: &str| std::fs::read(at(name)).expect("written");
+    assert!(
+        read("cut.out") == read("whole.out"),
+        "the network results were not kept"
+    );
+    assert!(size("cut.rpt") > 0, "the report was not written");
+    assert!(at("cut.out.warnings.json").exists() == at("whole.out.warnings.json").exists());
+}
+
 // ── Output paths that name another file the command needs ───────────────
 
 /// Every file directly inside `dir`, with its contents.

@@ -646,7 +646,25 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
             return EXIT_IO;
         }
     }
-    if let Err(e) = es.finish_results() {
+    // §12.2: the two results streams fail apart. Losing the surface costs
+    // the run neither its network results nor its report, but it is still
+    // a requested output that was not written, so the run ends EXIT_IO
+    // like every other one.
+    let ended = es.finish_results_each();
+    let surface_lost = ended.surface.is_err();
+    if let Err(e) = ended.surface {
+        let path = args.results.as_deref().map(two_d_results_path);
+        emit_error(
+            "io/output",
+            &format!(
+                "2D surface results {}: {e}. This file is incomplete and cannot be read",
+                path.as_deref().unwrap_or_default()
+            ),
+            None,
+            None,
+        );
+    }
+    if let Err(e) = ended.network {
         emit_error("io/output", &e.to_string(), None, None);
         return EXIT_IO;
     }
@@ -662,7 +680,11 @@ pub(crate) fn run(args: &RunArgs, cli: &Cli, bytes: Vec<u8>) -> i32 {
         return EXIT_IO;
     }
 
-    EXIT_OK
+    if surface_lost {
+        EXIT_IO
+    } else {
+        EXIT_OK
+    }
 }
 
 /// The label of the hotstart a run starts from, which the run may also save
