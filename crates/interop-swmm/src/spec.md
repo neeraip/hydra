@@ -1134,7 +1134,11 @@ them so the written file reads as its author wrote it:
 - an adverse-slope channel, reversed internally, is written in the user's
   orientation with its original end order and sign conventions;
 - invert offsets are written in the convention the model's own option
-  declares, height or elevation, not the internal one.
+  declares, height or elevation, not the internal one. §14.7 resolves
+  every offset to a height above its vertex's invert; under the elevation
+  convention export adds that invert back, for each end of the link. A
+  height written into an elevation column would re-import far below the
+  invert and be zeroed.
 
 Quantities import *derives* are not written: the equivalent lengths and
 surface areas computed for orifices and weirs (§7.2–§7.3), and the
@@ -1167,7 +1171,19 @@ Three properties define correctness, in ascending strength:
 3. **Mutation quiescence.** Re-importing an exported file raises none of
    §14.7's mutation warnings. The mutations were applied before the file
    was written, so a second import finds nothing left to rewrite; a warning
-   on re-import means export wrote something import did not mean.
+   on re-import means export wrote something import did not mean. The
+   reversal of an adverse-slope channel is the one that recurs, because
+   §14.13.1 undoes it in the file.
+
+> **OPEN DEFECT:** a sediment-filled circular conduit breaks the first
+> property once validated. §14.7's pass raises both of its offsets by the
+> depth of the fill, raises no warning, and leaves nothing in the model to
+> say that it has. A validated model is therefore exported with the raised
+> offsets, and validating it again after re-import raises them by the fill
+> a second time, once more on every such cycle. Export cannot correct this,
+> because it cannot tell a raised offset from an authored one. A model
+> exported as parsed, before that pass, is not affected. Whether the fill
+> belongs in the stored offset at all is undecided.
 
 These are properties of the writer, so they are established against
 models rather than argued: a fixture exercising one feature at a time
@@ -1176,6 +1192,12 @@ was assumed about a column whose meaning differs from its neighbours'.
 Both are needed, and neither substitutes for the other — a fixture
 contains only what its author thought to include, while a real model
 exercises a hundred sections and localises nothing.
+
+The fixture half compares the **whole** model, every field, in US and SI
+units, both as parsed and after §14.7. A comparison that names the fields
+it checks says nothing about the field nobody named, which is how a value
+import accepts comes to be dropped or written in internal units. Where the
+comparison has to allow a difference, the allowance states its reason.
 
 The third is the sharpest test of the first. A depth already at its crown
 cannot be raised again, a floored slope cannot be floored further — so any
@@ -1204,9 +1226,28 @@ zero, and re-read as a value no test can satisfy. Where the predecessor's
 own readers require a fixed form for a field, that field's entry in §14.5
 governs and the constraint is noted there.
 
+Undoing a conversion of more than one step is not always its exact
+inverse: each step rounds, and the result can land a unit in the last place
+away from the number that reproduces the stored value. The property is the
+re-read value, so where the computed number does not re-import exactly and
+a neighbouring number does, the neighbour is written.
+
+The conversions a reader applies to climate values are inverted like any
+other. The longitude correction of `[TEMPERATURE]`'s `SNOWMELT` line is
+stated in minutes and held in seconds. `[ADJUSTMENTS]` states a temperature
+adjustment as a *difference* on the file's scale, so it inverts by the
+scale's factor alone with no 32° shift, and an evaporation adjustment as
+the file's depth per day.
+
 Time-valued fields are written in the clock forms §14.4 defines, never as
 bare numbers. A bare number re-reads as decimal hours, so a duration
 written plainly would multiply by 3600 on every save-and-load cycle.
+
+The one exception is a time-series time that no clock form can state. The
+reader keeps a decimal-hours series time as given but rounds a clock string
+to the whole second (§14.4), so a time between whole seconds, or before
+zero, is written as the decimal hours that re-read to it. That is a bare
+number in the unit the reader assigns a bare number, so nothing compounds.
 
 Identifiers are written quoted when they contain any separator §14.2's
 lexer would split on, and unquoted otherwise, so that an identifier
@@ -1224,6 +1265,16 @@ Omission is never used to express meaning. A value that is absent because
 it is the default and a value that is absent because it is unset must not
 be the same file, so any model state with no defaulted spelling is written
 explicitly.
+
+Most sections are read by position, so an omitted value that has a written
+value after it needs the placeholder its reader skips. Leaving it out
+moves every later column one place left: a temperature file with no start
+date, or a weir with a coefficient curve and no road surface, writes `*`
+there.
+
+A parcel whose infiltration relation is not the one the `INFILTRATION`
+option selects names its own at the end of its `[INFILTRATION]` row, since
+the numbers alone would be read as the option's relation.
 
 #### 14.13.5 Sections and Ordering
 
@@ -1270,7 +1321,10 @@ put them there gets them back.
 `[REPORT]`'s selection lists round-trip as authored, including the
 `ALL`/`NONE` spellings, because they select what a results export carries
 (§14.9) and rewriting `ALL` as an enumeration would silently freeze a
-selection that was meant to follow the model.
+selection that was meant to follow the model. A list too long for §14.2's
+line limits continues on further lines under the same directive, which the
+reader accumulates. The limit applies to the line as written, padding
+included, so a wide name in one list shortens the rows of the others.
 
 Auxiliary files are written **by name only**: the declarations naming
 climate records, rain records, hotstart state, and interface files are
@@ -1289,6 +1343,15 @@ all of them stated here so no consumer discovers them by comparison:
   column layout replace whatever the source used.
 - **Unrecognised sections.** §14.2 discards them at import for forward
   compatibility, so there is nothing left to write.
+
+> **OPEN DEFECT:** one piece of the model is lost as well, at import rather
+> than export. Horton and Green-Ampt each have a plain and a modified form,
+> and a parcel's `[INFILTRATION]` row may name either. The model keeps the
+> relation's family and parameters but not which form the row named, so the
+> parcel runs the modified form exactly when the `INFILTRATION` option names
+> it, and the plain form otherwise. A row that asked for the other form has
+> lost its word before export begins. Whether the model should keep it is
+> undecided.
 
 > **CORRESPONDENCE:** the predecessor's interface preserves a file's
 > comments and its own object-description comments across a save. It can,
