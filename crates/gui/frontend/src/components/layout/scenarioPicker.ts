@@ -20,9 +20,7 @@ export interface ScenarioPickerOption {
   /**
    * The record's state, left as a string.
    *
-   * The toolbar keeps a union of the states it draws, and that union does
-   * not include `stale` — which the rows nonetheless test for, because a
-   * record can carry it. Narrowing here would either drop that state or
+   * The toolbar keeps a union of the states it draws. Narrowing here would
    * commit this module to a list it cannot see the whole of, and neither
    * reader needs it narrowed: one picks a colour, the other compares to a
    * literal.

@@ -423,7 +423,7 @@ O2  97  FREE
     /// Run the model against `aux` and say how many times more rain fell on
     /// the second catchment than on the first.
     pub(crate) fn rain_ratio(model: &str, aux: &std::path::Path) -> f64 {
-        let (mut sim, _) =
+        let (mut sim, ..) =
             super::super::run_queue::open_uds_with_aux(model, None, aux).expect("the model opens");
         sim.run();
         let totals = sim.report_inputs().parcel_totals;

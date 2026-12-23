@@ -5,7 +5,11 @@
  */
 import { describe, expect, it } from "vitest";
 import type { Link, Node } from "../../hooks";
-import { FIND_MAX_PER_TYPE, searchElements } from "./CommandPalette";
+import {
+  FIND_MAX_PER_TYPE,
+  recentProjectDescription,
+  searchElements,
+} from "./CommandPalette";
 
 function makeNode(id: string, extra: Partial<Node> = {}): Node {
   return {
@@ -134,5 +138,18 @@ describe("searchElements", () => {
     // disagree on kind, and the link disagrees on both.
     expect(matches.map((m) => m.elementType)).toEqual(["node", "node", "link"]);
     expect(matches.map((m) => m.kind)).toEqual(["tank", "reservoir", "pump"]);
+  });
+});
+
+describe("recentProjectDescription", () => {
+  it("does not call a project with out-of-date results a draft", () => {
+    expect(recentProjectDescription("stale")).toBe("Out of date");
+  });
+
+  it("names the other states as it did", () => {
+    expect(recentProjectDescription("simulated")).toBe("Simulated");
+    expect(recentProjectDescription("running")).toBe("Running");
+    expect(recentProjectDescription("ready")).toBe("Draft");
+    expect(recentProjectDescription("draft")).toBe("Draft");
   });
 });

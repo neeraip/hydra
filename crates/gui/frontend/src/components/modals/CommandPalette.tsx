@@ -10,6 +10,7 @@ import {
   type Link,
   type Node,
   openAndLoadNetwork,
+  type ProjectState,
   updateProjectUnits,
   useLinks,
   useNetworkVersion,
@@ -55,6 +56,20 @@ const CATEGORY_ORDER: DisplayCategory[] = [
   "Scenarios",
   "Actions",
 ];
+
+/** What a recent project's row says about it. */
+export function recentProjectDescription(state: ProjectState): string {
+  switch (state) {
+    case "simulated":
+      return "Simulated";
+    case "stale":
+      return "Out of date";
+    case "running":
+      return "Running";
+    default:
+      return "Draft";
+  }
+}
 
 export interface ElementMatch {
   id: string;
@@ -250,12 +265,7 @@ export function CommandPalette() {
         .map<DynamicCommand>((p) => ({
           id: `r-${p.id}`,
           label: p.name,
-          description:
-            p.state === "simulated"
-              ? "Simulated"
-              : p.state === "running"
-                ? "Running"
-                : "Draft",
+          description: recentProjectDescription(p.state),
           category: "Recent",
           action: "open-project",
           projectId: p.id,
