@@ -17,8 +17,8 @@ use crate::hydraulics::section::{
 };
 use crate::model::{
     Aquifer, GroundwaterLink, LinkKind, Network, Offset, OrificeOrientation, OutfallStage,
-    SeriesTime, StorageGeometry, TimeSeriesSource, TreatmentKind, VertexKind, WeirForm,
-    XsectReferent, XsectShape,
+    PatternKind, SeriesTime, StorageGeometry, TimeSeriesSource, TreatmentKind, VertexKind,
+    WeirForm, XsectReferent, XsectShape,
 };
 
 use crate::model::options::LinkOffsets;
@@ -454,7 +454,6 @@ fn validate_buildup(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
 /// compounds factors the author wrote as alternatives, without limit — two
 /// hourly patterns peaking together multiply their peaks.
 fn validate_dwf(net: &mut Network, d: &mut Vec<ValidationDiagnostic>) {
-    use crate::model::PatternKind;
     const ORDER: [PatternKind; 4] = [
         PatternKind::Monthly,
         PatternKind::Daily,
@@ -598,6 +597,19 @@ fn validate_aquifers(net: &Network, d: &mut Vec<ValidationDiagnostic>) {
                 (
                     aq.tension_slope >= 0.0,
                     "tension slope must not be negative",
+                ),
+                (
+                    aq.upper_evap_frac >= 0.0,
+                    "upper evaporation fraction must not be negative",
+                ),
+                (
+                    aq.lower_evap_depth >= 0.0,
+                    "lower evaporation depth must not be negative",
+                ),
+                (
+                    aq.evap_pattern
+                        .is_none_or(|p| net.patterns[p].kind == PatternKind::Monthly),
+                    "upper evaporation pattern must be monthly",
                 ),
                 water_table_rule(aq.bottom_elev, aq.water_table_elev),
             ],
@@ -1866,6 +1878,12 @@ AQ1  {}
 [GROUNDWATER]
 S1  AQ1  J1  95  0.01  1.5  0  0  0  0  {overrides}
 
+[PATTERNS]
+MON  MONTHLY  1 1 1 1 1 1 1 1 1 1 1 1
+DAY  DAILY    1 1 1 1 1 1 1
+HRS  HOURLY   1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+WKD  WEEKEND  1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+
 [JUNCTIONS]
 J1  90  4
 
@@ -1908,6 +1926,9 @@ TS1  0:10  0.0
         const KSAT: &str = "saturated conductivity must be greater than zero";
         const KSLOPE: &str = "conductivity slope must not be negative";
         const TSLOPE: &str = "tension slope must not be negative";
+        const UPPER_EVAP: &str = "upper evaporation fraction must not be negative";
+        const LOWER_EVAP: &str = "lower evaporation depth must not be negative";
+        const PATTERN: &str = "upper evaporation pattern must be monthly";
         const TABLE: &str = "initial water table must not be below the aquifer bottom";
         const DRY: &str = "initial moisture must not be below the wilting point";
         const WET: &str = "initial moisture must not be above the porosity";
@@ -1927,12 +1948,24 @@ TS1  0:10  0.0
             (&[(4, "0")], &[]),
             (&[(5, "-0.1")], &[TSLOPE]),
             (&[(5, "0")], &[]),
+            (&[(6, "-0.01")], &[UPPER_EVAP]),
+            (&[(6, "0")], &[]),
+            // A fraction above one is not refused, here or by the
+            // predecessor.
+            (&[(6, "1.5")], &[]),
+            (&[(7, "-0.1")], &[LOWER_EVAP]),
+            (&[(7, "0")], &[]),
             (&[(10, "79.9")], &[TABLE]),
             (&[(10, "80")], &[]),
             (&[(11, "0.14")], &[DRY]),
             (&[(11, "0.15")], &[]),
             (&[(11, "0.51")], &[WET]),
             (&[(11, "0.5")], &[]),
+            // The optional pattern follows the moisture on the line.
+            (&[(11, "0.30  MON")], &[]),
+            (&[(11, "0.30  DAY")], &[PATTERN]),
+            (&[(11, "0.30  HRS")], &[PATTERN]),
+            (&[(11, "0.30  WKD")], &[PATTERN]),
         ];
         for (changes, reasons) in cases {
             let mut aquifer = AQUIFER;

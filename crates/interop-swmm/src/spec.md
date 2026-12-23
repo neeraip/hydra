@@ -267,26 +267,27 @@ parcel subscribes to it:
 - wilting point is below field capacity, and field capacity below porosity;
 - saturated conductivity is greater than zero;
 - conductivity slope and tension slope are not negative;
+- the upper evaporation fraction and the lower evaporation depth are not
+  negative;
+- the upper evaporation pattern, where one is named, is monthly;
 - the initial water table is not below the aquifer bottom;
 - the initial upper-zone moisture lies between the wilting point and the
   porosity, both included.
 
 A parcel's groundwater line may override the bottom elevation, the initial
-water table and the initial moisture. The last two rules then apply again to
-the values the parcel ends up with, its own where given and the aquifer's
-otherwise, and a failure is reported against the parcel. The ground-elevation
-rule reads the water table the same way: a parcel's ground is compared with
-its own water table where it gives one.
+water table and the initial moisture. The water-table and moisture rules
+then apply again to the values the parcel ends up with, its own where given
+and the aquifer's otherwise, and a failure is reported against the parcel.
+The ground-elevation rule reads the water table the same way: a parcel's
+ground is compared with its own water table where it gives one.
 
 > **CORRESPONDENCE:** the aquifer rules are the predecessor's own, with the
-> same strictness at each limit. Two things differ. The predecessor never
-> checks a parcel's overrides against these rules: a moisture override above
-> porosity is silently clamped, one below the wilting point creates water
-> where the zone is brought back to it, and a water table under the bottom
-> starts the run with a negative saturated depth. None of those is a state an
-> aquifer can hold, so all three are refused here. The predecessor also
-> refuses a negative upper evaporation fraction, a negative lower evaporation
-> depth, and an evaporation pattern that is not monthly; those three are not
+> same strictness at each limit, and every rule it has is here. One thing
+> differs. The predecessor never checks a parcel's overrides against these
+> rules: a moisture override above porosity is silently clamped, one below
+> the wilting point creates water where the zone is brought back to it, and a
+> water table under the bottom starts the run with a negative saturated
+> depth. None of those is a state an aquifer can hold, so all three are
 > refused here.
 >
 > *Source: `gwater.c` — `gwater_validateAquifer`, called for every aquifer,
