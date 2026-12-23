@@ -11,6 +11,7 @@ use std::path::Path;
 
 use hydra::report::{assemble, render_csv, render_html, render_txt, ReportContext, ReportTemplate};
 
+use crate::collisions::{self, NamedPath};
 use crate::{EXIT_INPUT, EXIT_INTERNAL, EXIT_IO, EXIT_OK};
 
 #[derive(clap::Args, Debug)]
@@ -55,6 +56,28 @@ enum Format {
     Pdf,
 }
 
+/// Every file a report is built from, by the flag that names it.
+///
+/// The default warnings file is listed whether or not it exists: a report
+/// written there would be read as a run's warnings by the next one.
+fn files_read(args: &ReportArgs) -> Vec<NamedPath> {
+    let mut reads = vec![
+        NamedPath::new("--model", &args.model),
+        NamedPath::new("--results", &args.results),
+        match &args.warnings {
+            Some(path) => NamedPath::new("--warnings", path),
+            None => NamedPath::new(
+                "the warnings file beside --results",
+                hydra::engines::warnings_path(Path::new(&args.results)),
+            ),
+        },
+    ];
+    if let Some(path) = &args.template {
+        reads.push(NamedPath::new("--template", path));
+    }
+    reads
+}
+
 /// The run's diagnostics for the warnings block, or `None` when they were
 /// never recorded.
 ///
@@ -90,6 +113,12 @@ fn load_diagnostics(
 /// Returns the process exit code.
 pub fn run(cli: &ReportArgs, verbosity: &u8) -> i32 {
     let _ = verbosity;
+
+    if let Some(out) = &cli.out {
+        if let Err(code) = collisions::refuse(&files_read(cli), &[NamedPath::new("--out", out)]) {
+            return code;
+        }
+    }
 
     // ── Load the model (identifiers and declared units come from it) ──────
     let model_bytes = match std::fs::read(&cli.model) {

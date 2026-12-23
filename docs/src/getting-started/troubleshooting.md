@@ -91,10 +91,11 @@ The `hydra` binary is not on your `PATH`.
 
 ### Exit code 1: Input error
 
-Hydra could not read or parse the network file. Common causes:
+Hydra refused the command, or could not read or parse the network file. Common causes:
 
 - The file path is wrong or the file does not exist.
 - The `.inp` file contains a syntax error. Check the report for the specific line.
+- An output path names the model, another input, or another output. Give each file its own path.
 - A URL was provided but the server returned 4xx. Verify the URL is accessible.
 - `--engine` named an engine the model does not belong to, for example forcing `--engine wds` on a SWMM `.inp`. Drop the flag and let the model's own contents pick the engine. See [Foreign `.inp` dialects](../reference/inp-format.md#foreign-inp-dialects).
 
