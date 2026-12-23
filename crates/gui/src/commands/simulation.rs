@@ -294,9 +294,13 @@ static MODEL_HASHES: parking_lot::Mutex<
     std::collections::BTreeMap<std::path::PathBuf, HashedFile>,
 > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
 
+/// How long after a write the next one can still get the same modification
+/// time. FAT keeps the coarsest times, in steps of two seconds.
+const SHARED_WRITE_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// [`model_content_hash`] of the file at `path`, reading it only when its
-/// modification time or size has changed since the last call. `None` when the
-/// file cannot be read.
+/// modification time or size has changed since the last call, or when it was
+/// written only moments ago. `None` when the file cannot be read.
 pub(crate) fn model_file_hash(path: &std::path::Path) -> Option<String> {
     // Looked at before the read. If the file is replaced in between, the
     // entry holds the older time and the next call reads it again. The other
@@ -304,6 +308,11 @@ pub(crate) fn model_file_hash(path: &std::path::Path) -> Option<String> {
     let looked_at = std::fs::metadata(path).ok()?;
     let modified = looked_at.modified().ok()?;
     let len = looked_at.len();
+    // A file this new can be written again without its time changing, so its
+    // hash is not kept. Nor is that of a file dated in the future.
+    let settled = std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > SHARED_WRITE_TIME);
     if let Some(known) = MODEL_HASHES.lock().get(path) {
         if known.modified == modified && known.len == len {
             return Some(known.hash.clone());
@@ -312,14 +321,16 @@ pub(crate) fn model_file_hash(path: &std::path::Path) -> Option<String> {
     // Read with the lock released, so one large model does not hold up a
     // listing of the others.
     let hash = model_content_hash(&std::fs::read(path).ok()?);
-    MODEL_HASHES.lock().insert(
-        path.to_path_buf(),
-        HashedFile {
-            modified,
-            len,
-            hash: hash.clone(),
-        },
-    );
+    if settled {
+        MODEL_HASHES.lock().insert(
+            path.to_path_buf(),
+            HashedFile {
+                modified,
+                len,
+                hash: hash.clone(),
+            },
+        );
+    }
     Some(hash)
 }
 
@@ -1094,6 +1105,26 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(model_file_hash(&path), None);
+    }
+
+    /// Two edits within one tick of the file system's clock carry the same
+    /// time, so a file written only moments ago is read every time.
+    #[test]
+    fn a_model_written_moments_ago_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.inp");
+        std::fs::write(&path, b"one").unwrap();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"one")));
+
+        std::fs::write(&path, b"two").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        assert_eq!(model_file_hash(&path), Some(model_content_hash(b"two")));
     }
 
     // ── run-target lock ───────────────────────────────────────────────────
