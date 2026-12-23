@@ -203,6 +203,32 @@ pub struct Ledger {
     pub error_percent: f64,
 }
 
+/// Add every link flow to the vertex it arrives at, whichever way it runs.
+fn add_arriving_flows(router: &Router, inflow: &mut [f64]) {
+    for &(_, from, to, q, _) in &router.channel_transport() {
+        if q > 0.0 {
+            inflow[to] += q;
+        } else {
+            inflow[from] += -q;
+        }
+    }
+    for &(_, from, to, q) in &router.structure_transport() {
+        if q > 0.0 {
+            inflow[to] += q;
+        } else {
+            inflow[from] += -q;
+        }
+    }
+}
+
+/// §4.1: the inflow rate each vertex can offer an aquifer (m³/s) — its net
+/// lateral where that is positive, plus the link flows arriving at it.
+fn aquifer_supply_inflow(router: &Router, laterals: &[f64]) -> Vec<f64> {
+    let mut inflow: Vec<f64> = laterals.iter().map(|q| q.max(0.0)).collect();
+    add_arriving_flows(router, &mut inflow);
+    inflow
+}
+
 fn balance(inflow: f64, outflow: f64, tol: f64) -> Ledger {
     let error_percent = if (inflow - outflow).abs() <= tol {
         0.0
@@ -1504,13 +1530,22 @@ impl Simulation {
                     self.pattern_factor(self.net.aquifers[ai].evap_pattern, self.hydro_t)
                 })
                 .collect();
+            // §4.1: what each vertex can supply, as the last routed step
+            // left it.
+            let supply_inflow = if self.aquifers.is_empty() {
+                Vec::new()
+            } else {
+                aquifer_supply_inflow(&self.router, &self.last_lat)
+            };
             for (ai, (pi, gw)) in self.aquifers.iter_mut().enumerate() {
                 let (infil, evap_used) = surface.parcel_infil_evap(*pi);
                 let p = &self.net.parcels[*pi];
                 let frac_perv = 1.0 - p.frac_imperv;
                 let max_evap = evap * frac_perv;
                 let stage = self.net.vertices[gw.vertex].invert + self.router.depth(gw.vertex);
-                let q = gw.step(dt, infil, evap_used, max_evap, stage, evap_pats[ai]);
+                let supply =
+                    supply_inflow[gw.vertex] + self.router.vertex_standing_volume(gw.vertex) / dt;
+                let q = gw.step(dt, infil, evap_used, max_evap, stage, supply, evap_pats[ai]);
                 lats[gw.vertex] += q * p.area;
                 if routing_active {
                     self.vol_gw += q * p.area * dt;
@@ -2428,20 +2463,7 @@ impl Simulation {
         let flows: Vec<f64> = (0..nl).map(|l| r.flow(l, &self.net)).collect();
         // Total inflow per vertex: laterals plus arriving link flows.
         let mut inflow = self.last_lat.clone();
-        for &(_, from, to, q, _) in &r.channel_transport() {
-            if q > 0.0 {
-                inflow[to] += q;
-            } else {
-                inflow[from] += -q;
-            }
-        }
-        for &(_, from, to, q) in &r.structure_transport() {
-            if q > 0.0 {
-                inflow[to] += q;
-            } else {
-                inflow[from] += -q;
-            }
-        }
+        add_arriving_flows(r, &mut inflow);
         // Link geometry records.
         let mut link_volume = vec![0.0; nl];
         let mut link_capacity = vec![0.0; nl];
