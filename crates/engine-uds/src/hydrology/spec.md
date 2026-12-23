@@ -346,10 +346,21 @@ against the offset-relative head in the file's rain-depth unit.
 > surfaceDepth * voidFrac` beside `f[SURF]` undivided by the void; the
 > other templates repeat the pair.*
 
+The underdrain draws only on the water standing above its own offset, less
+what exfiltration takes in the step. What percolates into the storage layer
+during the step counts toward that only when the layer is already full: with
+room to spare it joins the store, and drains from the next step on. A drain
+strong enough to take everything in one step would otherwise empty the layer
+and then wait for it to refill, and its flow would come in pulses.
+
+> *Source: `lidproc.c` `biocellFluxRates`, `trenchFluxRates`,
+> `pavementFluxRates` ("limit underdrain flow by volume above drain
+> offset") and `barrelFluxRates`.*
+
 **The limiter cascade is normative.** Each flux is clipped to what its
 source supplies before the layer beneath is asked what it accepts —
 percolation by drainable water, exfiltration by delivery plus store, drain
-by standing volume, then evaporation, exfiltration, and drain scaled down
+by the volume above its offset, then evaporation, exfiltration, and drain scaled down
 together, by one factor, where the three sum to more than the storage
 layer's store plus delivery, percolation re-capped by storage freeboard plus
 outflow, intake last by soil voids plus soil outflow — and the

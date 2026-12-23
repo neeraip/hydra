@@ -614,7 +614,7 @@ impl LidUnit {
                 if !self.drain_curve.is_empty() {
                     q3 *= curve_multiplier(&self.drain_curve, h_rel / self.head_unit);
                 }
-                q3 = q3.min(self.d3 * self.stor_void / dt);
+                q3 = q3.min(h_rel * self.stor_void / dt);
             }
         }
         let intake = inflow.min((h - self.d3).max(0.0) * self.stor_void / dt + q3);
@@ -911,7 +911,11 @@ impl LidUnit {
                     if !self.drain_curve.is_empty() {
                         q3 *= curve_multiplier(&self.drain_curve, h_rel / self.head_unit);
                     }
-                    q3 = q3.min((self.d3 * stor_void / dt + f2 - f3).max(0.0));
+                    // §3.4: only the water above the drain is its to take,
+                    // and this step's percolation only once the bed is full.
+                    let above = (self.d3 - d.offset).max(0.0) * stor_void / dt;
+                    let through = if self.d3 >= stor_thick { f2 } else { 0.0 };
+                    q3 = q3.min((above + through - f3).max(0.0));
                 }
             } else if mat_pass {
                 q3 = f2;
@@ -2060,6 +2064,46 @@ mod tests {
             (q_stack - 1.0e-6 * (0.3 + 0.4 + 0.2)).abs() < 1e-10,
             "stacked {q_stack}"
         );
+    }
+
+    /// A bed 1 m deep, a tenth of it below a drain strong enough to empty
+    /// all of it in the step.
+    fn raised_drain(mut control: LidControl) -> LidControl {
+        control.storage.as_mut().expect("storage").k_sat = 0.0;
+        control.drain = trench_control().drain;
+        control.drain.as_mut().expect("drain").offset = 0.1;
+        control
+    }
+
+    #[test]
+    fn a_strong_drain_stops_at_its_own_height() {
+        // §3.4: the drain takes the water standing above it and no more. It
+        // used to take the bed's whole store.
+        let u = one_step(&raised_drain(trench_control()), 0.0, 0.3, 0.0, 0.0);
+        assert!(near(u.drain_flow, 0.2 * 0.5 / 1000.0), "{}", u.drain_flow);
+        assert!(near(u.d3, 0.1), "{}", u.d3);
+
+        let mut barrel = barrel_control();
+        let drain = barrel.drain.as_mut().expect("drain");
+        drain.coeff = 1.0;
+        drain.offset = 0.1;
+        let u = one_step(&barrel, 0.0, 0.3, 0.0, 0.0);
+        assert!(near(u.drain_flow, 0.2 / 1000.0), "{}", u.drain_flow);
+        assert!(near(u.d3, 0.1), "{}", u.d3);
+    }
+
+    #[test]
+    fn a_drain_takes_the_steps_delivery_only_from_a_full_bed() {
+        // §3.4: water percolating into a bed with room joins its store and
+        // drains from the next step on. Here 2 mm percolates.
+        let control = raised_drain(bioretention_control());
+        let delivered = 0.02 * 0.1 / 1000.0;
+        let u = one_step(&control, 0.22, 0.3, 0.0, 0.0);
+        assert!(near(u.soil_perc_step, delivered), "{}", u.soil_perc_step);
+        assert!(near(u.drain_flow, 1.0e-4), "{}", u.drain_flow);
+
+        let u = one_step(&control, 0.22, 1.0, 0.0, 0.0);
+        assert!(near(u.drain_flow, 4.5e-4 + delivered), "{}", u.drain_flow);
     }
 
     /// Whether `control`, left holding `[d1, d_pave, theta2, d3]`, drains

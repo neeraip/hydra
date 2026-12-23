@@ -5689,6 +5689,43 @@ mod draining_measure_tests {
         assert!(!drains(&swale_after_rain(0.0), 1.0), "tight soil");
     }
 
+    /// §10.1: the month's conductivity adjustment decides here as it does in
+    /// the step. The soil it all but seals holds its pond, and the clock takes
+    /// the hour's dry step past the run's end.
+    #[test]
+    fn a_month_that_seals_the_soil_releases_the_clock() {
+        let cell = "T BC\nT SURFACE 150 0 0.1 1 5\nT SOIL 600 0.5 0.2 0.1 1 10 80\n\
+                    T STORAGE 300 0.75 0.5 0";
+        let end = |factor: &str| {
+            let usage = format!(
+                "1 10000 10 0 0 0\n[OPTIONS]\nEND_TIME 01:30\n\
+                 [ADJUSTMENTS]\nCONDUCTIVITY 1 1 1 1 1 {factor} 1 1 1 1 1 1"
+            );
+            after_rain(5.0, cell, &usage).hydro_t
+        };
+        assert_eq!(end("1"), 5400.0, "the pond is soaking in");
+        assert_eq!(end("0.000000001"), 7200.0, "the pond is held");
+    }
+
+    /// §10.1: a clogged pavement drains again once it is due to be cleaned.
+    #[test]
+    fn a_clogged_pavement_drains_when_it_regenerates() {
+        let paving = "T PP\nT SURFACE 50 0 0.1 0 5\nT PAVEMENT 100 0.15 0 100 1 1 1\n\
+                      T STORAGE 300 0.75 0 0";
+        let sim = after_rain(5.0, paving, "1 10000 10 0 0 0");
+        let surface = sim.surface.as_ref().expect("surface");
+        let at = |days: f64| {
+            surface.measures_draining(
+                sim.start_epoch + days * 86_400.0,
+                InfilFactors::default(),
+                &|_| 1.0,
+                3600.0,
+            )
+        };
+        assert!(!at(0.5), "clogged");
+        assert!(at(1.5), "cleaned after a day");
+    }
+
     /// §10.1: a unit of no area, however full, has nothing to drain.
     #[test]
     fn a_measure_without_area_never_drains() {

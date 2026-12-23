@@ -173,8 +173,10 @@ no longer moves does not hold the clock to its wet step.
 > out here: it is a rate held constant over the step and is limited to the
 > water present, so a longer step loses little by it, where counting it
 > would hold the whole surface to the wet step for as long as any measure's
-> soil stayed moist. The two engines step alike while water moves through a
-> measure and differ only after it has stopped.
+> soil stayed moist. The predecessor also looks only at what crosses the
+> unit's boundary (inflow, surface outflow, drain flow, exfiltration), so
+> water moving between a measure's layers alone holds this engine's clock to
+> the wet step and not the predecessor's.
 >
 > *Source: `lidproc.c:432–441` (`HasWetLids`), `lid.c:1277`, and
 > `runoff.c:322`.*
