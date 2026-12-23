@@ -1,10 +1,8 @@
 # Improvement pass: ranked backlog
 
-**State (2026-12-22):** the approved top 15 are done and wait for review on the
-branches under "Branches, in merge order". Each passed the CI recipes and a
-review by an agent that did not write it. All of them merged together pass
-`just ci`. Items 16 to 39 are not approved. The branches are on `origin` as a
-backup; none has a pull request.
+**State (2026-12-22):** items 1 to 17 and the follow-ups under "Added during the
+pass" are done. Their pull requests are under "Pull requests". Items 18 to 39
+are not approved, and the open questions need an owner's answer.
 
 **Surveyed at:** `c2de029d` (library 17.0.2, GUI 4.0.1).
 
@@ -41,21 +39,21 @@ on them.
 
 | # | Items | What is wrong | Size | Evidence | Changes | State |
 |---|---|---|---|---|---|---|
-| 1 | wds1 | Demand Reliability reports the wrong delivered volume in every unit except CFS | S | R | report | ready for review |
-| 2 | surface2 | An output path that names the input overwrites the model, and exits 0 | S | R | refuses | ready for review |
-| 3 | interop2, interop3 | Saving a SWMM model drops settings and corrupts others, more on each save | S | R | export | ready for review |
-| 4 | interop4, interop5 | Saving an EPANET model rounds to four decimals, and can write a file Hydra cannot open | M | R | export | ready for review |
-| 5 | gui1 | Two rain gages with same-named files in different folders share one record | M | R | bundle | ready for review |
-| 6 | gui3, gui4 | Out-of-date results are shown as current | M | R, C | bundle | ready for review |
-| 7 | wds4 | A lower-priority rule can override a higher-priority one | S | R | numbers | ready for review |
-| 8 | uds1, uds11 | Groundwater creates water from bad parameters, and takes more from a node than it holds | M | R | numbers, SDK, refuses | ready for review |
-| 9 | uds2, uds4 | Runoff is lost at 0% or 100% impervious; storage does not evaporate without subcatchments | S | R | numbers | ready for review |
-| 10 | wds2, wds3 | Two-compartment tanks create mass; tracing from a junction or tank fades to zero | S | R | numbers | ready for review |
-| 11 | surface3 | An external 2D mesh makes the model lose its climate and rain files | S | R | SDK (added) | ready for review |
-| 12 | perf1, perf2, perf3, perf5 | Four linear scans dominate long or large drainage runs | S | R | - | ready for review |
-| 13 | interop1, interop8, interop10 | Repeated sections miswire the network; stray characters panic the readers | S | R | numbers (affected files) | ready for review |
-| 14 | gui2, gui9 | A model that fails to load looks empty; a run that saved nothing says "done" | S | R, C | - | ready for review |
-| 15 | uds3 | Evaporation and infiltration both take the same water | M | R | numbers | ready for review |
+| 1 | wds1 | Demand Reliability reports the wrong delivered volume in every unit except CFS | S | R | report | done |
+| 2 | surface2 | An output path that names the input overwrites the model, and exits 0 | S | R | refuses | done |
+| 3 | interop2, interop3 | Saving a SWMM model drops settings and corrupts others, more on each save | S | R | export | done |
+| 4 | interop4, interop5 | Saving an EPANET model rounds to four decimals, and can write a file Hydra cannot open | M | R | export | done |
+| 5 | gui1 | Two rain gages with same-named files in different folders share one record | M | R | bundle | done |
+| 6 | gui3, gui4 | Out-of-date results are shown as current | M | R, C | bundle | done |
+| 7 | wds4 | A lower-priority rule can override a higher-priority one | S | R | numbers | done |
+| 8 | uds1, uds11 | Groundwater creates water from bad parameters, and takes more from a node than it holds | M | R | numbers, SDK, refuses | done |
+| 9 | uds2, uds4 | Runoff is lost at 0% or 100% impervious; storage does not evaporate without subcatchments | S | R | numbers | done |
+| 10 | wds2, wds3 | Two-compartment tanks create mass; tracing from a junction or tank fades to zero | S | R | numbers | done |
+| 11 | surface3 | An external 2D mesh makes the model lose its climate and rain files | S | R | SDK (added) | done |
+| 12 | perf1, perf2, perf3, perf5 | Four linear scans dominate long or large drainage runs | S | R | - | done |
+| 13 | interop1, interop8, interop10 | Repeated sections miswire the network; stray characters panic the readers | S | R | numbers (affected files) | done |
+| 14 | gui2, gui9 | A model that fails to load looks empty; a run that saved nothing says "done" | S | R, C | - | done |
+| 15 | uds3 | Evaporation and infiltration both take the same water | M | R | numbers | done |
 
 ### 1. wds1: Demand Reliability
 
@@ -235,12 +233,17 @@ storage does the same (`hydrology/lid.rs:777`, about -1.5%). This affects any
 model with evaporation. The spec says the two compete but not how they share, so
 it waited for D1, now decided.
 
+### 16 and 17. interop6 and interop7: unreadable EPANET input
+
+Approved later, under D6. Hydra accepts every line form EPANET 2.3 accepts in
+`[STATUS]`, `[CONTROLS]`, `[RULES]`, `[OPTIONS]`, `[TIMES]` and `[REPORT]`, and
+refuses the rest with a line number, apart from the cases in open question 19.
+NaN and infinity are refused.
+
 ## Next in line
 
 | # | Item | What is wrong | Where | Size | Evidence | Changes |
 |---|---|---|---|---|---|---|
-| 16 | interop6 | Unreadable EPANET controls, rules and status lines are dropped or change meaning. `CLOCKTIME banana` becomes midnight | `inp_reader.rs:2071` | M | R | numbers, refuses (D6) |
-| 17 | interop7 | The EPANET reader accepts NaN and infinity; `DURATION inf` is reported to hang | `inp_reader.rs:2421` | S | R (NaN) | refuses |
 | 18 | interop9 | SWMM export leaves LID report paths and 2D names unquoted, so names with spaces break the saved file | `inp_writer.rs:1574`, `:2684`, `:2741` | S | R (LID) | export |
 | 19 | surface4 | CI skips the frontend decoder tests when their Rust-written fixtures change | `scripts/ci_changes.py:76` | S | R | - |
 | 20 | surface6 | `hydra report` accepts results from a different model and exits 0 | `report_cmd.rs:147` | S | R | refuses |
@@ -280,48 +283,32 @@ It is `crates/interop-swmm/src/spec.md`.
 | D6 | interop6: refuse unreadable controls, or warn? | Accept every form EPANET accepts and refuse the rest with a line number |
 | D7 | wds5: move away from EPANET here? | Yes, labelled as a deviation. EPANET's result is wrong |
 
-## Branches, in merge order
+## Pull requests
 
-Library, CLI and GUI stay on separate branches because of the release tracks.
-
-| # | Branch | Head | Items |
-|---|---|---|---|
-| 1 | `fix/uds-groundwater` | ded20eab | uds1, uds11 |
-| 2 | `fix/uds-surface-balance` | b37f8d1d | uds2, uds4, uds3 |
-| 3 | `perf/uds-lookups` | d00bd48a | perf1, perf2, perf3, perf5 |
-| 4 | `fix/wds-rule-priority` | 9a167467 | wds4 |
-| 5 | `fix/wds-quality-mass` | b27a5ced | wds2, wds3 |
-| 6 | `fix/reader-robustness` | dadd0b45 | interop1, interop8, interop10 |
-| 7 | `fix/swmm-export` | eab4ed7a | interop2, interop3 |
-| 8 | `fix/epanet-export` | eb0cbd80 | interop4, interop5 |
-| 9 | `fix/mesh-auxiliaries` | ebe2aaa0 | surface3, library half |
-| 10 | `fix/cli-mesh-auxiliaries` | 8ddb9a7b | surface3, CLI half, built on 9 |
-| 11 | `fix/cli-output-collision` | 747ef3f8 | surface2 |
-| 12 | `fix/epanet-reliability-units` | 39ed1f3b | wds1 |
-| 13 | `fix/gui-aux-collision` | b0026d16 | gui1 |
-| 14 | `fix/gui-staleness` | 93ade5ea | gui3, gui4, and input files (see below) |
-| 15 | `fix/gui-silent-failures` | 5d4c1b1d | gui2, gui9, and lost 2D results (see below) |
-| 16 | `fix/gui-aquifer-defaults` | 849cf172 | follow-up to 1, see below |
-| 17 | `fix/gui-storage-tidal-units` | ec48bbee | drainage editor units, see below |
-
-Conflicts to expect, and how the test merge settled them:
-
-- **3 after 2**, `engine-uds/src/simulation/engine.rs`: keep both sets of
-  helper functions (`next_series_change`, `series_instant`, `bracket_start`).
-- **8 after 6**, `interop-epanet/src/dialect/inp_reader.rs`: take branch 8's
-  `build_network(bytes, mode)`, reading `String::from_utf8_lossy(strip_bom(bytes))`.
-- **11 after 10**, `cli/tests/cli.rs`: keep both sets of tests.
-- **14 after 13**, `gui/src/commands/run_queue.rs`: keep the `base_text` lookup
-  and the three-argument `open_uds_with_aux`, passing `app_data`, not
-  `&app_data`. Keep branch 14's record of the files read, made inside branch
-  13's `aux_bytes` under the name `stored_file` resolved to, or the plain name
-  when there is no file. One test in `aux_files.rs` then needs
-  `let (mut sim, ..)`.
-- **15 after 14**, `gui/src/commands/simulation.rs`: tests that build a
-  `RunContext` need `inputs: RunInputs::default(),`.
-
-Branch 2 is on `origin` as `fix/uds-surface-balance-v2`, because a pushed commit
-was amended. `origin/fix/uds-surface-balance` is an older copy; ignore it.
+| PR | Items |
+|---|---|
+| #191 | uds1, uds11 |
+| #192 | uds2, uds4, uds3 |
+| #193 | perf1, perf2, perf3, perf5 |
+| #194 | wds4 |
+| #195 | wds2, wds3 |
+| #196 | interop1, interop8, interop10 |
+| #197 | interop2, interop3 |
+| #198 | interop4, interop5 |
+| #199 | surface3, library half |
+| #200 | surface3, CLI half |
+| #201 | surface2 |
+| #202 | wds1 |
+| #203 | gui1 |
+| #204 | gui3, gui4, and input files |
+| #205 | gui2, gui9, and lost 2D results |
+| #206 | aquifer defaults in the GUI |
+| #207 | drainage editor units |
+| #208 | npm advisories |
+| #210 | SWMM's other aquifer checks |
+| #211 | 2D results: disk errors and resumed runs, engine and CLI |
+| #214 | the same, GUI |
+| #EPNUM | interop6, interop7 |
 
 ## Measurements
 
@@ -347,8 +334,7 @@ merged build. The water distribution byte gate is identical on all 11 models.
 ## Added during the pass
 
 - **Security advisories.** `just deny` failed on `main` for six new advisories.
-  Fixed by PR #186, merged. The branches were cut before it, so each fails
-  `deny` until it is brought up to date with `main`.
+  Fixed by #186. New npm advisories were fixed by #208.
 - **Later, not in this pass: replace chrono with jiff** (owner's choice). chrono
   is unmaintained (RUSTSEC-2026-0543, ignored in `deny.toml` and
   `.cargo/audit.toml` until then). It is used by the wds engine,
@@ -365,13 +351,17 @@ merged build. The water distribution byte gate is identical on all 11 models.
 - **Drainage editor units** (owner's choice). Storage surface area, and the area
   column of a storage curve, are shown and typed in m² or ft². They were shown
   in m² under a ha or ac label and stored as typed. A tidal curve's hours are
-  hours, not seconds. Branch 17.
+  hours, not seconds. #207.
 - **Input files count for staleness** (owner's choice). Results show as out of
   date when a rain, climate or interface file the run read has changed since.
-  Branch 14. External `[TIMESERIES]` files do not count, because no GUI run
+  #204. External `[TIMESERIES]` files do not count, because no GUI run
   reads them.
 - **Lost 2D results** (owner's choice). A run whose 2D results file cannot be
-  created or published finishes as Done with a warning. Branch 15.
+  created or published finishes as Done with a warning. #205.
+- **Disk errors and resumed 2D runs** (owner's choice). A disk error while 2D
+  results are written no longer discards the network results, and a resumed
+  run's surface lines up with its timeline. #211 and #214.
+- **Aquifers match SWMM's refusals** (owner's choice). #210.
 
 ## What a reviewer should know
 
@@ -417,7 +407,9 @@ they are outside the approved items.
    (0.113 against SWMM's 0.110 ML in one test).
 6. Parcel evaporation is reported as the full potential rate.
 7. A routing interface file whose records are out of order: refuse it?
-8. SWMM checks more aquifer parameters than Hydra does.
+8. Settled by #210. Hydra still refuses some things SWMM accepts: parcel
+   overrides outside the moisture range, `inf` and `nan`, a `[GWF]` line for a
+   parcel with no groundwater line, and abbreviated `[GWF]` types.
 9. The SDK opener does not refuse a missing temperature record (uds spec §12.1).
 10. `FILLED_CIRCULAR` fill is added again on each validate or save.
 11. `MODIFIED_HORTON` and `GREEN_AMPT` given on a parcel lose that word at import.
@@ -437,22 +429,27 @@ they are outside the approved items.
     EPANET starts at 0%. Reservoir supply is not counted in the mass added.
 18. EPANET export: a rule with several actions repeats THEN (EPANET error 221),
     and pressure-driven options are dropped when the model is demand-driven.
-19. EPANET import: a pump line ending in a keyword with no value, and short
-    control lines, are skipped silently.
+19. EPANET import: settled by items 16 and 17, except:
+    - `DISABLED` on a rule is read but does not switch the rule off. That needs
+      a new public field on `Rule`.
+    - EPANET refuses a pump `POWER` of 0 or less and a negative `SPEED`. Hydra
+      accepts them, because the GUI can create them and a saved project would
+      stop opening.
+    - EPANET refuses controls on check valves and numeric controls on a GPV.
+      Hydra accepts them for the same reason.
+    - `Statistic AVERAGED` is read as a plain series. Fixing it changes results.
+    - A time such as `1:2:3:4` is refused, though EPANET opens it.
 
 **GUI**
 
 20. Auxiliary file names that differ only by case, or one file serving two
     references when one is missing. Older affected projects cannot be detected.
 21. Settled: see "Input files count for staleness" above.
-22. **Fix soon.** A disk error while 2D results are being written fails the run
-    at its end and discards its network results too. The engine reports one error
-    for both files (`engine.rs`, `finish_results`), so the fix starts there.
+22. Settled by #211 and #214.
 23. A failed load keeps the previous network in memory behind the error.
 24. The GUI and demo do not use the new `open_with_auxiliaries`.
-25. **Fix soon.** A resumed run's 2D results hold only the part after the resume,
-    while its network results hold all of it. The GUI uses one period number for
-    both, so the surface is shown at the wrong times. By reading, not run.
+25. Settled by #211 and #214. The surface from before a resume is still lost,
+    because the GUI discards a cancelled run's 2D file.
 26. If an old `results.2d.out` cannot be deleted (a Windows file lock), the GUI
     can show it as the new run's surface.
 27. Undoing a role change away from a weir is probably refused: the editor reads
