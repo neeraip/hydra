@@ -546,6 +546,67 @@ fn rule_clauses_follow_epanets_order() {
     }
 }
 
+// ── [REACTIONS] ──────────────────────────────────────────────────────────────
+
+/// The ID and coefficient (per day) of every pipe and tank the line sets.
+fn reactions(line: &str) -> Vec<(String, f64)> {
+    let elements = "[TANKS]\n2 40 50 10 120 50 0\n7 40 50 10 120 50 0\n\
+                    [PIPES]\n2 J1 2 10 300 100 0 Open\n15b J1 7 10 300 100 0 Open\n\
+                    \"K 1\" J1 J2 10 300 100 0 Open";
+    let net = read("TITLE", &format!("{elements}\n[REACTIONS]\n{line}"));
+    let bulk = line.to_ascii_uppercase().starts_with("BULK");
+    let pipes = net.links.iter().filter_map(|l| match &l.kind {
+        LinkKind::Pipe(p) => Some((&l.base.id, if bulk { p.bulk_coeff } else { p.wall_coeff }?)),
+        _ => None,
+    });
+    let tanks = net.nodes.iter().filter_map(|n| match &n.kind {
+        NodeKind::Tank(t) if t.bulk_coeff != 0.0 => Some((&n.base.id, t.bulk_coeff)),
+        _ => None,
+    });
+    let mut set: Vec<(String, f64)> = pipes
+        .chain(tanks)
+        .map(|(id, k)| {
+            (
+                id.trim_matches('"').to_string(),
+                (k * 86400.0 * 1e6).round() / 1e6,
+            )
+        })
+        .collect();
+    set.sort_by(|a, b| a.0.cmp(&b.0));
+    set
+}
+
+#[test]
+fn a_reaction_range_sets_every_element_within_it() {
+    for (line, ids) in [
+        ("Bulk 10 -0.5", &["10"][..]),
+        ("Bulk 10 20 -0.5", &["10", "15b", "20"]),
+        // The ends are whole numbers, so 2 is not between them.
+        ("Bulk 9 20x -0.5", &["10", "15b", "20"]),
+        ("Bulk 20 10 -0.5", &[]),
+        // Character order: the check valve pipe is a pipe, the valve is not.
+        ("Bulk C Q -0.5", &["C1", "K 1", "P1", "P2"]),
+        ("Bulk 0 2 -0.5", &["10", "15b", "2"]),
+        ("Bulk 10 20 ignored -0.5", &["10", "15b", "20"]),
+        ("Tank 2 -0.5", &["2"]),
+        ("Tank 1 6 -0.5", &["2"]),
+        ("Tank 2 7 -0.5", &["2", "7"]),
+        ("Tank R T9 -0.5", &["T1"]),
+        ("Bulk NOPE -0.5", &[]),
+        ("Bulk PU1 -0.5", &[]),
+        ("Bulk 10", &[]),
+    ] {
+        let expected: Vec<_> = ids.iter().map(|id| (id.to_string(), -0.5)).collect();
+        assert_eq!(reactions(line), expected, "{line}");
+    }
+    let wall = |line| -> Vec<String> { reactions(line).into_iter().map(|(id, _)| id).collect() };
+    assert_eq!(wall("Wall 10 -0.5"), ["10"]);
+    assert_eq!(wall("Wall 10 20 -0.5"), ["10", "15b", "20"]);
+    refused("REACTIONS", "Bulk 10 20 banana");
+    refused("REACTIONS", "Wall 10 20 banana");
+    refused("REACTIONS", "Tank 2 7 banana");
+}
+
 // ── [PUMPS] ──────────────────────────────────────────────────────────────────
 
 #[test]

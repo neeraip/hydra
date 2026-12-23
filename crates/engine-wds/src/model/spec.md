@@ -659,6 +659,8 @@ Tolerances kept beyond EPANET: `CLOSE` for `CLOSED`; `!=` and `EQUALS` as operat
 > 
 > **DEVIATION from EPANET:** a status word compared with a node's attribute, such as `TANK T1 LEVEL IS OPEN`, is refused. EPANET opens it and then compares the status of an unrelated link.
 
+In `[REACTIONS]`, a line beginning `BULK`, `WALL` or `TANK` gives a coefficient to named elements: pipes for the first two, tanks for the last. With three fields the second is one ID, and an ID that names no such element is ignored. With four or more, the second and third are the ends of a range of IDs, matched as a `[STATUS]` range is, and the last field is the coefficient. Links other than pipes, and nodes other than tanks, take no coefficient even when their ID is within the range. A line of fewer than three fields is ignored.
+
 In `[PUMPS]`, the fields after the two nodes are read as keyword and value pairs. A keyword begins with `POWER`, `HEAD`, `PATT` or `SPEE`; any other with a value is refused. A final field with no value after it is ignored, as EPANET ignores it. The `EMITTER EXPONENT` option must be a positive number; without a value it is ignored, as EPANET ignores it. In `[REPORT]`, a number given to `PAGESIZE`, `PRECISION`, `ABOVE` or `BELOW` must be readable.
 
 **Duplicate identifiers:** defining two nodes with the same ID (across `[JUNCTIONS]`, `[RESERVOIRS]`, and `[TANKS]`) or two links with the same ID (across `[PIPES]`, `[PUMPS]`, and `[VALVES]`) is a parse error naming the duplicated ID. This matches EPANET, which treats a duplicate ID as a hard error (error 215). A node and a link may share the same ID.
