@@ -44,8 +44,11 @@ export function onIpcError(handler: IpcErrorHandler): () => void {
   };
 }
 
-/** Either what a command answered, or the fact that it could not be asked. */
-export type IpcResult<T> = { ok: true; value: T } | { ok: false };
+/** Either what a command answered, or the fact that it could not be asked.
+ *  `error` is what the command rejected with, absent outside a Tauri shell. */
+export type IpcResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error?: unknown };
 
 /**
  * Silent variant that keeps "answered nothing" apart from "could not ask".
@@ -73,7 +76,7 @@ export async function tryInvokeResult<T>(
     // eslint-disable-next-line no-console
     console.warn(`[ipc] ${cmd} failed:`, err);
     ipcErrorHandler?.(cmd, err);
-    return { ok: false };
+    return { ok: false, error: err };
   }
 }
 

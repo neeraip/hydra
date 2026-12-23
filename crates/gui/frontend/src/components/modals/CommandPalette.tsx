@@ -218,6 +218,7 @@ export function CommandPalette() {
     toggleSettings,
     toggleShortcutCard,
     bumpProjects,
+    clearNetworkLoadFailure,
   } = useAppState();
   const { undo, redo } = useUndoRedo();
   const { project: activeProject } = useActiveProject();
@@ -729,6 +730,7 @@ export function CommandPalette() {
         openAndLoadNetwork(activeProjectEngine)
           .then((imported) => {
             if (imported) {
+              clearNetworkLoadFailure();
               bumpNetwork();
               // The history describes the model that was just replaced.
               // Every entry names its elements by id, and those ids now
@@ -1019,6 +1021,7 @@ export function CommandPalette() {
       simLinks,
       simRegions,
       bumpNetwork,
+      clearNetworkLoadFailure,
       openIssuesPanel,
       toggleTaskTray,
       showToast,
