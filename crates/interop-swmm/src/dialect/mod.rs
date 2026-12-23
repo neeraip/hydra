@@ -22,6 +22,8 @@ pub mod overland;
 pub mod overland_out;
 pub mod quality;
 pub mod rain;
+#[cfg(test)]
+mod robustness_tests;
 pub mod rpt_writer;
 pub mod session;
 pub mod snow_rdii;
@@ -121,6 +123,8 @@ const EPANET_ONLY_SECTIONS: &[&str] = &[
 /// this stays cheap enough to run against every registered engine before
 /// any model is read.
 pub fn recognize(bytes: &[u8]) -> Recognition {
+    // §14.2: a byte-order mark is not content, here as when reading.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     // Shape test first: an INP file opens with a section header or a
     // comment. Anything else is no INP dialect at all.
     let first = bytes

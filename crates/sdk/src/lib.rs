@@ -227,7 +227,9 @@ pub use hydra_engine_wds::descriptors;
 pub use hydra_engine_uds as uds;
 
 /// The SWMM dialect: INP import (`swmm::session::open` opens a `uds`
-/// session straight from model text), OUT/RPT output, interface files,
+/// session straight from model text, and
+/// `swmm::session::open_with_auxiliaries` opens one together with the
+/// files it declares), OUT/RPT output, interface files,
 /// recognition, and `swmm::inp_writer::write_inp` to serialise a network
 /// back to SWMM input text. It writes the model as it stands *after*
 /// import's validation and repairs, which is not a copy of the file it
