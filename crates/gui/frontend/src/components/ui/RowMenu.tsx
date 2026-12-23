@@ -307,7 +307,7 @@ export function RowMenu({
                     borderRadius: 5,
                     background: "transparent",
                     color: item.disabled
-                      ? "var(--text-tertiary)"
+                      ? "var(--mark-faint)"
                       : item.danger
                         ? "var(--status-error)"
                         : item.warning

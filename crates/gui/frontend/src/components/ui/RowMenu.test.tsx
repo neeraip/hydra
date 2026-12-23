@@ -40,6 +40,21 @@ function press(key: string): string | null | undefined {
   return document.activeElement?.textContent;
 }
 
+describe("RowMenu in colour", () => {
+  it("fades an item that is off, and not the reason it is off", () => {
+    // `textContrast.test.ts` holds the --text-* colours to 4.5:1.
+    openInDialog([
+      { ...ITEMS[0], disabledReason: "Already first" },
+      { label: "Clear", onSelect: noop, detail: "Frees 2 GB" },
+    ]);
+    const item = screen.getByRole("menuitem", { name: /Move up/ });
+    expect(item.style.color).toBe("var(--mark-faint)");
+    for (const said of ["Already first", "Frees 2 GB"]) {
+      expect(screen.getByText(said).style.color).toBe("var(--text-tertiary)");
+    }
+  });
+});
+
 describe("RowMenu on the keyboard", () => {
   it("opens on its first item that can be chosen", () => {
     openInDialog();

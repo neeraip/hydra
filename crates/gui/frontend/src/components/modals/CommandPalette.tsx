@@ -1147,7 +1147,7 @@ export function CommandPalette() {
             style={{
               width: 18,
               height: 18,
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               flexShrink: 0,
             }}
           />

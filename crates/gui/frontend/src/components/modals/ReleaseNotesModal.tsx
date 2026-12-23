@@ -59,7 +59,7 @@ function OpenReleaseButton({ url }: { url: string }) {
         border: "none",
         borderRadius: 4,
         background: "transparent",
-        color: "var(--text-tertiary)",
+        color: "var(--mark-faint)",
         cursor: "pointer",
         padding: 0,
         flexShrink: 0,
@@ -69,7 +69,7 @@ function OpenReleaseButton({ url }: { url: string }) {
       }}
       onMouseLeave={(e) => {
         (e.currentTarget as HTMLButtonElement).style.color =
-          "var(--text-tertiary)";
+          "var(--mark-faint)";
       }}
     >
       <ArrowTopRightOnSquareIcon style={{ width: 12, height: 12 }} />
@@ -269,7 +269,7 @@ export function ReleaseNotesModal({
                         width: 14,
                         height: 14,
                         flexShrink: 0,
-                        color: "var(--text-tertiary)",
+                        color: "var(--mark-faint)",
                         transform: isOpen ? "none" : "rotate(-90deg)",
                         transition: "transform var(--t-fast)",
                       }}

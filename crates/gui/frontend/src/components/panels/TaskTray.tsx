@@ -369,7 +369,7 @@ export function TaskTray() {
             style={{
               border: "none",
               background: "transparent",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               cursor: "pointer",
               padding: 4,
               borderRadius: 5,
@@ -384,7 +384,7 @@ export function TaskTray() {
             onMouseLeave={(e) => {
               const el = e.currentTarget as HTMLButtonElement;
               el.style.background = "transparent";
-              el.style.color = "var(--text-tertiary)";
+              el.style.color = "var(--mark-faint)";
             }}
           >
             <XMarkIcon style={{ width: 14, height: 14 }} />

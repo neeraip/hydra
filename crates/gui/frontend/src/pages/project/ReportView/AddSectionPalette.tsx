@@ -60,7 +60,7 @@ export function AddSectionPalette({
     >
       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
         <MagnifyingGlassIcon
-          style={{ width: 12, height: 12, color: "var(--text-tertiary)" }}
+          style={{ width: 12, height: 12, color: "var(--mark-faint)" }}
         />
         <input
           ref={inputRef}

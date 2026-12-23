@@ -857,7 +857,7 @@ export function BarToggle({
           active && !disabled
             ? "var(--accent)"
             : disabled
-              ? "var(--text-tertiary)"
+              ? "var(--mark-faint)"
               : "var(--text-secondary)",
         opacity: disabled ? 0.5 : 1,
         cursor: disabled ? "default" : "pointer",

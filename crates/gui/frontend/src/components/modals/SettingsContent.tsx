@@ -563,7 +563,7 @@ export function SettingsContent() {
               ...ROW_BUTTON,
               color:
                 clearing || usage?.resultsBytes === 0
-                  ? "var(--text-tertiary)"
+                  ? "var(--mark-faint)"
                   : "var(--text-primary)",
               cursor:
                 clearing || usage?.resultsBytes === 0 ? "default" : "pointer",

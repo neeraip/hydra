@@ -673,7 +673,7 @@ export function NetworkList({
               background: "none",
               border: "none",
               cursor: "pointer",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               display: "flex",
               padding: 2,
             }}
@@ -701,7 +701,7 @@ export function NetworkList({
               }`,
               borderRadius: 4,
               cursor: "pointer",
-              color: dimOffscreen ? "var(--accent)" : "var(--text-tertiary)",
+              color: dimOffscreen ? "var(--accent)" : "var(--mark-faint)",
               display: "flex",
               padding: 3,
               flexShrink: 0,
@@ -719,7 +719,7 @@ export function NetworkList({
               background: "none",
               border: "none",
               cursor: "pointer",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               display: "flex",
               padding: 2,
             }}

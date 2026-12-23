@@ -171,7 +171,7 @@ export function ShortcutCard({ onClose }: { onClose: () => void }) {
             style={{
               border: "none",
               background: "transparent",
-              color: "var(--text-tertiary)",
+              color: "var(--mark-faint)",
               cursor: "pointer",
               fontSize: "var(--text-2xl)",
               lineHeight: 1,

@@ -120,7 +120,7 @@ export function MenuGroupLabel({
       <span style={{ letterSpacing: "0.05em", textTransform: "uppercase" }}>
         {children}
       </span>
-      {hint && <span style={{ opacity: 0.85 }}> · {hint}</span>}
+      {hint && <span> · {hint}</span>}
     </div>
   );
 }

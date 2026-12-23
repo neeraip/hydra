@@ -227,7 +227,7 @@ export function CanvasSlider({
             right: 3,
             top: "50%",
             height: 1,
-            background: "var(--text-tertiary)",
+            background: "var(--mark-faint)",
           }}
         />
         <div

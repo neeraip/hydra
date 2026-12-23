@@ -97,7 +97,7 @@ const rowButton: React.CSSProperties = {
   borderRadius: 4,
   border: "none",
   background: "transparent",
-  color: "var(--text-tertiary)",
+  color: "var(--mark-faint)",
   cursor: "pointer",
   flexShrink: 0,
 };
@@ -394,7 +394,7 @@ export function SectionList({
                 data-tooltip="Drag to reorder"
                 style={{
                   display: "flex",
-                  color: "var(--text-tertiary)",
+                  color: "var(--mark-faint)",
                   cursor: drag ? "grabbing" : "grab",
                   flexShrink: 0,
                   // Stops the gesture being stolen by scrolling on touch and
@@ -721,7 +721,7 @@ function DragGhost({
         style={{
           width: ICON_PX,
           height: ICON_PX,
-          color: "var(--text-tertiary)",
+          color: "var(--mark-faint)",
           flexShrink: 0,
         }}
       />

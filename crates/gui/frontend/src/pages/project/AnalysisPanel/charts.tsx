@@ -119,7 +119,7 @@ export function Sparkline({
             y1={0}
             x2={xAt(markerIndex)}
             y2={h}
-            stroke="var(--text-tertiary)"
+            stroke="var(--mark-faint)"
             strokeWidth={1}
             strokeDasharray="3 3"
           />

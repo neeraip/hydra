@@ -92,12 +92,15 @@
 
   /* Text */
   --text-primary: #e2e2ec;
-  /* 4.69:1 on --bg-app. #78788c measured 4.43:1 — under the 4.5:1 WCAG AA
-     floor for normal text, which matters because this is the token body
-     copy uses (settings descriptions, table sub-labels). */
-  --text-secondary: #7c7c90;
-  /* 2.36:1 — decorative only. Never use for text a reader must parse. */
-  --text-tertiary: #4e4e62;
+  /* All three are at least 4.5:1 (WCAG AA for normal text) on every
+     ground, and on a hovered or selected row, in every theme.
+     `textContrast.test.ts` holds them to it. */
+  --text-secondary: #a2a2b6;
+  --text-tertiary: #9494aa;
+  /* 2.36:1. For marks that repeat what something else says (an icon with a
+     name of its own, a separator) and controls that are switched off. Never
+     for text a reader must parse: that is --text-tertiary. */
+  --mark-faint: #4e4e62;
   --text-disabled: #3a3a4c;
 
   /* Accent */
@@ -164,7 +167,8 @@
 
   --text-primary: #14213a;
   --text-secondary: #4a536a;
-  --text-tertiary: #8090a8;
+  --text-tertiary: #566078;
+  --mark-faint: #8090a8;
   --text-disabled: #aab3c5;
 
   --accent: #2a3140;
@@ -236,7 +240,8 @@
   --border-focus: rgba(232, 236, 244, 0.85);
   --shadow-key: rgba(0, 0, 0, 0.7);
   --text-secondary: #b4b4cc;
-  --text-tertiary: #8a8aa8;
+  --text-tertiary: #a0a0bc;
+  --mark-faint: #8a8aa8;
   --status-success: #4dc98a;
   --status-warning: #e0b020;
   --status-error: #e05050;
@@ -248,7 +253,8 @@
   --border-focus: rgba(46, 114, 194, 0.8);
   --shadow-key: rgba(0, 0, 0, 0.28);
   --text-secondary: #2e3c56;
-  --text-tertiary: #4e6080;
+  --text-tertiary: #465672;
+  --mark-faint: #4e6080;
 }
 
 /* The anchor of the whole type scale: every `--text-*` token is rem-relative,
@@ -1659,7 +1665,7 @@ select:focus-visible {
   border: none;
   border-radius: 5px;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--mark-faint);
   cursor: pointer;
   opacity: 0;
   transition:
