@@ -788,15 +788,12 @@ impl NetworkQuality {
     /// The concentration reported for model link `li`: its channel state,
     /// or a structure's upstream-vertex pass-through.
     pub fn link_concentration(&self, router: &Router, p: usize, li: usize) -> Option<f64> {
-        let chans = router.channel_transport();
-        if let Some((k, _)) = chans.iter().enumerate().find(|(_, c)| c.0 == li) {
+        if let Some(k) = router.chan_of(li) {
             return Some(self.c_channel[p][k]);
         }
         router
-            .structure_transport()
-            .iter()
-            .find(|s| s.0 == li)
-            .map(|&(_, from, to, q)| self.c_vertex[p][if q >= 0.0 { from } else { to }])
+            .structure_ends(li)
+            .map(|(from, to, q)| self.c_vertex[p][if q >= 0.0 { from } else { to }])
     }
 }
 
@@ -969,5 +966,100 @@ mod mass_source_tests {
                 DryWeather | WetWeather | Subsurface | Sewer | External | Surface => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod link_concentration_tests {
+    use super::NetworkQuality;
+    use crate::hydraulics::routing::Router;
+
+    /// A link reads its own channel, or the vertex its structure is
+    /// drawing from, whichever way the water runs. Channels and structures
+    /// alternate here, so a link's number is never its element's number.
+    #[test]
+    fn a_link_reads_its_own_channel_or_its_structures_upstream_vertex() {
+        // O1 stands above J2, so W1 runs backwards; W2 runs forwards.
+        let inp = "\
+[OPTIONS]
+FLOW_UNITS    CMS
+ROUTING_STEP  5
+
+[JUNCTIONS]
+J1  100  5
+J2  100  5
+
+[OUTFALLS]
+O1  100  FIXED  102
+O2  99   FREE
+O3  99   FREE
+
+[ORIFICES]
+W1  J2  O1  SIDE  0  0.65  NO
+
+[CONDUITS]
+C1  J1  J2  200  0.013  0  0
+C2  J2  O3  200  0.013  0  0
+
+[WEIRS]
+W2  J1  O2  TRANSVERSE  0.1  1.8  NO
+
+[XSECTIONS]
+W1  RECT_CLOSED  0.5  0.5  0  0
+C1  RECT_OPEN    2    1    0  0
+C2  RECT_OPEN    2    1    0  0
+W2  RECT_OPEN    1    1    0  0
+
+[POLLUTANTS]
+A  MG/L  0  0  0  0  NO
+B  MG/L  0  0  0  0  NO
+";
+        let (net, _) = crate::dialect::objects::parse_network(inp);
+        let mut router = Router::build(&net).expect("router build");
+        router.advance(1800.0, &|_, lat: &mut [f64]| {
+            lat.fill(0.0);
+            lat[0] = 0.5;
+        });
+        let mut q = NetworkQuality::build(&router, &net).expect("quality build");
+        for p in 0..2 {
+            for (v, c) in q.c_vertex[p].iter_mut().enumerate() {
+                *c = (100 * (p + 1) + v) as f64;
+            }
+            for (k, c) in q.c_channel[p].iter_mut().enumerate() {
+                *c = (1000 * (p + 1) + k) as f64;
+            }
+        }
+
+        let link = |id: &str| net.links.iter().position(|l| l.id == id).expect("link");
+        let flow = |id: &str| router.structure_ends(link(id)).expect("structure").2;
+        assert!(flow("W1") < 0.0, "W1 must run backwards: {}", flow("W1"));
+        assert!(flow("W2") > 0.0, "W2 must run forwards: {}", flow("W2"));
+
+        let chans = router.channel_transport();
+        let structs = router.structure_transport();
+        assert_eq!((2, 2), (chans.len(), structs.len()));
+        for p in 0..2 {
+            for li in 0..net.links.len() {
+                // The search the map replaced.
+                let searched = chans
+                    .iter()
+                    .position(|c| c.0 == li)
+                    .map(|k| q.c_channel[p][k])
+                    .or_else(|| {
+                        let s = structs.iter().find(|s| s.0 == li)?;
+                        Some(q.c_vertex[p][if s.3 >= 0.0 { s.1 } else { s.2 }])
+                    });
+                assert!(searched.is_some());
+                assert_eq!(searched, q.link_concentration(&router, p, li), "link {li}");
+            }
+            // J1 feeds W2; O1, vertex 2, feeds W1 backwards.
+            let base = 100.0 * (p + 1) as f64;
+            assert_eq!(Some(base), q.link_concentration(&router, p, link("W2")));
+            assert_eq!(
+                Some(base + 2.0),
+                q.link_concentration(&router, p, link("W1"))
+            );
+        }
+        assert_eq!(None, q.link_concentration(&router, 0, net.links.len()));
     }
 }
