@@ -812,7 +812,10 @@ gated by the `[REPORT]` selection — with the metadata carrying everything
 a consumer needs to interpret them: unit codes, object identifiers in
 record order, pollutant names and concentration units, and the reporting
 clock (including undoing the backdated start, so served times are true
-record instants).
+record instants). Reading the metadata costs a number of file reads that
+follows its size in bytes, not the number of fields in it: a large model
+has tens of thousands of identifiers, and every open and every resume
+reads them all.
 
 **The text report** reproduces the predecessor's layout, not merely its
 content. The report is a compatibility surface: it is read by people
