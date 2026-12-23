@@ -82,6 +82,8 @@ const GROUNDS = [
 ];
 /** What a hovered or chosen row lays over the ground its list is on. */
 const ROW_STATES = ["nav-hover", "bg-input", "selection-bg", "accent-dim"];
+/** The black laid over a dialog's panel to make its footer. */
+const FOOTER_SHADE = 0.18;
 const LIST_GROUNDS = ["bg-app", "bg-panel", "bg-card"];
 
 describe.each(THEMES)("text contrast, %s", (_, tokens) => {
@@ -107,6 +109,15 @@ describe.each(THEMES)("text contrast, %s", (_, tokens) => {
       }))
       .filter((s) => s.ratio < 4.5);
     expect(short).toEqual([]);
+  });
+
+  // A dialog's footer is shaded, and the third colour is too quiet there.
+  it("--text-secondary is at least 4.5:1 on a shaded footer", () => {
+    const panel = over(tokens, "bg-panel", app);
+    const footer = panel.map((c) => c * (1 - FOOTER_SHADE)) as Rgb;
+    expect(
+      contrast(over(tokens, "text-secondary", footer), footer),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 
   it("keeps the three text colours in order", () => {
