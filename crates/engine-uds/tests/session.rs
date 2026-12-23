@@ -1487,6 +1487,140 @@ THEN CONDUIT C1 STATUS = CLOSED",
     assert_eq!(log[0].3, "R1");
 }
 
+/// Hours at which a rule on `premise` shut and reopened its conduit, over
+/// 48 h from noon on 31 May of `year`.
+fn hours_shut(premise: &str, year: i32) -> Vec<(f64, bool)> {
+    let inp = control_model(&format!(
+        "RULE R1
+IF SIMULATION {premise}
+THEN CONDUIT C1 STATUS = CLOSED
+ELSE CONDUIT C1 STATUS = OPEN"
+    ))
+    .replace(
+        "START_DATE    06/01/2024",
+        &format!("START_DATE    05/31/{year}"),
+    )
+    .replace("START_TIME    00:00", "START_TIME    12:00")
+    .replace(
+        "END_DATE      06/01/2024",
+        &format!("END_DATE      06/02/{year}"),
+    )
+    .replace("END_TIME      04:00", "END_TIME      12:00");
+    let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+    sim.run();
+    sim.control_actions()
+        .iter()
+        .map(|(t, _, setting, _)| (t / 3600.0, *setting == 0.0))
+        .collect()
+}
+
+/// Assert `premise` shuts and reopens the conduit at the given hours,
+/// before 1970 and after it. 1965 and 1971 share one calendar.
+fn assert_hours_shut(premise: &str, expect: &[(f64, bool)]) {
+    for year in [1965, 1971] {
+        let got = hours_shut(premise, year);
+        assert!(
+            got.len() == expect.len()
+                && got
+                    .iter()
+                    .zip(expect)
+                    .all(|(g, e)| (g.0 - e.0).abs() < 0.02 && g.1 == e.1),
+            "{premise} in {year}: {got:?}, expected {expect:?}"
+        );
+    }
+}
+
+/// §9.1: a rule's clock and calendar hold before 1970, where the day count
+/// is negative and rounding toward zero answers with the next day.
+#[test]
+fn a_rules_clock_and_calendar_hold_before_1970() {
+    assert_hours_shut(
+        "CLOCKTIME >= 18:00",
+        &[(6.0, true), (12.0, false), (30.0, true), (36.0, false)],
+    );
+    // 1 June fell on a Tuesday, the 152nd day of either year.
+    assert_hours_shut("DAY = TUE", &[(12.0, true), (36.0, false)]);
+    assert_hours_shut("MONTH = 6", &[(12.0, true)]);
+    assert_hours_shut("DAYOFYEAR = 152", &[(12.0, true), (36.0, false)]);
+}
+
+/// §10.1: an interpolated daily temperature follows the hour of the day
+/// before 1970 as after it. Read off a negative clock, the hour was
+/// negative too, and the air cooled below the day's own minimum.
+#[test]
+fn a_daily_temperature_follows_the_clock_before_1970() {
+    let run = |year: i32| -> Vec<f64> {
+        let records = (1..=30)
+            .map(|day| hydra_engine_uds::model::DailyClimate {
+                date: hydra_interop_swmm::options::Date {
+                    year,
+                    month: 6,
+                    day,
+                },
+                tmax: Some(30.0),
+                tmin: Some(10.0),
+                evap: None,
+                wind: None,
+            })
+            .collect();
+        let inp = control_model("")
+            .replace("06/01/2024", &format!("06/02/{year}"))
+            .replace("END_TIME      04:00", "END_TIME      23:59")
+            + "
+[TEMPERATURE]
+FILE  climate.txt
+";
+        let (mut sim, _, _) =
+            hydra_interop_swmm::session::open_with_climate(&inp, records).expect("open");
+        sim.run();
+        sim.snapshots.iter().map(|s| s.system[0]).collect()
+    };
+    let (before, after) = (run(1965), run(1971));
+    assert!(before.len() > 90, "{}", before.len());
+    for (b, a) in before.iter().zip(&after) {
+        assert!((9.9..30.1).contains(b), "{b} °C is outside the day");
+        assert!((b - a).abs() < 1e-6, "{b} °C in 1965, {a} °C in 1971");
+    }
+}
+
+/// §10.1: the sweeping season opens on its own day before 1970. The day
+/// before it was read as the first day of it.
+#[test]
+fn the_sweeping_season_opens_on_its_day_before_1970() {
+    let admitted = |year: i32, opens: &str| -> f64 {
+        let inp = washoff_model(
+            "[WASHOFF]
+RES  TSS  EXP  0.5  1.2  80  0
+
+[LOADINGS]
+S1  TSS  40
+",
+        )
+        .replace("06/01/2024", &format!("05/31/{year}"))
+        .replace(
+            "REPORT_STEP   0:15:00",
+            &format!("REPORT_STEP   0:15:00\nSWEEP_START   {opens}\nSWEEP_END     06/30"),
+        )
+        .replace("[LANDUSES]\nRES", "[LANDUSES]\nRES  1  1  5")
+        .replace("RAIN  0:00  25\nRAIN  1:00  25\nRAIN  2:00  0", {
+            "RAIN  0:00  0\nRAIN  3:00  25\nRAIN  5:00  0"
+        });
+        let (mut sim, _, _) = hydra_interop_swmm::session::open(&inp).expect("open");
+        sim.run();
+        sim.quality_ledger("TSS").expect("ledger").0
+    };
+    let after = admitted(1971, "06/01");
+    assert!(
+        admitted(1971, "05/31") < 0.7 * after,
+        "a sweep must take a visible share for this to test anything"
+    );
+    let before = admitted(1965, "06/01");
+    assert!(
+        (before - after).abs() < 1e-6 * after,
+        "washed off {before} g in 1965 and {after} g in 1971"
+    );
+}
+
 #[test]
 fn priority_resolves_conflicting_rules_per_link() {
     // Both rules always fire on the same conduit; the higher priority

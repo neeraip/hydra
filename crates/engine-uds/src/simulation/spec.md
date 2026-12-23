@@ -29,6 +29,11 @@ false rather than raising an error — file semantics, adopted — but
 validation warns on a premise that can never hold, rather than leaving it
 silently inert.
 
+The clock time is the time since midnight, and the day, month, and day of
+year are those of the calendar day containing the instant. They hold for a
+run on any date, before the origin of the clock's day count included: the
+day containing an instant is the greatest whole day not after it.
+
 Premise comparisons — and the constant values in actions — read in the
 **file's unit system**, the same boundary rule as §14.6's expressions: the
 observed quantity is presented in the units its author wrote the rule for,
@@ -149,6 +154,12 @@ hour and ended at five past lasts 240 seconds.
 > StartDateTime) * SECperDAY)`; the run loop's `NewRoutingTime <
 > RoutingDuration` in `swmm5.c:473`.*
 
+
+Every calendar quantity a forcing reads from these clocks, the hour of the
+day behind an interpolated daily temperature (§3.1) and the day of the year
+behind the sweeping season (§8.2) among them, is taken as §9.1 takes a
+rule's: it is right on any date, before the origin of the day count or
+after it.
 
 Per routing period: hydrology advances by whole hydrology steps until it
 covers the routing period's end; routing advances one trial step under §6.5's
