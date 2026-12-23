@@ -680,19 +680,34 @@ fn own_attributes(kind_id: &str) -> Vec<AttributeDescriptor> {
         // is writable. Six of the twelve were published read-only and the
         // other six were not published at all — so an aquifer could be
         // looked at, partly, and changed in no respect.
+        //
+        // The soil parameters start at the values the predecessor's own
+        // editor offers: 5 in/hr, 15 ft, 14 ft and 0.002 in/hr, stated here
+        // in SI. The two elevations declare nothing, because where the
+        // ground is belongs to the site.
         "aquifer" => vec![
-            rw("porosity", "Porosity", num(), None),
-            rw("wiltingPoint", "Wilting point", num(), None),
-            rw("fieldCapacity", "Field capacity", num(), None),
-            rw("conductivity", "Conductivity", num(), Some("infiltration")),
-            rw("conductivitySlope", "Conductivity slope", num(), None),
-            rw("tensionSlope", "Tension slope", num(), Some("depth")),
-            rw("upperEvapFrac", "Upper evap. fraction", num(), None),
-            rw("lowerEvapDepth", "Lower evap. depth", num(), Some("depth")),
+            rw("porosity", "Porosity", numd(0.5), None),
+            rw("wiltingPoint", "Wilting point", numd(0.15), None),
+            rw("fieldCapacity", "Field capacity", numd(0.30), None),
+            rw(
+                "conductivity",
+                "Conductivity",
+                numd(127.0),
+                Some("infiltration"),
+            ),
+            rw("conductivitySlope", "Conductivity slope", numd(10.0), None),
+            rw("tensionSlope", "Tension slope", numd(4.572), Some("depth")),
+            rw("upperEvapFrac", "Upper evap. fraction", numd(0.35), None),
+            rw(
+                "lowerEvapDepth",
+                "Lower evap. depth",
+                numd(4.2672),
+                Some("depth"),
+            ),
             rw(
                 "lowerLossCoeff",
                 "Deep percolation",
-                num(),
+                numd(0.0508),
                 Some("infiltration"),
             ),
             // The two the refusal to create one was about: an aquifer
@@ -700,7 +715,7 @@ fn own_attributes(kind_id: &str) -> Vec<AttributeDescriptor> {
             // that asks for them is what makes a new one possible.
             rw("bottomElev", "Bottom elevation", num(), Some("elevation")),
             rw("waterTableElev", "Water table", num(), Some("elevation")),
-            rw("upperMoisture", "Initial upper moisture", num(), None),
+            rw("upperMoisture", "Initial upper moisture", numd(0.30), None),
         ],
         "snowpack" => vec![
             attr("surfaces", "Surfaces defined", num(), None),
@@ -1232,6 +1247,32 @@ fn var(
 
 #[cfg(test)]
 mod tests {
+
+    /// A new aquifer starts from the values the catalog declares, so
+    /// those have to describe one that can exist (§4.1): each limit below
+    /// is one the groundwater reservoir needs to hold.
+    #[test]
+    fn a_new_aquifer_starts_within_its_physical_range() {
+        let schema = attribute_schema("aquifer");
+        // A form opens a field at zero where nothing is declared.
+        let opens_at = |key: &str| {
+            let attr = schema.iter().find(|a| a.key == key).expect(key);
+            match attr.kind {
+                OptionKind::Number { default, .. } => default.unwrap_or(0.0),
+                _ => panic!("{key} is not a number"),
+            }
+        };
+        let (dry, moisture) = (opens_at("wiltingPoint"), opens_at("upperMoisture"));
+        let porosity = opens_at("porosity");
+        assert!(dry > 0.0 && porosity < 1.0);
+        assert!(dry < opens_at("fieldCapacity") && opens_at("fieldCapacity") < porosity);
+        assert!(dry <= moisture && moisture <= porosity);
+        assert!(opens_at("conductivity") > 0.0);
+        assert!(opens_at("conductivitySlope") >= 0.0);
+        assert!(opens_at("tensionSlope") >= 0.0);
+        assert!((0.0..=1.0).contains(&opens_at("upperEvapFrac")));
+        assert!(opens_at("waterTableElev") >= opens_at("bottomElev"));
+    }
 
     /// A reference names a kind, and a kind id that no catalog entry
     /// answers to is a completion list that can never be built (spec

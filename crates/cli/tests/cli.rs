@@ -697,3 +697,141 @@ fn checkpointing_a_distribution_model_is_refused() {
         .code(1)
         .stderr(predicate::str::contains("does not checkpoint"));
 }
+
+// ── External 2D mesh beside other auxiliary files (uds §14.15) ───────────
+
+const MESH: &str = ";; UNITS: SI (m)\n\
+    [2D_VERTICES]\n0 0 10\n1 0 10 VA\n0 1 10\n\
+    [2D_TRIANGLES]\n0 1 2 0.02\n";
+
+/// A small drainage model coupled to a mesh. `gage` is where the rain gage
+/// reads from; `rest` is any further sections, the mesh among them.
+fn mesh_model(gage: &str, rest: &str) -> String {
+    format!(
+        "[OPTIONS]\nFLOW_UNITS CMS\nINFILTRATION HORTON\n\
+         START_DATE 01/01/2024\nEND_DATE 01/01/2024\nEND_TIME 06:00:00\n\
+         WET_STEP 00:05:00\nREPORT_STEP 00:15:00\nROUTING_STEP 30\n\
+         [RAINGAGES]\nG1 INTENSITY 1:00 1.0 {gage}\n\
+         [SUBCATCHMENTS]\nS1 G1 J1 1 50 100 0.5 0\n\
+         [SUBAREAS]\nS1 0.01 0.1 0.05 0.05 25 OUTLET\n\
+         [INFILTRATION]\nS1 75 5 4 7 0\n\
+         [JUNCTIONS]\nJ1 10 4 0 0 0\n\
+         [OUTFALLS]\nO1 9 FREE NO\n\
+         [CONDUITS]\nC1 J1 O1 100 0.013 0 0 0 0\n\
+         [XSECTIONS]\nC1 CIRCULAR 1 0 0 0 1\n\
+         [TIMESERIES]\nT 0:00 20\nT 5:00 0\n\
+         [2D_VERTEX_NODE_MAP]\nVA J1\n\
+         {rest}"
+    )
+}
+
+/// Run that meshed drainage model twice, once with the mesh inline and
+/// once with it in `terrain.2dm`, and return both results files.
+///
+/// `files` are the auxiliary files to write beside the models.
+fn run_mesh_inline_and_external(
+    gage: &str,
+    extra: &str,
+    files: &[(&str, &[u8])],
+) -> (Vec<u8>, Vec<u8>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("terrain.2dm"), MESH).expect("write");
+    for (name, text) in files {
+        std::fs::write(dir.path().join(name), text).expect("write");
+    }
+    let run = |name: &str, mesh: &str| {
+        let model = mesh_model(gage, &format!("{extra}{mesh}"));
+        let inp = dir.path().join(format!("{name}.inp"));
+        let out = dir.path().join(format!("{name}.out"));
+        std::fs::write(&inp, model).expect("write");
+        hydra_run()
+            .arg(&inp)
+            .arg("--results")
+            .arg(&out)
+            .arg("--summary")
+            .arg(dir.path().join(format!("{name}.rpt")))
+            .assert()
+            .success();
+        assert!(
+            dir.path().join(format!("{name}.2d.out")).exists(),
+            "the mesh was not in the {name} run"
+        );
+        std::fs::read(&out).expect("results")
+    };
+    (
+        run("inline", MESH),
+        run("external", "[2D_MESH_FILE]\nFILE terrain.2dm\n"),
+    )
+}
+
+/// A rain file beside an external mesh used to be read and then dropped,
+/// so the run stopped with a message that the file was not supplied.
+#[test]
+fn an_external_mesh_runs_with_a_rain_file() {
+    let run = |depth: &str| {
+        run_mesh_inline_and_external(
+            "FILE rain.dat STA1 MM",
+            "",
+            &[(
+                "rain.dat",
+                format!("STA1 2024 1 1 0 0 {depth}\nSTA1 2024 1 1 1 0 {depth}\n").as_bytes(),
+            )],
+        )
+    };
+    let (inline, external) = run("20");
+    assert!(inline == external, "the external mesh changed the results");
+    // A different record gives different results, so the match above is not
+    // two runs with no rain.
+    assert!(external != run("30").1, "the rain file reaches the results");
+}
+
+/// A climate file beside an external mesh was dropped without a word when
+/// only the temperature came from it: the run succeeded on the built-in
+/// default temperature.
+#[test]
+fn an_external_mesh_runs_with_a_climate_file() {
+    let run = |extra: &str, tmax: &str| {
+        run_mesh_inline_and_external(
+            "TIMESERIES T",
+            &format!("[TEMPERATURE]\nFILE clim.dat\n{extra}"),
+            &[(
+                "clim.dat",
+                format!("STA 2024 1 1 {tmax} 20 5 0\n").as_bytes(),
+            )],
+        )
+    };
+    let (inline, external) = run("", "35");
+    assert!(inline == external, "the external mesh changed the results");
+    assert!(
+        external != run("", "45").1,
+        "the climate file reaches the results"
+    );
+
+    // Evaporation from the same file used to stop the run instead.
+    let (inline, external) = run("[EVAPORATION]\nTEMPERATURE\n", "35");
+    assert!(inline == external, "the external mesh changed the results");
+}
+
+/// A rainfall interface file beside an external mesh was dropped too.
+#[test]
+fn an_external_mesh_runs_with_a_rainfall_interface_file() {
+    let gage = "FILE rain.dat STA1 MM";
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("rain.dat"),
+        "STA1 2024 1 1 0 0 20\nSTA1 2024 1 1 1 0 20\n",
+    )
+    .expect("write");
+    let inp = dir.path().join("save.inp");
+    let saving = mesh_model(gage, &format!("[FILES]\nSAVE RAINFALL rain.rff\n{MESH}"));
+    std::fs::write(&inp, saving).expect("write");
+    hydra_run().arg(&inp).assert().success();
+    let cache = std::fs::read(dir.path().join("rain.rff")).expect("the cache was saved");
+
+    let (inline, external) = run_mesh_inline_and_external(
+        gage,
+        "[FILES]\nUSE RAINFALL rain.rff\n",
+        &[("rain.rff", &cache)],
+    );
+    assert!(inline == external, "the external mesh changed the results");
+}
