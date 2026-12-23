@@ -1483,7 +1483,7 @@ Duration  0
                 // `ABOVE` goes in and `>` comes out, and both are the
                 // same premise. What is shown is what is saved, which
                 // `the_statement_shown_is_the_statement_written` holds.
-                "IF NODE T1 LEVEL > 30.0000",
+                "IF NODE T1 LEVEL > 30",
                 "THEN LINK P1 STATUS IS CLOSED",
             ]
         );

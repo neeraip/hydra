@@ -21,8 +21,9 @@ export function SidecarChecklist({
   sidecars: SidecarRef[];
   /** A locate dialog is already open — the buttons wait for it. */
   busy: boolean;
-  /** The user wants to point at a missing file on disk. */
-  onLocate: () => void;
+  /** The user wants to point at this missing file on disk. It is named as
+   * the model names it, because two references can share a file name. */
+  onLocate: (reference: string) => void;
 }) {
   if (sidecars.length === 0) return null;
   return (
@@ -99,7 +100,7 @@ export function SidecarChecklist({
               <button
                 type="button"
                 disabled={busy}
-                onClick={onLocate}
+                onClick={() => onLocate(sidecar.file)}
                 className="legend-picker-option"
                 style={{ flexShrink: 0, width: "auto", padding: "2px 10px" }}
               >

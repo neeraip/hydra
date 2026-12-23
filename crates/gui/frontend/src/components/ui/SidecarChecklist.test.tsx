@@ -45,6 +45,7 @@ describe("SidecarChecklist", () => {
     expect(screen.getByText(/simulations will\s+refuse to run/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Locate…" }));
     expect(onLocate).toHaveBeenCalledTimes(1);
+    expect(onLocate).toHaveBeenCalledWith("climate.txt");
   });
 
   it("holds the Locate buttons while a dialog is open", () => {

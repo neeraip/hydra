@@ -247,13 +247,13 @@ export function NewProjectWizard({ onClose, initial = null }: Props) {
     setDetectedSidecars([]);
   }
 
-  /** Point at a referenced data file on disk; the backend refuses one the
-   * model never names, so a mis-aimed pick cannot silently do nothing. */
-  async function handleLocateAux() {
+  /** Point at one referenced data file on disk. The backend refuses a pick
+   * with another file name, so a mis-aimed one cannot silently do nothing. */
+  async function handleLocateAux(reference: string) {
     if (locating) return;
     setLocating(true);
     try {
-      const refreshed = await attachAuxFile();
+      const refreshed = await attachAuxFile(reference);
       if (refreshed) setDetectedSidecars(refreshed);
     } catch (e) {
       showToast(formatIpcError(e), "error");
@@ -590,7 +590,9 @@ export function NewProjectWizard({ onClose, initial = null }: Props) {
                       <SidecarChecklist
                         sidecars={detectedSidecars}
                         busy={locating}
-                        onLocate={() => void handleLocateAux()}
+                        onLocate={(reference) =>
+                          void handleLocateAux(reference)
+                        }
                       />
                       {coordsProjected && (
                         <div>
