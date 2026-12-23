@@ -605,7 +605,7 @@ impl Controls {
                 let today = super::time::calendar_day(view.date_days);
                 match attr {
                     SimAttr::Time => view.elapsed / 86_400.0,
-                    SimAttr::Date => view.date_days,
+                    SimAttr::Date => today as f64,
                     SimAttr::ClockTime => super::time::day_fraction(view.date_days),
                     SimAttr::Day => f64::from(super::time::weekday(today) + 1),
                     SimAttr::Month => f64::from(super::time::civil_from_days(today).month),

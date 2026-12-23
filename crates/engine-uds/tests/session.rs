@@ -1518,16 +1518,20 @@ ELSE CONDUIT C1 STATUS = OPEN"
 /// before 1970 and after it. 1965 and 1971 share one calendar.
 fn assert_hours_shut(premise: &str, expect: &[(f64, bool)]) {
     for year in [1965, 1971] {
-        let got = hours_shut(premise, year);
-        assert!(
-            got.len() == expect.len()
-                && got
-                    .iter()
-                    .zip(expect)
-                    .all(|(g, e)| (g.0 - e.0).abs() < 0.02 && g.1 == e.1),
-            "{premise} in {year}: {got:?}, expected {expect:?}"
-        );
+        assert_hours_shut_in(premise, year, expect);
     }
+}
+
+fn assert_hours_shut_in(premise: &str, year: i32, expect: &[(f64, bool)]) {
+    let got = hours_shut(premise, year);
+    assert!(
+        got.len() == expect.len()
+            && got
+                .iter()
+                .zip(expect)
+                .all(|(g, e)| (g.0 - e.0).abs() < 0.02 && g.1 == e.1),
+        "{premise} in {year}: {got:?}, expected {expect:?}"
+    );
 }
 
 /// §9.1: a rule's clock and calendar hold before 1970, where the day count
@@ -1542,6 +1546,26 @@ fn a_rules_clock_and_calendar_hold_before_1970() {
     assert_hours_shut("DAY = TUE", &[(12.0, true), (36.0, false)]);
     assert_hours_shut("MONTH = 6", &[(12.0, true)]);
     assert_hours_shut("DAYOFYEAR = 152", &[(12.0, true), (36.0, false)]);
+}
+
+/// §9.1: a date is a whole calendar day, true from one midnight to the
+/// next. Compared with the time of day still in it, a date was equal for
+/// no more than an instant, and passed as soon as its day began.
+#[test]
+fn a_rules_date_is_true_all_day() {
+    for (premise, expect) in [
+        ("DATE = 06/01", vec![(12.0, true), (36.0, false)]),
+        ("DATE > 06/01", vec![(36.0, true)]),
+        ("DATE <= 06/01", vec![(0.0, true), (36.0, false)]),
+        (
+            "DATE <> 06/01",
+            vec![(0.0, true), (12.0, false), (36.0, true)],
+        ),
+    ] {
+        for year in [1965, 1971] {
+            assert_hours_shut_in(&format!("{premise}/{year}"), year, &expect);
+        }
+    }
 }
 
 /// §10.1: an interpolated daily temperature follows the hour of the day
