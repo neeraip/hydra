@@ -410,7 +410,8 @@ mod tests {
             .valve("TCV", "R1", "J1", ValveType::Tcv, 12.0, 35.0)
             .build();
         net.nodes[1].base.elevation = 0.0;
-        let (gpm, foot, psi) = (1.0 / 15_850.3, 1.0 / 3.2808, 1.0 / 1.4219);
+        net.options.specific_gravity = 0.8;
+        let (gpm, foot, psi) = (1.0 / 15_850.3, 1.0 / 3.2808, 1.0 / (1.4219 * 0.8));
         let (node, link) = (PremiseObject::Node, PremiseObject::Link);
         for (units, object, attribute, unit) in [
             (FlowUnits::Gpm, link(1), A::Flow, gpm),
