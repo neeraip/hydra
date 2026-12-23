@@ -110,9 +110,11 @@ A tolerance fixed in internal units would not do: 0.001 m³/s is almost 16 gal/m
 
 > **DEVIATION from EPANET:** `FILLTIME` and `DRAINTIME` are compared in hours, the unit the file states them in, so their tolerance is 0.001 h (3.6 s). EPANET converts the threshold to seconds first, and its tolerance is 0.001 s.
 
-`TIME` and `CLOCKTIME` are compared exactly.
+`TIME` and `CLOCKTIME` have no tolerance. The inequalities compare the time at which the rules are being checked. Equality cannot: the rules are checked only at sub-step boundaries, and a time between two of them would never be equal to either. So $=$ holds at a check when the clock read the threshold at some instant after the previous check, up to and including this one, and $\neq$ holds when it did not. With $t'$ and $t$ the times of the previous check and this one, the instants are those of the half-open interval $(t',\, t]$. The first sub-step of a hydraulic period has the start of that period as its $t'$, so the intervals leave no gap and no instant falls in two of them. A clock time recurs every day, so an interval across midnight is no different from any other, and one a day long contains every clock time. The run's opening instant belongs to no interval: `TIME = 0` never holds, and a `CLOCKTIME` equal to the starting clock time first holds a day later.
 
-*Source: `rules.c` `checkvalue`.*
+The action still takes effect at the end of the sub-step that contains the threshold, like that of any other rule, so a rule for 2:35 with a 6-minute rule step acts at 2:36.
+
+*Source: `rules.c` `checkvalue`, `checktime`.*
 
 **Logical combination**: consecutive premises within a rule are joined by `AND` or `OR`, evaluated **left to right with a single accumulated boolean** — `acc = acc AND next` or `acc = acc OR next` — exactly as EPANET evaluates them. There is no operator precedence: "A OR B AND C" is (A OR B) AND C.
 

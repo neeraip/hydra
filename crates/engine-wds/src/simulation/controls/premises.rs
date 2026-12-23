@@ -28,11 +28,14 @@ const KW_PER_W: f64 = 1.0e-3;
 /// boolean and no operator precedence — the predecessor's evaluation, so
 /// "A OR B AND C" is (A OR B) AND C (§4.2.2). Micropolis's night schedule
 /// is written exactly that way and means exactly that.
+///
+/// `t` is the time of this check and `since` that of the one before it.
 pub(crate) fn evaluate_premises(
     premises: &[Premise],
     network: &Network,
     node_states: &[NodeState],
     link_states: &[LinkState],
+    since: f64,
     t: f64,
 ) -> bool {
     if premises.is_empty() {
@@ -41,7 +44,7 @@ pub(crate) fn evaluate_premises(
 
     let mut acc = true;
     for premise in premises {
-        let truth = eval_single_premise(premise, network, node_states, link_states, t);
+        let truth = eval_single_premise(premise, network, node_states, link_states, since, t);
         match premise.connective {
             Some(LogicOp::Or) => acc = acc || truth,
             Some(LogicOp::And) | None => acc = acc && truth,
@@ -55,6 +58,7 @@ fn eval_single_premise(
     network: &Network,
     node_states: &[NodeState],
     link_states: &[LinkState],
+    since: f64,
     t: f64,
 ) -> bool {
     let lhs = premise_lhs(premise, network, node_states, link_states, t);
@@ -66,13 +70,35 @@ fn eval_single_premise(
         premise.attribute,
         PremiseAttribute::Time | PremiseAttribute::ClockTime
     ) {
-        apply_operator_exact(lhs, premise.operator, premise.value)
+        // An equality asks whether the clock read the threshold since the
+        // last check, not whether it reads it now (§4.2.2).
+        let equality = matches!(premise.operator, PremiseOperator::Eq | PremiseOperator::Neq);
+        let reading = if equality && clock_passed(premise, network, since, t) {
+            premise.value
+        } else {
+            lhs
+        };
+        apply_operator_exact(reading, premise.operator, premise.value)
     } else {
         let options = &network.options;
         let ucf = make_ucf(options.flow_units, options.specific_gravity);
         let tol = PREMISE_TOL / premise_factor(premise, &network.links, &ucf);
         apply_operator(lhs, premise.operator, premise.value, tol)
     }
+}
+
+/// Whether the clock read a time premise's threshold at an instant in
+/// `(since, t]` (§4.2.2).
+fn clock_passed(premise: &Premise, network: &Network, since: f64, t: f64) -> bool {
+    const DAY: f64 = 86_400.0;
+    // The latest instant, no later than `t`, at which it did.
+    let latest = if premise.attribute == PremiseAttribute::ClockTime {
+        let first = premise.value - network.options.start_clocktime;
+        first + ((t - first) / DAY).floor() * DAY
+    } else {
+        premise.value
+    };
+    since < latest && latest <= t
 }
 
 fn premise_lhs(
@@ -276,7 +302,7 @@ mod tests {
             net_flow,
             ..NodeState::default()
         }];
-        evaluate_premises(&[premise], &network, &node_states, &[], 0.0)
+        evaluate_premises(&[premise], &network, &node_states, &[], 0.0, 0.0)
     }
 
     /// §4.2.2: premises combine left to right with one accumulated
@@ -302,8 +328,9 @@ mod tests {
             value: 50.0,
             connective: conn,
         };
-        let eval =
-            |premises: &[Premise]| evaluate_premises(premises, &network, &states, &[], 100.0);
+        let eval = |premises: &[Premise]| {
+            evaluate_premises(premises, &network, &states, &[], 100.0, 100.0)
+        };
         // A(true) OR B(false) AND C(false) => (T or F) and F => false.
         assert!(!eval(&[
             clock(true, None),
@@ -413,7 +440,7 @@ mod tests {
                     value: 10.0 * unit,
                     connective: None,
                 };
-                evaluate_premises(&[premise], &net, &ns, &ls, 0.0)
+                evaluate_premises(&[premise], &net, &ns, &ls, 0.0, 0.0)
             };
             let what = format!("{units:?} {object:?} {attribute:?}");
             for (operator, inside, outside) in [
@@ -429,6 +456,78 @@ mod tests {
                 assert!(!holds(operator, outside), "{what} {operator:?} {outside}");
             }
         }
+    }
+
+    /// §4.2.2: an equality on time holds at the one check whose interval
+    /// `(since, t]` contains the threshold.
+    #[test]
+    fn a_time_equality_holds_once_the_clock_has_passed_it() {
+        const H: f64 = 3600.0;
+        let mut network = tank_network();
+        network.options.start_clocktime = 6.0 * H;
+        let states = [NodeState::default()];
+        let time = PremiseAttribute::Time;
+        let clock = PremiseAttribute::ClockTime;
+        for (attribute, value, since, t, expected) in [
+            (time, 2.5, 2.0, 3.0, true),
+            (time, 3.0, 2.0, 3.0, true),
+            (time, 2.0, 2.0, 3.0, false),
+            (time, 3.5, 2.0, 3.0, false),
+            (time, 1.5, 2.0, 3.0, false),
+            // Elapsed time does not recur.
+            (time, 2.5, 26.0, 27.0, false),
+            // The clock starts at 6:00, so 8:30 is 2.5 h into the run.
+            (clock, 8.5, 2.0, 3.0, true),
+            (clock, 9.0, 2.0, 3.0, true),
+            (clock, 8.0, 2.0, 3.0, false),
+            (clock, 2.5, 2.0, 3.0, false),
+            (clock, 8.5, 26.0, 27.0, true),
+            // Across midnight, 18 h in, and up to it.
+            (clock, 23.5, 17.0, 19.0, true),
+            (clock, 0.5, 17.0, 19.0, true),
+            (clock, 0.0, 17.0, 19.0, true),
+            (clock, 0.0, 17.0, 18.0, true),
+            (clock, 24.0, 17.0, 18.0, true),
+            (clock, 12.0, 17.0, 19.0, false),
+            // A day holds every clock time, its own start included.
+            (clock, 12.0, 17.0, 41.0, true),
+            (clock, 23.0, 17.0, 41.0, true),
+            (clock, 6.0, 0.0, 1.0, false),
+        ] {
+            let holds = |operator| {
+                let premise = Premise {
+                    object: PremiseObject::Clock,
+                    attribute,
+                    operator,
+                    value: value * H,
+                    connective: None,
+                };
+                evaluate_premises(&[premise], &network, &states, &[], since * H, t * H)
+            };
+            let what = format!("{attribute:?} {value} in ({since}, {t}]");
+            assert_eq!(holds(PremiseOperator::Eq), expected, "= {what}");
+            assert_eq!(holds(PremiseOperator::Neq), !expected, "<> {what}");
+        }
+    }
+
+    /// §4.2.2: an inequality reads the clock at the check, whatever it read
+    /// on the way there.
+    #[test]
+    fn a_time_inequality_ignores_the_interval() {
+        let network = tank_network();
+        let states = [NodeState::default()];
+        let holds = |operator| {
+            let premise = Premise {
+                object: PremiseObject::Clock,
+                attribute: PremiseAttribute::Time,
+                operator,
+                value: 50.0,
+                connective: None,
+            };
+            evaluate_premises(&[premise], &network, &states, &[], 0.0, 100.0)
+        };
+        assert!(holds(PremiseOperator::Gt) && holds(PremiseOperator::Ge));
+        assert!(!holds(PremiseOperator::Lt) && !holds(PremiseOperator::Le));
     }
 
     #[test]

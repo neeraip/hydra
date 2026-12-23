@@ -6,7 +6,8 @@ use crate::{ActionValue, LinkKind, LinkState, LinkStatus, Network, NodeState};
 use super::premises::evaluate_premises;
 use super::simple::{resolve_control_action, CONST_HP_INIT_FLOW_M3S};
 
-/// Evaluates §4.2 rules against the current hydraulic state at time `t`.
+/// Evaluates §4.2 rules against the current hydraulic state at time `t`,
+/// the rules having last been checked at `since`.
 ///
 /// Every rule contributes its THEN actions (premise true) or its ELSE actions
 /// (premise false) to one pending set. The set is resolved to one winner per
@@ -20,6 +21,7 @@ pub(crate) fn eval_rules(
     network: &Network,
     node_states: &[NodeState],
     link_states: &[LinkState],
+    since: f64,
     t: f64,
 ) -> Option<(Vec<(usize, ActionValue)>, bool)> {
     struct Pending<'a> {
@@ -34,7 +36,8 @@ pub(crate) fn eval_rules(
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
 
     for rule in network.rules.iter().filter(|rule| rule.enabled) {
-        let premise_true = evaluate_premises(&rule.premises, network, node_states, link_states, t);
+        let premise_true =
+            evaluate_premises(&rule.premises, network, node_states, link_states, since, t);
         let actions = if premise_true {
             &rule.then_actions
         } else {
@@ -267,8 +270,8 @@ mod tests {
         let node_states = vec![NodeState::default()];
         let link_states = vec![LinkState::default()];
 
-        let (actions, any_then) =
-            eval_rules(&network, &node_states, &link_states, 0.0).expect("else actions expected");
+        let (actions, any_then) = eval_rules(&network, &node_states, &link_states, 0.0, 0.0)
+            .expect("else actions expected");
 
         assert!(!any_then);
         assert_eq!(actions.len(), 1);
@@ -309,6 +312,7 @@ mod tests {
                 &[NodeState::default()],
                 &[LinkState::default()],
                 0.0,
+                0.0,
             );
             match fired?.0.as_slice() {
                 [(0, ActionValue::Setting(v))] => Some(*v),
@@ -345,7 +349,7 @@ mod tests {
             status: LinkStatus::Open,
             ..LinkState::default()
         };
-        let (actions, _) = eval_rules(&network, &[NodeState::default()], &[open], 0.0)
+        let (actions, _) = eval_rules(&network, &[NodeState::default()], &[open], 0.0, 0.0)
             .expect("the valid action stands");
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].0, 0);
@@ -372,8 +376,8 @@ mod tests {
             ..LinkState::default()
         };
         let nodes = [NodeState::default()];
-        assert!(eval_rules(&network, &nodes, &[state(1.2)], 0.0).is_none());
-        assert!(eval_rules(&network, &nodes, &[state(1.0)], 0.0).is_some());
+        assert!(eval_rules(&network, &nodes, &[state(1.2)], 0.0, 0.0).is_none());
+        assert!(eval_rules(&network, &nodes, &[state(1.0)], 0.0, 0.0).is_some());
     }
 
     #[test]
