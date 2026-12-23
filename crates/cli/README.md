@@ -99,6 +99,10 @@ would return a confident wrong answer instead of an error.
 | `3` | I/O error (permission denied, HTTP 5xx, network failure) |
 | `4` | Internal error (unexpected engine state; please report a bug) |
 
+If only the 2D surface results (`.2d.out`) cannot be written, Hydra still
+finishes the network results and the report, then exits with code `3`. The
+error message names the surface file.
+
 ## License
 
 [AGPL v3](https://github.com/neeraip/hydra/blob/main/LICENSE). See [COMMERCIAL_LICENSE.md](https://github.com/neeraip/hydra/blob/main/COMMERCIAL_LICENSE.md) for commercial licensing options.

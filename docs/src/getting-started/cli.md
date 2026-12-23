@@ -209,6 +209,10 @@ rather than that the run raised none.
 | `3` | I/O error: write failed, permission denied, HTTP 5xx |
 | `4` | Internal error: unexpected engine state; please report a bug |
 
+If only the 2D surface results (`.2d.out`) cannot be written, Hydra still
+finishes the network results and the report, then exits with code `3`. The
+error message names the surface file.
+
 > **Breaking change:** internal errors previously exited with code `2` (the
 > solver-error code). They now exit with the dedicated code `4`; codes
 > `0`–`3` are unchanged.
