@@ -489,7 +489,7 @@ pub(crate) fn create_uds_curve(net: &mut Network, id: &str, role: &str) -> Resul
         // Two points, as a curve of one is a value and every evaluation
         // of it an extrapolation — and not none, which the writer would
         // drop at the next save. The shape is entered afterwards.
-        points: vec![(0.0, 0.0), (1.0, 1.0)],
+        points: vec![(0.0, 0.0), (super::uds_attrs::curve_x_unit(kind), 1.0)],
     });
     Ok(())
 }
@@ -1565,6 +1565,11 @@ O1 100 0
         let made = net.curves.iter().find(|c| c.id == "ST9").expect("ST9");
         assert_eq!(made.kind, hydra::uds::model::CurveKind::Storage);
         assert_eq!(made.points.len(), 2, "a curve of one point is a value");
+
+        // A new tidal curve runs to hour 1, not to second 1.
+        create_uds_curve(&mut net, "TD9", "TIDAL").expect("a tidal curve");
+        let tidal = net.curves.iter().find(|c| c.id == "TD9").expect("TD9");
+        assert_eq!(tidal.points, vec![(0.0, 0.0), (3600.0, 1.0)]);
 
         // A role no reader knows is refused rather than written.
         assert!(create_uds_curve(&mut net, "X", "NOPE").is_err());

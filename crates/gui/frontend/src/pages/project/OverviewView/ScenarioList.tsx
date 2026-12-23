@@ -80,6 +80,21 @@ export function ScenarioList({
   );
 }
 
+/** What a scenario's row says about its last run. */
+export function scenarioRunStatus(state: string): {
+  label: string;
+  color: string;
+} {
+  switch (state) {
+    case "simulated":
+      return { label: "simulated", color: "var(--status-success)" };
+    case "stale":
+      return { label: "edited", color: "#f59e0b" };
+    default:
+      return { label: "not run", color: "var(--text-tertiary)" };
+  }
+}
+
 function ScenarioRow({
   scenario,
   depth,
@@ -89,7 +104,7 @@ function ScenarioRow({
   depth: number;
   first: boolean;
 }) {
-  const ran = scenario.state === "simulated";
+  const { label, color } = scenarioRunStatus(scenario.state);
   return (
     <div
       style={{
@@ -101,7 +116,7 @@ function ScenarioRow({
         borderTop: first ? "none" : "1px solid var(--border)",
       }}
     >
-      <Dot color={ran ? "var(--status-success)" : "var(--text-tertiary)"} />
+      <Dot color={color} />
       <span
         style={{
           fontSize: "var(--text-lg)",
@@ -118,7 +133,7 @@ function ScenarioRow({
       <span
         style={{ fontSize: "var(--text-sm)", color: "var(--text-tertiary)" }}
       >
-        {ran ? "simulated" : "not run"}
+        {label}
       </span>
     </div>
   );
