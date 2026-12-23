@@ -1240,3 +1240,52 @@ fn mass_balance_closes_for_a_trace_at_any_node() {
         assert_abs_diff_eq!(mb.ratio(), 1.0, epsilon = 1e-9);
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Pipes that stop, then reverse (§6.3)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// A pipe holds quality 1 in its upstream half and 0 in its downstream half
+/// when it stops. While it stands, each end reads the water next to it. When
+/// it reverses, the water that entered last leaves first.
+#[test]
+fn a_pipe_that_pauses_then_reverses_returns_the_last_water_first() {
+    for first_flow in [0.02, -0.02] {
+        let (net, ns, mut ls, _) = TestNetworkBuilder::new()
+            .with_options(SimulationOptions {
+                quality_mode: QualityMode::Chemical,
+                qual_step: 5.0,
+                quality_tolerance: 0.0,
+                ..SimulationOptions::default()
+            })
+            .junction("J1", 0.0, 0.0)
+            .junction("J2", 0.0, 0.0)
+            .hw_pipe("P1", "J1", "J2", 200.0, 12.0, 100.0)
+            .build_with_favad();
+        let (upstream, downstream) = if first_flow > 0.0 { (0, 1) } else { (1, 0) };
+
+        ls[0].flow = first_flow;
+        let mut state = init_quality(&net, &ns, &ls).unwrap();
+        let pipe = state.pipe_quality[0].as_mut().unwrap();
+        let volume = pipe.segments[0].volume;
+        pipe.segments = [0.0, 1.0]
+            .map(|concentration| crate::quality::Segment {
+                volume: 0.5 * volume,
+                concentration,
+            })
+            .into();
+
+        ls[0].flow = 0.0;
+        advance_quality(&mut state, &net, &ns, &ls, 600.0, 0.0);
+        assert_eq!(
+            (state.node_conc[upstream], state.node_conc[downstream]),
+            (1.0, 0.0),
+            "stagnant after {first_flow} m3/s"
+        );
+
+        // A quarter of the pipe comes back.
+        ls[0].flow = -first_flow;
+        advance_quality(&mut state, &net, &ns, &ls, 0.25 * volume / 0.02, 600.0);
+        assert_relative_eq!(state.node_conc[upstream], 1.0, max_relative = 1e-12);
+    }
+}

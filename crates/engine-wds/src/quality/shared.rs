@@ -32,7 +32,8 @@ pub struct Segment {
 #[derive(Debug, Clone)]
 pub struct PipeQuality {
     pub segments: VecDeque<Segment>,
-    /// Last-known flow sign: `true` = positive (from_node → to_node).
+    /// Orientation (§6.3): the sign of the last flow that was not stagnant,
+    /// positive being from_node → to_node; 0 until there has been one.
     pub flow_dir: i8,
 }
 

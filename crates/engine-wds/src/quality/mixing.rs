@@ -1,8 +1,6 @@
 use super::reactions::bulk_rate;
-use super::shared::{
-    push_segment_merge, qual_flow_dir, MassBalance, PipeQuality, Segment, TankQuality, C_MAX,
-};
-use crate::{LinkState, Network, NodeState, QualityMode};
+use super::shared::{push_segment_merge, MassBalance, PipeQuality, Segment, TankQuality, C_MAX};
+use crate::{Network, NodeState, QualityMode};
 
 /// Advances a single tank's quality state for one sub-step (§6.7).
 /// Returns the outflow concentration.
@@ -231,7 +229,6 @@ pub(super) fn stagnant_conc(
     node_0: usize,
     node_links: &[usize],
     network: &Network,
-    link_states: &[LinkState],
     pipe_quality: &[Option<PipeQuality>],
 ) -> f64 {
     let mut sum = 0.0_f64;
@@ -242,10 +239,9 @@ pub(super) fn stagnant_conc(
             Some(p) => p,
             None => continue,
         };
-        // Use quality flow direction: stagnant (|q| < Q_STAG) treated as
-        // positive, matching EPANET's semantics where dir >= 0 means N2 is
-        // the downstream end.
-        let dir = qual_flow_dir(link_states[k].flow);
+        // The orientation the segments are stored in (§6.3), which a
+        // stagnant pipe keeps.
+        let dir = pq.flow_dir;
         let is_inflow_to_node = (dir >= 0 && link.base.to_idx() == node_0)
             || (dir < 0 && link.base.from_idx() == node_0);
         let c_near = if is_inflow_to_node {

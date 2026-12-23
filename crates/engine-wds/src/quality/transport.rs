@@ -188,7 +188,6 @@ pub(super) fn transport_step(
                         node_0,
                         &state.node_links[node_0],
                         network,
-                        link_states,
                         &state.pipe_quality,
                     );
                 }

@@ -54,6 +54,10 @@ Flow directions do not change within the hydraulic period. If any pipe flow dire
 
 Each pipe is represented as an ordered list of **segments**, each with a volume $v_s$ and a uniform constituent concentration $c_s$. Segments are ordered from upstream to downstream in the direction of positive flow (or reversed for negative flow).
 
+A pipe's **orientation** is the direction of its last flow that was not stagnant (§6.3.1), or positive if it has had none. The segment order follows the orientation, so it is reversed when flow resumes against the orientation, however long the pipe stood still in between.
+
+> **DEVIATION from EPANET:** EPANET compares a new flow direction only with that of the period before. A pipe that stops and then reverses is never seen to reverse, so its water leaves in the wrong order: the last to enter comes out last, not first. Hydra remembers the orientation through the pause.
+
 #### 6.3.1 Topological Sort
 
 Nodes must be processed in topological (upstream-first) order so that a node's outflow concentration can be computed from all its upstream inputs in a single pass. The sort is performed using Kahn's algorithm on the current flow-direction graph:
@@ -122,7 +126,11 @@ at junction $i$ and `quality_mode ∈ {CHEMICAL, AGE}`, the junction concentrati
 
 $$c_i = \frac{1}{|\mathcal{N}(i)|} \sum_{k \in \mathcal{N}(i)} c_{k,\text{near}}$$
 
-where $c_{k,\text{near}}$ is the concentration of the segment at the end of pipe $k$ facing node $i$ (the front segment for inflow pipes, the back segment for outflow pipes). This prevents unphysical drift at dead-end nodes. The trigger is **gross** inflow, not net inflow: a junction whose inflow and outflow balance is not stagnant.
+where $c_{k,\text{near}}$ is the concentration of the segment at the end of pipe $k$ facing node $i$ (the front segment for inflow pipes, the back segment for outflow pipes). A stagnant pipe counts as inflow or outflow by its orientation (§6.3). This prevents unphysical drift at dead-end nodes.
+
+> **DEVIATION from EPANET:** EPANET takes every stagnant pipe as flowing in its positive direction here, so after negative flow it reads the segment at the far end of the pipe.
+
+The trigger is **gross** inflow, not net inflow: a junction whose inflow and outflow balance is not stagnant.
 
 #### 6.4.3 Reservoirs
 

@@ -219,11 +219,13 @@ pub fn advance_quality(
     if dirs_changed || state.needs_topo {
         for (k, &new_dir) in new_dirs.iter().enumerate() {
             if let Some(Some(pq)) = state.pipe_quality.get_mut(k) {
-                // Reverse segments only on actual sign flip (not stagnant transitions).
                 if (new_dir as i16) * (pq.flow_dir as i16) < 0 {
                     pq.segments.make_contiguous().reverse();
                 }
-                pq.flow_dir = new_dir;
+                // A stagnant pipe keeps its orientation (§6.3).
+                if new_dir != 0 {
+                    pq.flow_dir = new_dir;
+                }
             }
             state.flow_dir[k] = new_dir;
         }
