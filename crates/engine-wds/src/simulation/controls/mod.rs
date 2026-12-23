@@ -352,6 +352,7 @@ mod tests {
             premises,
             then_actions,
             else_actions,
+            enabled: true,
         }
     }
 
@@ -423,7 +424,7 @@ mod tests {
             },
         ];
         let link_states = vec![open_state()];
-        let result = eval_rules(&net, &node_states, &link_states, 0.0);
+        let result = eval_rules(&net, &node_states, &link_states, 0.0, 0.0);
         assert!(result.is_some());
         let (actions, _) = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -471,7 +472,7 @@ mod tests {
             }, // N2 head < 30 → AND fails
         ];
         let link_states = vec![open_state()];
-        let result = eval_rules(&net, &node_states, &link_states, 0.0);
+        let result = eval_rules(&net, &node_states, &link_states, 0.0, 0.0);
         assert!(result.is_none());
     }
 
@@ -516,7 +517,7 @@ mod tests {
             },
         ];
         let link_states = vec![open_state()];
-        let result = eval_rules(&net, &node_states, &link_states, 0.0);
+        let result = eval_rules(&net, &node_states, &link_states, 0.0, 0.0);
         assert!(result.is_some());
     }
 
@@ -543,7 +544,7 @@ mod tests {
             (0..net.nodes.len()).map(|_| NodeState::default()).collect();
         node_states[j1].head = head;
         let link_states: Vec<_> = (0..net.links.len()).map(|_| open_state()).collect();
-        eval_rules(&net, &node_states, &link_states, 0.0).is_some()
+        eval_rules(&net, &node_states, &link_states, 0.0, 0.0).is_some()
     }
 
     #[test]
@@ -582,10 +583,10 @@ mod tests {
         }];
         // Already open: the winning open changes nothing, and the losing close
         // must not apply in its place.
-        assert!(eval_rules(&net, &node_states, &[open_state()], 0.0).is_none());
+        assert!(eval_rules(&net, &node_states, &[open_state()], 0.0, 0.0).is_none());
 
         let link_states = vec![link_in(LinkStatus::Closed, 1.0)];
-        let result = eval_rules(&net, &node_states, &link_states, 0.0);
+        let result = eval_rules(&net, &node_states, &link_states, 0.0, 0.0);
         assert!(result.is_some());
         let (actions, _) = result.unwrap();
         let status_action = actions.iter().find(|(l, _)| *l == 0).unwrap();
@@ -607,7 +608,7 @@ mod tests {
             head: 10.0,
             ..NodeState::default()
         }];
-        eval_rules(&net, &node_states, &[state], 0.0)
+        eval_rules(&net, &node_states, &[state], 0.0, 0.0)
     }
 
     fn always() -> Vec<Premise> {
@@ -759,7 +760,7 @@ mod tests {
             ..NodeState::default()
         }];
         let (actions, fired) =
-            eval_rules(&net, &node_states, &[open_state(), open_state()], 0.0).unwrap();
+            eval_rules(&net, &node_states, &[open_state(), open_state()], 0.0, 0.0).unwrap();
         assert!(!fired, "the only action left is an ELSE");
         assert!(matches!(
             actions[..],
@@ -768,7 +769,7 @@ mod tests {
 
         // With link 1 closed both actions apply, and one of them is a THEN.
         let states = [link_in(LinkStatus::Closed, 1.0), open_state()];
-        let (actions, fired) = eval_rules(&net, &node_states, &states, 0.0).unwrap();
+        let (actions, fired) = eval_rules(&net, &node_states, &states, 0.0, 0.0).unwrap();
         assert!(fired);
         assert_eq!(actions.len(), 2);
     }
@@ -813,7 +814,7 @@ mod tests {
         // Premise is false → THEN doesn't fire.  ELSE action (open) differs from
         // current state (closed).  §4.2.3: ELSE actions are applied when premise
         // is false. eval_rules returns Some with fired=false.
-        let result = eval_rules(&net, &node_states, &link_states, 0.0);
+        let result = eval_rules(&net, &node_states, &link_states, 0.0, 0.0);
         assert!(
             result.is_some(),
             "ELSE actions should be returned even when no THEN fires"
@@ -864,7 +865,7 @@ mod tests {
         ));
         let node_states = vec![NodeState::default()];
         let link_states = vec![open_state()];
-        assert!(eval_rules(&net, &node_states, &link_states, 3600.0).is_some());
-        assert!(eval_rules(&net, &node_states, &link_states, 3599.0).is_none());
+        assert!(eval_rules(&net, &node_states, &link_states, 3600.0, 3600.0).is_some());
+        assert!(eval_rules(&net, &node_states, &link_states, 3599.0, 3599.0).is_none());
     }
 }

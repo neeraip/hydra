@@ -1156,6 +1156,8 @@ pub struct Rule {
     pub then_actions: Vec<RuleAction>,
     /// Actions applied when the rule condition evaluates to false.
     pub else_actions: Vec<RuleAction>,
+    /// Whether this rule is active; disabled rules are never evaluated.
+    pub enabled: bool,
 }
 
 // ── Top-level network ─────────────────────────────────────────────────────────

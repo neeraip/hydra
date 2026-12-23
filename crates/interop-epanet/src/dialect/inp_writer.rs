@@ -1246,8 +1246,14 @@ pub fn rule_statements(network: &Network) -> Vec<Vec<String>> {
                 let val = rule_action_str(&action.value, action.link, &network.links, &ucf);
                 clauses.push(format!("ELSE LINK {} {}", lid, val));
             }
-            if rule.priority != 0.0 {
+            // DISABLED may not follow a premise (spec §4.3), so a disabled
+            // rule with no action states even a zero priority.
+            let no_action = rule.then_actions.is_empty() && rule.else_actions.is_empty();
+            if rule.priority != 0.0 || (!rule.enabled && no_action) {
                 clauses.push(format!("PRIORITY {}", rule.priority));
+            }
+            if !rule.enabled {
+                clauses.push("DISABLED".to_string());
             }
             clauses
         })

@@ -6,7 +6,8 @@ use crate::{ActionValue, LinkKind, LinkState, LinkStatus, Network, NodeState};
 use super::premises::evaluate_premises;
 use super::simple::{resolve_control_action, CONST_HP_INIT_FLOW_M3S};
 
-/// Evaluates §4.2 rules against the current hydraulic state at time `t`.
+/// Evaluates §4.2 rules against the current hydraulic state at time `t`,
+/// the rules having last been checked at `since`.
 ///
 /// Every rule contributes its THEN actions (premise true) or its ELSE actions
 /// (premise false) to one pending set. The set is resolved to one winner per
@@ -20,6 +21,7 @@ pub(crate) fn eval_rules(
     network: &Network,
     node_states: &[NodeState],
     link_states: &[LinkState],
+    since: f64,
     t: f64,
 ) -> Option<(Vec<(usize, ActionValue)>, bool)> {
     struct Pending<'a> {
@@ -33,8 +35,9 @@ pub(crate) fn eval_rules(
     let mut winners: Vec<Pending> = Vec::new();
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
 
-    for rule in &network.rules {
-        let premise_true = evaluate_premises(&rule.premises, network, node_states, link_states, t);
+    for rule in network.rules.iter().filter(|rule| rule.enabled) {
+        let premise_true =
+            evaluate_premises(&rule.premises, network, node_states, link_states, since, t);
         let actions = if premise_true {
             &rule.then_actions
         } else {
@@ -189,7 +192,8 @@ mod tests {
     use super::*;
     use crate::{
         ActionValue, DemandCategory, Junction, Link, LinkBase, LinkKind, LinkStatus, Network, Node,
-        NodeBase, NodeKind, NodeState, Pump, PumpCurveType, Rule, RuleAction, SimulationOptions,
+        NodeBase, NodeKind, NodeState, Premise, PremiseAttribute, PremiseObject, PremiseOperator,
+        Pump, PumpCurveType, Rule, RuleAction, SimulationOptions,
     };
     use std::collections::HashMap;
 
@@ -261,12 +265,13 @@ mod tests {
                 link: 1,
                 value: ActionValue::Setting(2.0),
             }],
+            enabled: true,
         }]);
         let node_states = vec![NodeState::default()];
         let link_states = vec![LinkState::default()];
 
-        let (actions, any_then) =
-            eval_rules(&network, &node_states, &link_states, 0.0).expect("else actions expected");
+        let (actions, any_then) = eval_rules(&network, &node_states, &link_states, 0.0, 0.0)
+            .expect("else actions expected");
 
         assert!(!any_then);
         assert_eq!(actions.len(), 1);
@@ -274,6 +279,55 @@ mod tests {
             ActionValue::Setting(value) => assert_eq!(*value, 2.0),
             _ => panic!("expected setting action"),
         }
+    }
+
+    #[test]
+    fn a_disabled_rule_contributes_nothing() {
+        // §4.2.3: neither its THEN nor its ELSE actions, and it does not hold
+        // a link against a lower-priority rule.
+        let act = |value| {
+            vec![RuleAction {
+                link: 1,
+                value: ActionValue::Setting(value),
+            }]
+        };
+        let rule = |priority, then, otherwise, enabled| Rule {
+            priority,
+            // Always true: a junction's level is never above this.
+            premises: vec![Premise {
+                object: PremiseObject::Node(1),
+                attribute: PremiseAttribute::Level,
+                operator: PremiseOperator::Lt,
+                value: 1.0,
+                connective: None,
+            }],
+            then_actions: act(then),
+            else_actions: act(otherwise),
+            enabled,
+        };
+        let run = |rules: Vec<Rule>| {
+            let network = pump_network_with_rules(rules);
+            let fired = eval_rules(
+                &network,
+                &[NodeState::default()],
+                &[LinkState::default()],
+                0.0,
+                0.0,
+            );
+            match fired?.0.as_slice() {
+                [(0, ActionValue::Setting(v))] => Some(*v),
+                other => panic!("one setting expected, got {other:?}"),
+            }
+        };
+        let mut never_true = rule(5.0, 2.0, 3.0, false);
+        never_true.premises.clear();
+        assert_eq!(run(vec![rule(5.0, 2.0, 3.0, true)]), Some(2.0));
+        assert_eq!(run(vec![rule(5.0, 2.0, 3.0, false)]), None);
+        assert_eq!(run(vec![never_true]), None);
+        assert_eq!(
+            run(vec![rule(5.0, 2.0, 3.0, false), rule(1.0, 4.0, 5.0, true)]),
+            Some(4.0)
+        );
     }
 
     #[test]
@@ -289,12 +343,13 @@ mod tests {
             premises: vec![],
             then_actions: vec![],
             else_actions: vec![close(0), close(2), close(1)],
+            enabled: true,
         }]);
         let open = LinkState {
             status: LinkStatus::Open,
             ..LinkState::default()
         };
-        let (actions, _) = eval_rules(&network, &[NodeState::default()], &[open], 0.0)
+        let (actions, _) = eval_rules(&network, &[NodeState::default()], &[open], 0.0, 0.0)
             .expect("the valid action stands");
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].0, 0);
@@ -313,6 +368,7 @@ mod tests {
                 link: 1,
                 value: ActionValue::Setting(1.2),
             }],
+            enabled: true,
         }]);
         let state = |setting| LinkState {
             status: LinkStatus::XHead,
@@ -320,8 +376,8 @@ mod tests {
             ..LinkState::default()
         };
         let nodes = [NodeState::default()];
-        assert!(eval_rules(&network, &nodes, &[state(1.2)], 0.0).is_none());
-        assert!(eval_rules(&network, &nodes, &[state(1.0)], 0.0).is_some());
+        assert!(eval_rules(&network, &nodes, &[state(1.2)], 0.0, 0.0).is_none());
+        assert!(eval_rules(&network, &nodes, &[state(1.0)], 0.0, 0.0).is_some());
     }
 
     #[test]
