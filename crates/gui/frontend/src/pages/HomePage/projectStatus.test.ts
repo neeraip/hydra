@@ -31,7 +31,7 @@ describe("a project's status line", () => {
    */
   it("warns that a model was edited after its last run", () => {
     const s = projectStatus(p({ state: "stale" }));
-    expect(s.label).toBe("Edited since last run");
+    expect(s.label).toBe("Results out of date");
     expect(s.tone).toBe("attention");
   });
 

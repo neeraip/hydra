@@ -8,7 +8,7 @@ import {
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useActiveProject, useAppState } from "../../AppContext";
 import { engineComponents } from "../../engine/registry";
-import { type ScenarioDto, useScenarios } from "../../hooks";
+import { resultsOutOfDate, type ScenarioDto, useScenarios } from "../../hooks";
 import { useNetworkVersion } from "../../hooks/NetworkVersionContext";
 import { formatPrimaryShortcut } from "../../shortcuts";
 import {
@@ -72,6 +72,7 @@ type ScenarioState =
   | "ready"
   | "running"
   | "simulated"
+  | "stale"
   | "calibrated"
   | "failed";
 
@@ -120,12 +121,15 @@ export const BASE_CHIP_RADIUS = 8;
  */
 const CHIP_WEIGHT = 500;
 
+const STALE_COLOR = "#f59e0b";
+
 const STATE_COLOR: Record<ScenarioState, string> = {
   "not-run": "#6b7480",
   draft: "#6b7480",
   ready: "#6b7480",
   running: "#d9aa57",
   simulated: "#7bbf95",
+  stale: STALE_COLOR,
   calibrated: "#7aa3d9",
   failed: "#d97b7b",
 };
@@ -136,11 +140,12 @@ const STATE_LABEL: Record<ScenarioState, string> = {
   ready: "not run",
   running: "running…",
   simulated: "simulated",
+  // Reached only by the tooltips, which add "out of date"
+  // themselves. Same words whether the change was in this session or before.
+  stale: "simulated",
   calibrated: "calibrated",
   failed: "failed",
 };
-
-const STALE_COLOR = "#f59e0b";
 
 function stateColor(state: string, isStale: boolean): string {
   return isStale
@@ -243,7 +248,7 @@ export function ProjectToolbar() {
     scenariosVersion,
   } = useAppState();
   const { project, engine } = useActiveProject();
-  const { isEdited, markEdited } = useNetworkVersion();
+  const { isEdited } = useNetworkVersion();
   const CriteriaControl = engineComponents(engine?.key).CriteriaControl;
 
   const rawDtos = useScenarios(project?.id ?? null, scenariosVersion);
@@ -322,19 +327,6 @@ export function ProjectToolbar() {
     }
   }, [rawDtos, activeScenarioId, setActiveScenarioId]);
 
-  // Seed the edited set from DB-persisted stale state so the amber
-  // indicators survive app restarts. markEdited is idempotent.
-  useEffect(() => {
-    if (!project?.id) return;
-    for (const s of rawDtos) {
-      if (s.state === "stale") markEdited(project.id, s.id);
-    }
-  }, [rawDtos, markEdited, project?.id]);
-
-  useEffect(() => {
-    if (project?.state === "stale") markEdited(project.id, null);
-  }, [project?.state, project?.id, markEdited]);
-
   if (!project) return null;
 
   const activeScenario = activeScenarioId
@@ -375,20 +367,22 @@ export function ProjectToolbar() {
       : [];
 
   const baseActive = activeScenarioId === null;
-  const baseStale = isEdited(project.id, null) || project.state === "stale";
+  const baseStale = resultsOutOfDate(isEdited(project.id, null), project.state);
   const baseState = (project.state ?? "draft") as ScenarioState;
   const baseEffectiveColor = baseStale
     ? STALE_COLOR
     : (STATE_COLOR[baseState] ?? STATE_COLOR["not-run"]);
   const baseRunning = baseState === "running";
-  const baseTitle = `Base model · ${STATE_LABEL[baseState] ?? baseState}${baseStale ? " · network edited since last run" : ""}`;
+  const baseTitle = `Base model · ${STATE_LABEL[baseState] ?? baseState}${baseStale ? " · out of date" : ""}`;
 
   // Active-scenario-scoped flags that drive the Run button appearance.
   const activeIsStale =
     activeScenarioId === null
       ? baseStale
-      : isEdited(project.id, activeScenarioId) ||
-        activeScenario?.state === "stale";
+      : resultsOutOfDate(
+          isEdited(project.id, activeScenarioId),
+          activeScenario?.state,
+        );
   const activeIsSimulated =
     !activeIsStale &&
     (activeScenarioId === null
@@ -402,7 +396,7 @@ export function ProjectToolbar() {
   const runBtnLabel = "Simulate";
   const runShortcut = formatPrimaryShortcut("R");
   const runBtnTitle = activeIsStale
-    ? "Network edited since last run. Rerun simulation."
+    ? "Results are out of date. Rerun simulation."
     : `Run simulation (${runShortcut})`;
 
   const togglePicker = (
@@ -646,7 +640,10 @@ export function ProjectToolbar() {
                     scenario={v}
                     isActive={v.id === activeScenarioId}
                     isAncestor={expanded}
-                    isStale={isEdited(project.id, v.id) || v.state === "stale"}
+                    isStale={resultsOutOfDate(
+                      isEdited(project.id, v.id),
+                      v.state,
+                    )}
                     siblingCount={0}
                     pickerOpen={false}
                     onClick={() => setActiveScenarioId(v.id)}
@@ -668,9 +665,10 @@ export function ProjectToolbar() {
                             scenario={s}
                             isActive={s.id === activeScenarioId}
                             isAncestor={s.id !== activeScenarioId}
-                            isStale={
-                              isEdited(project.id, s.id) || s.state === "stale"
-                            }
+                            isStale={resultsOutOfDate(
+                              isEdited(project.id, s.id),
+                              s.state,
+                            )}
                             siblingCount={siblingCount}
                             pickerOpen={
                               picker?.kind === "siblings" && picker.id === s.id
@@ -714,10 +712,10 @@ export function ProjectToolbar() {
                         scenario={tail.child}
                         isActive={tail.child.id === activeScenarioId}
                         isAncestor={false}
-                        isStale={
-                          isEdited(project.id, tail.child.id) ||
-                          tail.child.state === "stale"
-                        }
+                        isStale={resultsOutOfDate(
+                          isEdited(project.id, tail.child.id),
+                          tail.child.state,
+                        )}
                         siblingCount={0}
                         pickerOpen={false}
                         onClick={() => setActiveScenarioId(tail.child.id)}
@@ -783,7 +781,7 @@ export function ProjectToolbar() {
               key={s.id}
               scenario={s}
               depth={s.depth}
-              isStale={isEdited(project.id, s.id) || s.state === "stale"}
+              isStale={resultsOutOfDate(isEdited(project.id, s.id), s.state)}
               onSelect={() => selectScenario(s.id)}
             />
           ))}
@@ -859,7 +857,7 @@ export function ProjectToolbar() {
                 subtitle={
                   (s.id ? ancestryLabel(rawDtos, s.id) : "") || undefined
                 }
-                isStale={isEdited(project.id, s.id) || s.state === "stale"}
+                isStale={resultsOutOfDate(isEdited(project.id, s.id), s.state)}
                 isActive={s.id === activeScenarioId}
                 onSelect={() => selectScenario(s.id)}
               />
@@ -997,7 +995,7 @@ export function ScenarioChip({
     ? STALE_COLOR
     : (STATE_COLOR[state] ?? STATE_COLOR["not-run"]);
   const isRunning = state === "running";
-  const titleSuffix = isStale ? " · network edited since last run" : "";
+  const titleSuffix = isStale ? " · out of date" : "";
   // Selection is the app's own colour, not the engine's. Which engine a
   // project uses is an identity, and identity belongs on identity marks —
   // spending it on "this one is selected" says the wrong thing twice, and

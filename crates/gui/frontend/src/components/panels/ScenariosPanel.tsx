@@ -27,6 +27,7 @@ import { formatBytes } from "../../units";
 import { DeleteConfirmModal } from "../modals/DeleteConfirmModal";
 import { BaseRow, CreateRow, ScenarioRow } from "./ScenariosPanel/Rows";
 import {
+  countWithResults,
   descendants,
   directChildren,
   type FlatScenario,
@@ -61,9 +62,7 @@ export function ScenariosPanel({
   // How many targets across the project hold results, base model included.
   // Drives whether a project-wide clear is worth offering at all.
   const simulatedCount = useMemo(
-    () =>
-      (project?.state === "simulated" ? 1 : 0) +
-      scenarios.filter((s) => s.state === "simulated").length,
+    () => countWithResults(project?.state, scenarios),
     [project?.state, scenarios],
   );
 
@@ -395,7 +394,7 @@ export function ScenariosPanel({
               setCreating(true);
             }}
             canBranch={hasNetwork}
-            simulated={project?.state === "simulated"}
+            state={project?.state ?? "not-run"}
             clearDetail={freed(sizes?.base)}
             clearAllDetail={freed(sizes?.total)}
             onClearResults={() =>

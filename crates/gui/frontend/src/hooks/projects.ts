@@ -48,6 +48,8 @@ export function useModelUnitSystem(
   return system;
 }
 
+/** `"stale"` has results, and its model, or a file the model reads, has
+ * changed since the run that produced them. */
 export type ProjectState =
   | "draft"
   | "ready"
@@ -55,6 +57,48 @@ export type ProjectState =
   | "running"
   | "failed"
   | "stale";
+
+/**
+ * Whether a target in this state has results on disk.
+ *
+ * `"stale"` counts: it means the model or a file it reads has changed since
+ * the run, not that the results went away. They can still be opened, reported on and cleared.
+ *
+ * Takes a string because scenarios carry the same words without the union.
+ */
+export function hasResults(state: string | null | undefined): boolean {
+  return state === "simulated" || state === "stale";
+}
+
+/**
+ * Whether a target's results describe an older version of its model.
+ *
+ * Two sources, because neither covers the other. The record says `"stale"`
+ * when the saved model differs from the one that was run, which survives a
+ * restart but is only as fresh as the last listing. The session's own marker
+ * is immediate, and forgotten on exit.
+ */
+export function resultsOutOfDate(
+  editedThisSession: boolean,
+  state: string | null | undefined,
+): boolean {
+  return editedThisSession || state === "stale";
+}
+
+/**
+ * The recorded state of the open target: the scenario's, or the project's
+ * own when the base model is open (`scenarioId === null`).
+ *
+ * `null` while the record has not loaded.
+ */
+export function targetState(
+  project: Pick<Project, "state"> | null | undefined,
+  scenarios: readonly { id: string; state: string }[],
+  scenarioId: string | null,
+): string | null {
+  if (scenarioId === null) return project?.state ?? null;
+  return scenarios.find((s) => s.id === scenarioId)?.state ?? null;
+}
 
 export type ProjectInsights = {
   minPressure: number;
@@ -261,13 +305,16 @@ export async function openAndScanArchive(): Promise<ArchiveScan | null> {
  * its outcome — partial success is reported, never rolled back.
  */
 /**
- * Pick an auxiliary file on disk and attach it to the drainage model held
- * for import; `create_project` then writes it into the bundle. Returns the
- * refreshed reference list, or `null` when the dialog is cancelled. Throws
- * when the picked file is one the model never references.
+ * Pick the file on disk for `reference`, an auxiliary file the drainage
+ * model held for import names; `create_project` then writes it into the
+ * bundle. Returns the refreshed reference list, or `null` when the dialog
+ * is cancelled. Throws when the picked file has another name than the
+ * reference.
  */
-export async function attachAuxFile(): Promise<SidecarRef[] | null> {
-  return invoke<SidecarRef[] | null>("attach_aux_file", {});
+export async function attachAuxFile(
+  reference: string,
+): Promise<SidecarRef[] | null> {
+  return invoke<SidecarRef[] | null>("attach_aux_file", { reference });
 }
 
 export async function createProjectsFromArchive(

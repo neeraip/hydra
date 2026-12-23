@@ -115,7 +115,12 @@ The object keyword before the link ID is cosmetic: the ID is always resolved as 
 
 ### Priority and conflicts
 
-`PRIORITY <value>` sets a rule's priority (default `0`). When rules that fire in the same step give conflicting instructions for one link, the higher priority wins; equal priorities are broken in favour of the earliest-defined rule. A `STATUS` action and a `SETTING` action on the same link do not conflict.
+`PRIORITY <value>` sets a rule's priority (default `0`). Each time the rules are evaluated, a link takes at most one action. If several actions name the same link, the one from the rule with the highest priority wins and the others are ignored.
+
+- `THEN` and `ELSE` actions compete on equal terms. An `ELSE` action from a higher-priority rule beats a `THEN` action from a lower-priority one.
+- A `STATUS` action and a `SETTING` action on the same link do conflict, even within one rule. To run a pump at a given speed, use `SETTING` alone. A setting above zero also opens the pump.
+- Ties go to the action listed first: the earlier rule, or the earlier action within one rule.
+- An action still wins if the link is already in the state it asks for. A lower-priority action does not take its place.
 
 ### Evaluation
 

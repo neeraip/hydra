@@ -11,7 +11,7 @@ use super::mutations::{validation_findings, ValidationFindingDto};
 use super::network_dto::{
     format_read_error, network_to_dto, NetworkDto, NetworkState, NetworkStateInner,
 };
-use super::simulation::try_acquire_run_target;
+use super::simulation::{model_file_hash, read_run_meta, try_acquire_run_target};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +33,9 @@ pub struct Project {
     /// an explicit unsupported state, never a fallback.
     pub engine: String,
     pub scenario_count: u32,
+    /// The base model's state: "draft" | "ready" | "simulated" | "stale" (it
+    /// has results, and the model or a file it reads has changed since the
+    /// run that produced them).
     pub state: String,
     pub modified_label: String,
     /// Epoch seconds of the last modification (mtime of `base/model.inp`,
@@ -753,13 +756,9 @@ fn read_custom_crs_defs(app_data: &std::path::Path) -> Result<Vec<CustomCrsDef>,
 
 fn write_custom_crs_defs(app_data: &std::path::Path, defs: &[CustomCrsDef]) -> Result<(), String> {
     let path = custom_crs_path(app_data);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create dir {}: {}", parent.display(), e))?;
-    }
     let json = serde_json::to_string_pretty(defs)
         .map_err(|e| format!("cannot serialise custom CRS: {e}"))?;
-    std::fs::write(&path, json.as_bytes())
+    bundle::atomic_write(&path, json.as_bytes())
         .map_err(|e| format!("cannot write {}: {}", path.display(), e))
 }
 
@@ -1007,6 +1006,18 @@ pub(crate) fn checkpoint_path_for(
     results_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.hcp")
 }
 
+/// What the run a checkpoint came from had read, beside the checkpoint.
+///
+/// A file of its own because the checkpoint's format is the engine's, and
+/// its check of the model covers ids and counts but not values.
+pub(crate) fn checkpoint_inputs_path_for(
+    app_data: &std::path::Path,
+    project_id: &str,
+    scenario_id: Option<&str>,
+) -> std::path::PathBuf {
+    checkpoint_path_for(app_data, project_id, scenario_id).with_file_name("interrupted.json")
+}
+
 /// Delete a target's simulation results, returning it to its unsimulated
 /// state. Returns `true` when a results file was removed, `false` when the
 /// target had none (already unsimulated — not an error, so repeating the
@@ -1237,6 +1248,63 @@ pub(crate) fn model_path_for(
     }
 }
 
+/// A target's simulation state as its files give it: `"not-run"`, `"done"`,
+/// or `"stale"` when the model, or a file it reads, has changed since the
+/// run that produced its results.
+///
+/// Each target is compared with its own model file. A scenario is a full copy
+/// of the model rather than a set of differences, and a run reads only that
+/// copy, so editing the base model leaves a scenario's results correct. The
+/// files a model names are the project's, shared by all its targets, and
+/// each run recorded the ones it read.
+///
+/// Results whose run did not record a hash are `"done"`: nobody can say
+/// whether they match, and calling them out of date would flag every project
+/// run before the field existed. `run.json` is read first, so their models
+/// are never opened.
+fn target_sim_state(
+    app_data: &std::path::Path,
+    project_id: &str,
+    scenario_id: Option<&str>,
+) -> &'static str {
+    let results_path = results_path_for(app_data, project_id, scenario_id);
+    let state = meta::sim_state_from_results(&results_path);
+    if state != "done" {
+        return state;
+    }
+    let Some(inputs) = read_run_meta(&results_path).map(|m| m.inputs) else {
+        return state;
+    };
+    let model_changed = inputs.model_hash.is_some_and(|run_hash| {
+        model_file_hash(&model_path_for(app_data, project_id, scenario_id))
+            .is_some_and(|model_hash| model_hash != run_hash)
+    });
+    let aux_dir = bundle::aux_dir(app_data, project_id);
+    if model_changed
+        || inputs
+            .files
+            .iter()
+            .filter_map(|(name, read)| {
+                Some((super::aux_files::aux_file_path(&aux_dir, name)?, read))
+            })
+            .any(|(path, read)| input_file_changed(&path, read.as_deref()))
+    {
+        return "stale";
+    }
+    state
+}
+
+/// Whether the file at `path` no longer holds what a run read there, which
+/// was `None` when it was not there to read.
+///
+/// A file that is there and cannot be read has not been seen to change.
+fn input_file_changed(path: &std::path::Path, read: Option<&str>) -> bool {
+    match model_file_hash(path) {
+        Some(now) => read != Some(now.as_str()),
+        None => read.is_some() && !path.is_file(),
+    }
+}
+
 /// Read a target's model bytes, distinguishing "there is no model yet" from
 /// a genuine read failure.
 ///
@@ -1306,13 +1374,16 @@ pub struct ScenarioDto {
     pub project_id: String,
     pub parent_scenario_id: Option<String>,
     pub name: String,
-    /// "not-run" | "simulated" (extended later)
+    /// "not-run" | "simulated" | "stale" (it has results, and its model or a
+    /// file it reads has changed since the run that produced them)
     pub state: String,
 }
 
 /// Return every scenario for `project_id` as a flat list. The frontend
 /// assembles the tree from `parent_scenario_id`.
-#[tauri::command]
+// Off the main thread, like `list_projects`: after a restart this reads every
+// simulated scenario's model once, to see whether it has changed.
+#[tauri::command(async)]
 /// Scan the project `scenarios/` directory and return all scenarios.
 pub fn list_scenarios(
     app: tauri::AppHandle,
@@ -1340,13 +1411,11 @@ pub fn list_scenarios(
             Ok(m) => m,
             Err(_) => continue,
         };
-        let results_path = bundle::scenario_results_path(&app_data, &project_id, &sc_id);
-        let sim_state = meta::sim_state_from_results(&results_path);
-        result.push(scenario_meta_to_dto(
-            &sc_id,
+        result.push(scenario_dto_from_disk(
+            &app_data,
             &project_id,
+            &sc_id,
             &sc_meta,
-            sim_state,
         ));
     }
     sort_scenarios_by_name(&mut result);
@@ -1430,6 +1499,18 @@ fn scenario_source_model(
     Ok(src)
 }
 
+/// Build a [`ScenarioDto`] from the scenario's files: its state comes from
+/// them, the rest from its `meta.json`.
+fn scenario_dto_from_disk(
+    app_data: &std::path::Path,
+    project_id: &str,
+    id: &str,
+    m: &meta::ScenarioMeta,
+) -> ScenarioDto {
+    let sim_state = target_sim_state(app_data, project_id, Some(id));
+    scenario_meta_to_dto(id, project_id, m, sim_state)
+}
+
 fn scenario_meta_to_dto(
     id: &str,
     project_id: &str,
@@ -1438,6 +1519,7 @@ fn scenario_meta_to_dto(
 ) -> ScenarioDto {
     let state = match sim_state {
         "done" => "simulated",
+        "stale" => "stale",
         _ => "not-run",
     };
     ScenarioDto {
@@ -1631,7 +1713,8 @@ pub fn open_scenario_folder(
 }
 
 /// Build a [`Project`] DTO from a project's on-disk bundle state: scenario
-/// count, sim state + last-run time derived from `base/results.out`, and
+/// count, sim state from [`target_sim_state`], last-run time from
+/// `base/results.out`, and
 /// `modified_at` from `base/model.inp` (falling back to the project directory
 /// mtime, then to "now"). Shared by `list_projects` / `rename_project` so
 /// both always derive identical rows.
@@ -1643,7 +1726,7 @@ fn project_dto_from_disk(
 ) -> Project {
     let scenario_count = count_scenario_dirs(app_data, id);
     let results_path = bundle::base_results_path(app_data, id);
-    let sim_state = meta::sim_state_from_results(&results_path);
+    let sim_state = target_sim_state(app_data, id, None);
     let last_run_at = if results_path.exists() {
         meta::mtime_secs(&results_path)
     } else {
@@ -1675,6 +1758,7 @@ fn project_to_dto(
     let last_run_label = last_run_at.map(format_modified);
     let state = match sim_state {
         "done" => "simulated",
+        "stale" => "stale",
         _ if meta.node_count > 0 || meta.link_count > 0 => "ready",
         _ => "draft",
     };
@@ -2114,25 +2198,9 @@ fn load_model_bytes(
             owner_scenario_id: None,
         },
         ParsedModel::Uds { raw_text, network } => {
-            let mut aux_files: Vec<(String, Vec<u8>)> = Vec::new();
-            if let Some(dir) = source_dir {
-                for source in super::aux_files::uds_sidecar_refs(&network) {
-                    // Only what a run can consume is gathered; an
-                    // unsupported reference is named to the wizard but
-                    // never quietly held.
-                    if !source.supported {
-                        continue;
-                    }
-                    let base = super::aux_files::aux_basename(&source.file).to_string();
-                    let found = std::fs::read(dir.join(&source.file))
-                        .or_else(|_| std::fs::read(dir.join(&base)));
-                    if let Ok(bytes) = found {
-                        // Stored under the name the *model* wrote, which
-                        // is what the run path derives its read from.
-                        aux_files.push((base, bytes));
-                    }
-                }
-            }
+            let aux_files = source_dir.map_or_else(Vec::new, |dir| {
+                super::aux_files::gather_aux_files(&network, dir)
+            });
             let gathered: Vec<String> = aux_files.iter().map(|(n, _)| n.clone()).collect();
             imported.sidecars = super::aux_files::sidecar_status(&network, &gathered);
             NetworkStateInner::LoadedUds {
@@ -2149,16 +2217,18 @@ fn load_model_bytes(
 }
 
 /// Attach one auxiliary file's bytes to the drainage model currently held
-/// for import (§12.1): stored under its trailing name for `create_project`
-/// to write into the bundle, replacing an earlier attachment of the same
-/// name. Refuses a file the model never references — attaching it would
-/// silently do nothing, and the picker was probably aimed at the wrong
-/// file. Returns the refreshed sidecar status the wizard renders.
+/// for import (§12.1), for `create_project` to write into the bundle. It
+/// replaces an earlier attachment for the same reference. `reference` is the
+/// one the user asked to locate, as the model writes it, and `picked` is the
+/// path they chose. A pick that cannot be that file is refused
+/// ([`super::aux_files::check_attachable`]). Returns the refreshed sidecar
+/// status the wizard renders.
 ///
 /// The decision half of `attach_aux_file`, callable without a dialog.
 pub(crate) fn attach_aux_bytes(
     inner: &mut NetworkStateInner,
-    file_name: &str,
+    reference: &str,
+    picked: &str,
     bytes: Vec<u8>,
 ) -> Result<Vec<super::aux_files::SidecarRef>, String> {
     let NetworkStateInner::LoadedUds {
@@ -2167,40 +2237,26 @@ pub(crate) fn attach_aux_bytes(
     else {
         return Err("no drainage model is loaded to attach files to".into());
     };
-    let base = super::aux_files::aux_basename(file_name).to_string();
-    let reference = super::aux_files::uds_sidecar_refs(network)
-        .into_iter()
-        .find(|s| super::aux_files::aux_basename(&s.file).eq_ignore_ascii_case(&base));
-    let Some(reference) = reference else {
-        return Err(format!(
-            "the model does not reference a file named {base:?}. Check the \
-             model's [RAINGAGES] and climate declarations for the expected name"
-        ));
-    };
-    if !reference.supported {
-        return Err(format!(
-            "{} is declared by the model, but this format is not served yet, so \
-             attaching it would change nothing",
-            reference.label
-        ));
-    }
+    super::aux_files::check_attachable(reference, picked, network)?;
     // Stored under the name the *model* wrote, not the name of the file
     // the user happened to pick: the run path derives its read from the
     // model's reference, so `RAIN.DAT` attached for a model saying
     // `rain.dat` must land as `rain.dat` — a difference invisible on a
     // case-insensitive filesystem and fatal on any other.
-    let stored = super::aux_files::aux_basename(&reference.file).to_string();
+    let stored =
+        super::aux_files::stored_name(reference, &super::aux_files::uds_run_files(network));
     aux_files.retain(|(name, _)| !name.eq_ignore_ascii_case(&stored));
     aux_files.push((stored, bytes));
     let gathered: Vec<String> = aux_files.iter().map(|(n, _)| n.clone()).collect();
     Ok(super::aux_files::sidecar_status(network, &gathered))
 }
 
-/// Open a native file-picker for an auxiliary file the loaded drainage
-/// model references, and attach its bytes for `create_project` to carry.
-/// Returns `null` when the dialog is cancelled.
+/// Open a native file-picker for `reference`, an auxiliary file the loaded
+/// drainage model names, and attach the picked file's bytes for
+/// `create_project` to carry. Returns `null` when the dialog is cancelled.
 #[tauri::command]
 pub async fn attach_aux_file(
+    reference: String,
     state: tauri::State<'_, NetworkState>,
     app: tauri::AppHandle,
 ) -> Result<Option<Vec<super::aux_files::SidecarRef>>, String> {
@@ -2216,13 +2272,9 @@ pub async fn attach_aux_file(
         return Ok(None);
     };
     let path = path.into_path().map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    attach_aux_bytes(&mut state.0.lock(), &file_name, bytes).map(Some)
+    let picked = path.to_string_lossy();
+    attach_aux_bytes(&mut state.0.lock(), &reference, &picked, bytes).map(Some)
 }
 
 /// Open a native file-picker across every model format the GUI can open,
@@ -2908,6 +2960,119 @@ mod tests {
         assert_eq!(sm.name, "S1");
     }
     use super::*;
+
+    /// Saving replaces the file in one step instead of emptying it first, so
+    /// a crash part way through cannot lose the user's definitions. A second
+    /// link to the old file still holds the old content only if the save put
+    /// a new file in its place.
+    #[test]
+    fn saving_custom_crs_replaces_the_file_whole() {
+        let def = |epsg: &str| CustomCrsDef {
+            epsg: epsg.into(),
+            label: "Site grid".into(),
+            proj4: "+proj=longlat".into(),
+        };
+        let dir = tempfile::tempdir().expect("app data");
+        write_custom_crs_defs(dir.path(), &[def("EPSG:990001")]).expect("first save");
+        let old = dir.path().join("old.json");
+        std::fs::hard_link(custom_crs_path(dir.path()), &old).expect("link");
+
+        write_custom_crs_defs(dir.path(), &[def("EPSG:990002")]).expect("second save");
+        let now = read_custom_crs_defs(dir.path()).expect("readable");
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].epsg, "EPSG:990002");
+        let kept = std::fs::read_to_string(&old).expect("old content");
+        assert!(kept.contains("EPSG:990001"), "written in place: {kept}");
+    }
+
+    /// A drainage model held for import, with none of its files in hand.
+    fn held_for_import(raw_text: String) -> NetworkStateInner {
+        let (network, _) = hydra::swmm::objects::parse_network(&raw_text);
+        NetworkStateInner::LoadedUds {
+            dirty: false,
+            raw_text,
+            network: std::sync::Arc::new(network),
+            aux_files: Vec::new(),
+            owner_project_id: None,
+            owner_scenario_id: None,
+        }
+    }
+
+    /// The user clicks Locate on one reference, so the file goes to that
+    /// one, whatever folder it came from. The folder used to decide, and it
+    /// gave a file to the wrong gage or to none.
+    #[test]
+    fn an_attached_file_goes_to_the_reference_the_user_chose() {
+        use super::super::aux_files::tests::two_gage_model;
+        for (first, second, picked) in [
+            ("site1/rain.dat", "site2/rain.dat", "/data/Site2/rain.dat"),
+            ("site1/rain.dat", "site2/rain.dat", "/data/rain.dat"),
+            ("rain.dat", "site2/rain.dat", "/downloads/rain.dat"),
+            ("2019/rain.dat", "old/2019/rain.dat", "/proj/2019/rain.dat"),
+            ("../rain.dat", "site2/rain.dat", "/proj/rain.dat"),
+            (
+                r"C:\proj\rain.dat",
+                r"D:\proj\rain.dat",
+                r"E:\proj\rain.dat",
+            ),
+            // Paths that differ only in case are still two references.
+            ("RAIN.DAT", "rain.dat", "/data/rain.dat"),
+            ("Site1/rain.dat", "site1/rain.dat", "/data/site1/rain.dat"),
+        ] {
+            for (chosen, expected) in [(first, [true, false]), (second, [false, true])] {
+                let mut inner = held_for_import(two_gage_model(first, second));
+                let refs = attach_aux_bytes(&mut inner, chosen, picked, b"x".to_vec())
+                    .unwrap_or_else(|e| panic!("{chosen} from {picked}: {e}"));
+                let carried: Vec<bool> = refs.iter().map(|r| r.carried).collect();
+                assert_eq!(carried, expected, "{chosen} from {picked}");
+            }
+        }
+    }
+
+    /// Attaching again replaces that reference's file and no other.
+    #[test]
+    fn attaching_again_replaces_only_that_references_file() {
+        use super::super::aux_files::tests::two_gage_model;
+        let mut inner = held_for_import(two_gage_model("site1/rain.dat", "site2/rain.dat"));
+        for (reference, bytes) in [
+            ("site1/rain.dat", "one"),
+            ("site2/rain.dat", "two"),
+            ("site1/rain.dat", "one again"),
+        ] {
+            attach_aux_bytes(&mut inner, reference, "/data/rain.dat", bytes.into())
+                .expect("attaches");
+        }
+        let NetworkStateInner::LoadedUds { aux_files, .. } = &inner else {
+            unreachable!()
+        };
+        let mut bytes: Vec<&[u8]> = aux_files.iter().map(|(_, b)| b.as_slice()).collect();
+        bytes.sort_unstable();
+        assert_eq!(bytes, [b"one again".as_slice(), b"two".as_slice()]);
+    }
+
+    /// A reference the model does not have, or one no run reads, is refused
+    /// and nothing is held for it.
+    #[test]
+    fn a_file_is_not_attached_to_a_reference_no_run_reads() {
+        use super::super::aux_files::tests::two_gage_model;
+        let mut inner = held_for_import(
+            two_gage_model("a/rain.dat", "a/rain.dat")
+                + "\n[TIMESERIES]\nTS1  FILE  \"other/rain.dat\"\n",
+        );
+        for (reference, says) in [
+            ("other/rain.dat", "not served yet"),
+            ("gone/rain.dat", "does not reference"),
+        ] {
+            let err = attach_aux_bytes(&mut inner, reference, "/data/rain.dat", b"x".to_vec())
+                .expect_err(reference);
+            assert!(err.contains(says), "{err}");
+            assert!(err.contains(reference), "{err}");
+        }
+        let NetworkStateInner::LoadedUds { aux_files, .. } = &inner else {
+            unreachable!()
+        };
+        assert!(aux_files.is_empty(), "nothing is held");
+    }
 
     // ── format_modified ───────────────────────────────────────────────────
 
@@ -3597,6 +3762,180 @@ R1  0.0  0.0
     fn dto_state_simulated_when_done() {
         let dto = project_to_dto("s", &sample_meta(5, 4), 0, None, "done", false, 0);
         assert_eq!(dto.state, "simulated");
+    }
+
+    #[test]
+    fn dto_state_stale_when_the_model_changed_since_the_run() {
+        // The exact word, as it goes over the wire: `hooks/projects.ts` and
+        // `hooks/scenarios.ts` compare against this literal.
+        let project = project_to_dto("s", &sample_meta(5, 4), 0, None, "stale", false, 0);
+        let json = serde_json::to_value(&project).unwrap();
+        assert_eq!(json["state"], "stale");
+
+        let scenario = scenario_meta_to_dto("s1", "p1", &sample_scenario(), "stale");
+        let json = serde_json::to_value(&scenario).unwrap();
+        assert_eq!(json["state"], "stale");
+    }
+
+    // ── results that no longer match their model ──────────────────────────
+
+    const MODEL: &[u8] = b"[PIPES]\nP1  J1  J2  100  300  100\n";
+    /// One diameter different. Same ids and same length, so neither the
+    /// topology digest nor the file size can see it.
+    const MODEL_EDITED: &[u8] = b"[PIPES]\nP1  J1  J2  100  350  100\n";
+
+    fn sample_scenario() -> meta::ScenarioMeta {
+        meta::ScenarioMeta {
+            name: "s1".into(),
+            parent_scenario_id: None,
+        }
+    }
+
+    /// Put a target on disk as a completed run leaves it.
+    fn write_run(app_data: &std::path::Path, scenario_id: Option<&str>, run_json: Option<&str>) {
+        bundle::atomic_write(&model_path_for(app_data, "p1", scenario_id), MODEL).unwrap();
+        let results = results_path_for(app_data, "p1", scenario_id);
+        bundle::atomic_write(&results, b"results").unwrap();
+        if let Some(run_json) = run_json {
+            bundle::atomic_write(&results.with_file_name("run.json"), run_json.as_bytes()).unwrap();
+        }
+    }
+
+    /// The `run.json` of a run that read [`MODEL`].
+    fn run_json_of_model() -> String {
+        format!(
+            r#"{{"modelHash":"{}"}}"#,
+            crate::commands::simulation::model_content_hash(MODEL)
+        )
+    }
+
+    /// The states the two listings report: base model, then scenario `s1`.
+    fn listed_states(app_data: &std::path::Path) -> (String, String) {
+        let project_dir = bundle::project_dir(app_data, "p1");
+        (
+            project_dto_from_disk(app_data, &project_dir, "p1", &sample_meta(2, 1)).state,
+            scenario_dto_from_disk(app_data, "p1", "s1", &sample_scenario()).state,
+        )
+    }
+
+    fn states(base: &str, scenario: &str) -> (String, String) {
+        (base.into(), scenario.into())
+    }
+
+    #[test]
+    fn a_target_is_stale_only_when_its_own_model_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(app_data, None, Some(&run_json_of_model()));
+        write_run(app_data, Some("s1"), Some(&run_json_of_model()));
+        assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+
+        // The scenario was run from its own copy, which still says what it
+        // said. Its results are right whatever happens to the base model.
+        let base_model = model_path_for(app_data, "p1", None);
+        bundle::atomic_write(&base_model, MODEL_EDITED).unwrap();
+        assert_eq!(listed_states(app_data), states("stale", "simulated"));
+
+        // And the other way about.
+        bundle::atomic_write(&base_model, MODEL).unwrap();
+        bundle::atomic_write(&model_path_for(app_data, "p1", Some("s1")), MODEL_EDITED).unwrap();
+        assert_eq!(listed_states(app_data), states("simulated", "stale"));
+    }
+
+    #[test]
+    fn a_run_that_recorded_no_hash_is_unknown_and_not_stale() {
+        // Every project run before the field existed. No `run.json` at all is
+        // the same answer from an older build still.
+        for run_json in [Some(r#"{"networkDigest":"0000000000000abc"}"#), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let app_data = dir.path();
+            write_run(app_data, None, run_json);
+            write_run(app_data, Some("s1"), run_json);
+            bundle::atomic_write(&model_path_for(app_data, "p1", None), MODEL_EDITED).unwrap();
+            bundle::atomic_write(&model_path_for(app_data, "p1", Some("s1")), MODEL_EDITED)
+                .unwrap();
+            assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+        }
+    }
+
+    #[test]
+    fn a_hash_without_results_is_not_run() {
+        // Clearing results leaves `run.json` behind, and an edited model is
+        // not stale when there is nothing for it to disagree with.
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(app_data, None, Some(&run_json_of_model()));
+        write_run(app_data, Some("s1"), Some(&run_json_of_model()));
+        for scenario_id in [None, Some("s1")] {
+            bundle::atomic_write(&model_path_for(app_data, "p1", scenario_id), MODEL_EDITED)
+                .unwrap();
+            remove_results_file(&results_path_for(app_data, "p1", scenario_id)).unwrap();
+        }
+        assert_eq!(listed_states(app_data), states("ready", "not-run"));
+    }
+
+    /// The `run.json` of a run that read [`MODEL`] and, for the rest of what
+    /// it read, `input_files`.
+    fn run_json_with_files(input_files: &str) -> String {
+        format!(
+            r#"{{"modelHash":"{}","inputFiles":{input_files}}}"#,
+            crate::commands::simulation::model_content_hash(MODEL)
+        )
+    }
+
+    /// `aux/` belongs to the project, so one edited file touches the base
+    /// model and every scenario whose run read it.
+    #[test]
+    fn a_changed_input_file_makes_results_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        let rain = bundle::aux_dir(app_data, "p1").join("rain.dat");
+        let read_rain = run_json_with_files(&format!(
+            r#"{{"rain.dat":"{}"}}"#,
+            crate::commands::simulation::model_content_hash(b"rain 1.0")
+        ));
+        bundle::atomic_write(&rain, b"rain 1.0").unwrap();
+        write_run(app_data, None, Some(&read_rain));
+        write_run(app_data, Some("s1"), Some(&run_json_of_model()));
+        assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+
+        bundle::atomic_write(&rain, b"rain 20.0").unwrap();
+        assert_eq!(listed_states(app_data), states("stale", "simulated"));
+        write_run(app_data, Some("s1"), Some(&read_rain));
+        assert_eq!(listed_states(app_data), states("stale", "stale"));
+
+        std::fs::remove_file(&rain).unwrap();
+        assert_eq!(listed_states(app_data), states("stale", "stale"));
+
+        // Put back, the results are right again.
+        bundle::atomic_write(&rain, b"rain 1.0").unwrap();
+        assert_eq!(listed_states(app_data), states("simulated", "simulated"));
+    }
+
+    /// A run goes ahead without a climate file it cannot find, so the file
+    /// turning up later changes the answer.
+    #[test]
+    fn an_input_file_that_was_missing_makes_results_stale_when_it_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(
+            app_data,
+            None,
+            Some(&run_json_with_files(r#"{"climate.dat":null}"#)),
+        );
+        assert_eq!(target_sim_state(app_data, "p1", None), "done");
+        let climate = bundle::aux_dir(app_data, "p1").join("climate.dat");
+        bundle::atomic_write(&climate, b"temperatures").unwrap();
+        assert_eq!(target_sim_state(app_data, "p1", None), "stale");
+    }
+
+    #[test]
+    fn results_whose_model_cannot_be_read_are_not_called_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        write_run(app_data, None, Some(&run_json_of_model()));
+        std::fs::remove_file(model_path_for(app_data, "p1", None)).unwrap();
+        assert_eq!(target_sim_state(app_data, "p1", None), "done");
     }
 
     #[test]

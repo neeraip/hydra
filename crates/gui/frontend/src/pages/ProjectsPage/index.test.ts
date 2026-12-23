@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildPageNumbers, msSortValue, selectAllIsIndeterminate } from ".";
+import {
+  buildPageNumbers,
+  canClearResults,
+  msSortValue,
+  selectAllIsIndeterminate,
+} from ".";
 
 describe("msSortValue", () => {
   it("passes finite epoch-ms numbers through", () => {
@@ -109,5 +114,19 @@ describe("selectAllIsIndeterminate", () => {
   // selected, which is what v8 did for us.
   it("is false when every row is selected, though some is also true", () => {
     expect(selectAllIsIndeterminate(true, true)).toBe(false);
+  });
+});
+
+describe("canClearResults", () => {
+  it("is true when the only results are out of date", () => {
+    expect(canClearResults([{ state: "ready" }, { state: "stale" }])).toBe(
+      true,
+    );
+  });
+
+  it("is false when nothing selected has been run", () => {
+    expect(canClearResults([{ state: "ready" }, { state: "draft" }])).toBe(
+      false,
+    );
   });
 });

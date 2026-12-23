@@ -4,6 +4,7 @@ import {
   activeLineage,
   ancestryLabel,
   buildScenarioTree,
+  countWithResults,
   descendants,
   directChildren,
   flattenScenarios,
@@ -319,5 +320,21 @@ describe("variantTail", () => {
   it("ignores scenarios in a sibling variant's subtree", () => {
     const forest = [dto("a", null), dto("b", null), dto("b1", "b")];
     expect(variantTail(forest, "a")).toEqual({ kind: "none" });
+  });
+});
+
+describe("countWithResults", () => {
+  it("counts out-of-date results, which a clear would also remove", () => {
+    const rows = [
+      dto("a", null, "stale"),
+      dto("b", null, "simulated"),
+      dto("c", null),
+    ];
+    expect(countWithResults("stale", rows)).toBe(3);
+    expect(countWithResults("ready", rows)).toBe(2);
+  });
+
+  it("is zero before the project has loaded", () => {
+    expect(countWithResults(undefined, [])).toBe(0);
   });
 });

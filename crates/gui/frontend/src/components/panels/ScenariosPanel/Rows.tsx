@@ -6,6 +6,7 @@ import {
   XMarkIcon,
 } from "@heroicons/react/16/solid";
 import React from "react";
+import { hasResults } from "../../../hooks";
 import { RowMenu } from "../../ui/RowMenu";
 import {
   type FlatScenario,
@@ -20,7 +21,7 @@ export function BaseRow({
   onActivate,
   onNewScenario,
   canBranch,
-  simulated,
+  state,
   onClearResults,
   clearDetail,
   clearAllCount,
@@ -32,8 +33,8 @@ export function BaseRow({
   onNewScenario: () => void;
   /** False while the project has no network — there is nothing to branch. */
   canBranch: boolean;
-  /** Whether the base model currently holds simulation results. */
-  simulated: boolean;
+  /** The project's state, which is the base model's. */
+  state: string;
   onClearResults: () => void;
   /** e.g. "Frees 12.4 MB" — what clearing the base model reclaims. */
   clearDetail?: string;
@@ -48,7 +49,10 @@ export function BaseRow({
   clearAllDetail?: string;
 }) {
   // Mirrors the scenario rows' derivation so both read from one vocabulary.
-  const baseState = simulated ? "simulated" : "not-run";
+  // Without results the project's own words for it ("draft", "ready") describe
+  // the network, not a run, so they all read as not run here.
+  const simulated = hasResults(state);
+  const baseState = simulated ? state : "not-run";
   const baseStateColor = STATE_COLOR[baseState] ?? "var(--text-tertiary)";
   const baseStateLabel = STATE_LABEL[baseState] ?? baseState;
 
@@ -237,10 +241,7 @@ export function ScenarioRow({
 }) {
   const stateColor = STATE_COLOR[scenario.state] ?? "var(--text-tertiary)";
   const stateLabel = STATE_LABEL[scenario.state] ?? scenario.state;
-  // "stale" still means a results file exists — it is results that no longer
-  // match the edited network, which is exactly when clearing is most useful.
-  const hasResults =
-    scenario.state === "simulated" || scenario.state === "stale";
+  const simulated = hasResults(scenario.state);
 
   return (
     <div
@@ -444,7 +445,7 @@ export function ScenarioRow({
                 label: "Clear results",
                 detail: clearDetail,
                 onSelect: onClearResults,
-                disabled: !hasResults,
+                disabled: !simulated,
                 disabledReason: "This scenario has not been simulated",
                 danger: true,
               },
