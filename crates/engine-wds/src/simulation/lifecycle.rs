@@ -387,6 +387,7 @@ impl Simulation {
                     accounting,
                     network,
                     &self.node_states,
+                    None,
                     &pump_powers,
                     3600.0,
                     t,
@@ -440,6 +441,9 @@ impl Simulation {
 
         const DT_FLOOR: f64 = 1.0;
         let mut step_overflow: f64;
+        // Whether the accepted step advanced any tank by the trapezoid, and
+        // so by the closing flows as well as the opening ones (§7.2).
+        let mut trapezoid = false;
         let mut rejections = 0u32;
         loop {
             step_overflow = 0.0;
@@ -675,6 +679,7 @@ impl Simulation {
 
             if e_h_max <= level_err_tol || dt <= DT_FLOOR {
                 // Accept: apply the corrected volumes.
+                trapezoid = !corrected.is_empty();
                 for (i, v_corr) in corrected {
                     let NodeKind::Tank(tank) = &network.nodes[i].kind else {
                         continue;
@@ -719,10 +724,16 @@ impl Simulation {
             .accounting
             .as_mut()
             .expect("invariant: accounting set in load()");
+        // The corrector overwrites the net flows it evaluates, so the opening
+        // rates come from the snapshot whenever there is one.
+        let opening = pre_trial
+            .as_ref()
+            .map_or(self.node_states.as_slice(), |(nodes, _)| nodes);
         accounting::accumulate_step(
             accounting,
             network,
-            &self.node_states,
+            opening,
+            trapezoid.then_some(self.node_states.as_slice()),
             &pump_powers,
             dt,
             t,

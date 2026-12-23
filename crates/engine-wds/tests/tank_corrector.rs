@@ -283,3 +283,88 @@ fn a_rule_that_ends_the_period_does_not_reach_back_into_its_corrector() {
          {with_rule:.9} m with the rule against {twin:.9} m without it"
     );
 }
+
+/// How far a run's §7.2 balance is from closing.
+fn balance_error(inp: &str, level_err_tol: f64) -> f64 {
+    let mut network = io::parse(inp.as_bytes()).expect("fixture parses");
+    network.options.level_err_tol = level_err_tol;
+    let mut sim = Simulation::from_network(network).expect("loads");
+    sim.run().expect("runs");
+    let fb = sim.flow_balance_summary().expect("balance");
+    (fb.ratio - 1.0).abs()
+}
+
+#[test]
+fn the_flow_balance_closes_over_a_corrected_step() {
+    // §7.2: the tank fills by the mean of the opening and closing flows, so
+    // the reservoir's supply has to be integrated the same way.
+    let err = balance_error(TANK_INP, 1.0);
+    assert!(err < 1.0e-6, "balance is out by {err:.3e}");
+}
+
+/// A tank draining through a junction whose emitter discharge falls with it.
+/// Continuity is the only source for the emitter's closing rate.
+const EMITTER_INP: &str = "
+[JUNCTIONS]
+ J1  0  50
+
+[RESERVOIRS]
+ R1  60
+
+[TANKS]
+ T1  0     80       5       100     40    0
+
+[PIPES]
+ P1  T1  J1  1000  12  100
+ P2  R1  J1  1000  6   100
+
+[EMITTERS]
+ J1  60
+
+[TIMES]
+ DURATION            4:00
+ HYDRAULIC TIMESTEP  1:00
+
+[OPTIONS]
+ UNITS     GPM
+ HEADLOSS  H-W
+
+[END]
+";
+
+#[test]
+fn the_flow_balance_follows_emitters_over_a_corrected_step() {
+    let err = balance_error(EMITTER_INP, 10.0);
+    assert!(err < 1.0e-3, "balance is out by {err:.3e}");
+}
+
+#[test]
+fn a_regime_switch_balances_at_the_opening_rates() {
+    // The check valve shuts as the tank passes the reservoir, so the
+    // corrector samples another regime and the tank keeps its predictor
+    // value (§5.3). Its flows must not reach the balance.
+    let inp = TANK_INP
+        .replace(" R1    150", " R1    40")
+        .replace(
+            " P1  R1     T1     2000    8     100",
+            " P1  R1  T1  1000  14  100  0  CV",
+        )
+        .replace("DURATION            4:00", "DURATION            1:00");
+    let err = balance_error(&inp, 1.0);
+    assert!(err < 1.0e-6, "balance is out by {err:.3e}");
+}
+
+#[test]
+fn a_clamped_tank_balances_at_the_opening_rates() {
+    // The tank spills at its rim, so its predictor is clamped and no tank
+    // takes a corrected volume (§5.3). The step integrates at the opening
+    // rates, and what left over the rim is counted as outflow.
+    let inp = TANK_INP.replace(
+        " T1  0     20       5       100     40    0",
+        " T1  0     20       5       28      40    0  *  YES",
+    );
+    // A tank within a second of its rim is taken to be full, so up to one
+    // second of the four hours' inflow has no matching supply.
+    let err = balance_error(&inp, 1.0);
+    assert!(err < 1.0 / 14_400.0, "balance is out by {err:.3e}");
+}
