@@ -623,6 +623,72 @@ mod tests {
     /// not make a conduit.
     #[test]
     fn every_creatable_kind_can_actually_be_created() {
+        assert!(!one_of_each_kind("NEW").is_empty());
+    }
+
+    /// An id that is accepted is one a saved model gives back, whichever
+    /// kind holds it. Asked of every punctuation mark an id could be typed
+    /// with, alone, around it and inside it, so a new way for the file to
+    /// misread one shows up here.
+    #[test]
+    fn an_accepted_id_survives_a_save_for_every_kind() {
+        let mut lost = Vec::new();
+        for c in ('!'..='~').filter(char::is_ascii_punctuation) {
+            for id in [format!("{c}"), format!("{c}A{c}"), format!("A{c}A")] {
+                if super::super::mutations::validate_element_id(&id).is_err() {
+                    continue;
+                }
+                for (kind, model) in one_of_each_kind(&id) {
+                    let (before, after) = model.ids_across_a_save();
+                    if before != after {
+                        lost.push(format!("{kind} {id}"));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "lost by a save: {lost:?}");
+    }
+
+    /// A model one element was just added to.
+    enum Created {
+        Wds(Box<hydra::Network>),
+        Uds(Box<hydra::uds::model::Network>),
+    }
+
+    impl Created {
+        /// The ids of every kind, as the model holds them and as saving it
+        /// and opening it again gives them back.
+        fn ids_across_a_save(&self) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+            match self {
+                Self::Wds(net) => {
+                    let ids = |net: &hydra::Network| {
+                        hydra::descriptors::ELEMENT_KINDS
+                            .iter()
+                            .map(|k| super::super::wds_attrs::kind_elements(net, k.id).ids)
+                            .collect::<Vec<_>>()
+                    };
+                    let reopened = hydra::io::parse_tolerant(&hydra::write_inp(net));
+                    (ids(net), reopened.map(|r| ids(&r.0)).unwrap_or_default())
+                }
+                Self::Uds(net) => {
+                    let ids = |net: &hydra::uds::model::Network| {
+                        hydra::uds::descriptors::ELEMENT_KINDS
+                            .iter()
+                            .map(|k| super::super::uds_attrs::kind_elements(net, k.id).ids)
+                            .collect::<Vec<_>>()
+                    };
+                    let text = hydra::swmm::inp_writer::write_inp(net).expect("write");
+                    let reopened = hydra::swmm::objects::parse_network(&text).0;
+                    (ids(net), ids(&reopened))
+                }
+            }
+        }
+    }
+
+    /// One model for each kind that can be created, holding a new element
+    /// of it called `id`.
+    fn one_of_each_kind(id: &str) -> Vec<(&'static str, Created)> {
+        let mut created = Vec::new();
         let uds = hydra::swmm::objects::parse_network(UDS_FIXTURE).0;
         let wds =
             hydra::io::parse(crate::commands::test_fixtures::TEST_INP.as_bytes()).expect("fixture");
@@ -653,7 +719,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{engine}.{} is creatable but: {e}", kind.id));
                 assert_eq!(class, kind.class);
 
-                let mut element = new(kind.id, "NEW");
+                let mut element = new(kind.id, id);
                 element.position = Some([5.0, 5.0]);
                 // The ends of a link, and of a drainage one the two the
                 // fixture has: the wds fixture's junction and tank, the
@@ -676,29 +742,32 @@ mod tests {
                 // what makes the next one's create succeed or clash.
                 if engine == "uds" {
                     let mut draft = uds.clone();
-                    let consumed = build_uds(&mut draft, &element, "NEW", &where_, class)
+                    let consumed = build_uds(&mut draft, &element, id, &where_, class)
                         .unwrap_or_else(|e| panic!("uds.{} is creatable but: {e}", kind.id));
                     apply_fields(&element, consumed, |key, value| {
-                        super::super::uds_attrs::set_attribute(&mut draft, "NEW", key, value)
+                        super::super::uds_attrs::set_attribute(&mut draft, id, key, value)
                     })
                     .unwrap_or_else(|e| panic!("uds.{}'s answers were refused: {e}", kind.id));
+                    created.push((kind.id, Created::Uds(Box::new(draft))));
                 } else {
                     let mut draft = wds.clone();
-                    let consumed = build_wds(&mut draft, &element, "NEW", &where_)
+                    let consumed = build_wds(&mut draft, &element, id, &where_)
                         .unwrap_or_else(|e| panic!("wds.{} is creatable but: {e}", kind.id));
                     apply_fields(&element, consumed, |key, value| {
                         super::super::wds_attrs::set_attribute(
                             &mut draft,
                             Some(kind.id),
-                            "NEW",
+                            id,
                             key,
                             value,
                         )
                     })
                     .unwrap_or_else(|e| panic!("wds.{}'s answers were refused: {e}", kind.id));
+                    created.push((kind.id, Created::Wds(Box::new(draft))));
                 }
             }
         }
+        created
     }
 
     /// An aquifer added without typing anything is one that can be run.

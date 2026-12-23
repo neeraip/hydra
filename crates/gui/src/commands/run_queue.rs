@@ -13,7 +13,8 @@ use super::projects::{
 };
 use super::simulation::{
     emit_or_warn, progress_percent, run_loop_outcome, run_sim_loops, try_acquire_run_target,
-    RunContext, RunInputs, RunLoopError, SimulationProgressDto, SIMULATION_PROGRESS_EVENT,
+    RunContext, RunInputs, RunLoopError, RunTargetGuard, SimulationProgressDto,
+    SIMULATION_PROGRESS_EVENT,
 };
 
 const RUN_QUEUE_UPDATE_EVENT: &str = "run_queue_update";
@@ -913,6 +914,22 @@ fn resumed_inputs(interrupted: Option<RunInputs>, current: RunInputs) -> RunInpu
     RunInputs { model_hash, files }
 }
 
+/// Claim a run's target, then open the run.
+///
+/// In that order: reading and opening a large model takes a while, and a
+/// project deleted in that time would have its results written back under
+/// a directory nothing lists. The claim is what a delete checks.
+fn claim_and_open_run(
+    app_data: &std::path::Path,
+    project_id: &str,
+    scenario_id: Option<&str>,
+    resume: bool,
+) -> Result<(RunTargetGuard, OpenedRun), String> {
+    let guard = try_acquire_run_target(project_id, scenario_id)?;
+    let opened = open_run(app_data, project_id, scenario_id, resume)?;
+    Ok((guard, opened))
+}
+
 /// Run a single simulation on behalf of the queue processor.
 ///
 /// Reads the model entirely from disk and returns only success/failure —
@@ -926,20 +943,21 @@ async fn run_sim_for_queue(
     resume: bool,
 ) -> Result<QueueRunResult, String> {
     let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let OpenedRun {
-        es,
-        run_quality,
-        context,
-    } = open_run(&app_data, project_id, scenario_id, resume)?;
+    // The claim is held until this returns: exclusive write access to the
+    // target's results.out, and what refuses a delete meanwhile.
+    let (
+        _run_guard,
+        OpenedRun {
+            es,
+            run_quality,
+            context,
+        },
+    ) = claim_and_open_run(&app_data, project_id, scenario_id, resume)?;
     let duration_seconds = context.duration_seconds;
     // The run takes the context with it, and a cancellation needs this after.
     let inputs = context.inputs.clone();
 
     let out_path = results_path_for(&app_data, project_id, scenario_id);
-
-    // Exclusive write access to this target's results.out — fails the queue
-    // item with a clear error if a direct run is currently writing it.
-    let _run_guard = try_acquire_run_target(project_id, scenario_id)?;
 
     let run_id_owned = run_id.to_string();
     let app_emit = app.clone();
@@ -1326,6 +1344,40 @@ C1  CIRCULAR  1.0  0  0  0
             .context
             .inputs
             .model_hash
+    }
+
+    /// Deleting a project claims each of its targets, so a run has to hold
+    /// its own from before it reads the model. A delete let in while the
+    /// model was opening left results behind under a project that was gone.
+    #[test]
+    fn a_run_holds_its_target_before_it_reads_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        // Its own id: claims are shared by every test in this process.
+        let project = "33333333-3333-4333-8333-333333333333";
+
+        // Nothing is on disk, so whichever comes first is what is reported.
+        let held = try_acquire_run_target(project, None).unwrap();
+        let refusal = claim_and_open_run(dir.path(), project, None, false).err();
+        assert!(
+            refusal
+                .as_ref()
+                .is_some_and(|e| e.contains("already running")),
+            "{refusal:?}"
+        );
+        drop(held);
+        let refusal = claim_and_open_run(dir.path(), project, None, false).err();
+        assert!(
+            refusal.as_ref().is_some_and(|e| e.contains("Cannot read")),
+            "{refusal:?}"
+        );
+
+        // Held for as long as the caller keeps it, and not after.
+        let path = bundle::base_model_path(dir.path(), project);
+        bundle::atomic_write(&path, crate::commands::test_fixtures::TEST_INP.as_bytes()).unwrap();
+        let run = claim_and_open_run(dir.path(), project, None, false).expect("opens");
+        assert!(try_acquire_run_target(project, None).is_err());
+        drop(run);
+        assert!(try_acquire_run_target(project, None).is_ok());
     }
 
     #[test]

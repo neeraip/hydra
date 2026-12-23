@@ -1247,7 +1247,14 @@ pub fn delete_element(
 ///
 /// Rejects empty IDs and any that contain whitespace, `;` (the INP comment
 /// character), or quotes — all of which would break INP tokenisation on the
-/// next round-trip. `what` names the thing being renamed for the error text.
+/// next round-trip. Rejects a leading `[` too: the line it starts reads back
+/// as a section header, which loses that element and every one after it. And
+/// `*`, which both formats write where a line names nothing, so whatever
+/// refers to it comes back referring to nothing. `what` names the thing
+/// being renamed for the error text.
+///
+/// Asked only of an ID being given. A model that already holds one of these,
+/// which quotes allow, still opens and keeps it.
 pub(crate) fn validate_element_id(raw: &str) -> Result<String, String> {
     validate_inp_id(raw, "element")
 }
@@ -1262,6 +1269,14 @@ fn validate_inp_id(raw: &str, what: &str) -> Result<String, String> {
     }
     if trimmed.contains([';', '"', '\'']) {
         return Err(format!("{what} ID must not contain ; or quotes"));
+    }
+    if trimmed.starts_with('[') {
+        return Err(format!("{what} ID must not begin with ["));
+    }
+    if trimmed == "*" {
+        return Err(format!(
+            "{what} ID must not be *, which stands for no {what} in the model file"
+        ));
     }
     Ok(trimmed.to_string())
 }
@@ -1372,7 +1387,7 @@ fn rename_element_in_network(
 /// - Node: `base.id`, `[COORDINATES]`, `[TAGS]`, and `options.trace_node`.
 /// - Link: `base.id`, `[VERTICES]`, `[TAGS]`.
 ///
-/// `new_id` must be non-empty, contain no whitespace/`;`/quotes, and be unique
+/// `new_id` must be non-empty, pass [`validate_element_id`], and be unique
 /// across all nodes and links. Fails without mutating anything on any
 /// violation. Renaming to the current ID is a no-op success.
 #[tauri::command(async)]
@@ -3158,6 +3173,87 @@ Duration  0
             validate_inp_id("Test_Pattern", "pattern").unwrap(),
             "Test_Pattern"
         );
+    }
+
+    /// The pipe `[A]` and every pipe after it used to be gone on reopening:
+    /// its line read as the start of another section.
+    #[test]
+    fn an_id_that_would_open_a_section_is_refused() {
+        // Without the control on P3, which would turn the loss into an error.
+        let text = CASCADE_INP.replace("LINK P3 CLOSED IF NODE T1 ABOVE 12\n", "");
+        let mut network = hydra::io::parse(text.as_bytes()).unwrap();
+        rename_element_in_network(&mut network, "pipe", "P2", "[A]").unwrap();
+        let (reopened, _) = hydra::io::parse_tolerant(&hydra::write_inp(&network)).unwrap();
+        assert_eq!(reopened.links.len(), 1, "P3 is lost with it");
+
+        for id in ["[A]", "[A", "[", "  [A]"] {
+            let refusal = validate_inp_id(id, "element").expect_err(id);
+            assert!(refusal.contains("begin with ["), "{refusal}");
+        }
+        // Only the first character opens a section.
+        assert_eq!(validate_inp_id("A[1]", "element").unwrap(), "A[1]");
+    }
+
+    /// `*` is how the file says a tank has no volume curve, so a curve
+    /// called that is one the tank loses.
+    #[test]
+    fn an_id_the_file_uses_for_nothing_is_refused() {
+        let volume_curve_after_a_save = |id: &str| {
+            let mut network = hydra::io::parse(CASCADE_INP.as_bytes()).unwrap();
+            network.curves.push(hydra::Curve {
+                id: id.into(),
+                kind: hydra::CurveKind::TankVolume,
+                points: vec![
+                    hydra::CurvePoint { x: 0.0, y: 0.0 },
+                    hydra::CurvePoint { x: 9.0, y: 900.0 },
+                ],
+            });
+            super::super::wds_attrs::set_attribute(
+                &mut network,
+                None,
+                "T1",
+                "volumeCurve",
+                &serde_json::json!(id),
+            )
+            .unwrap();
+            let reopened = hydra::io::parse(&hydra::write_inp(&network)).unwrap();
+            reopened.nodes.into_iter().find_map(|n| match n.kind {
+                hydra::NodeKind::Tank(t) => t.volume_curve,
+                _ => None,
+            })
+        };
+        assert_eq!(volume_curve_after_a_save("**"), Some("**".to_string()));
+        assert_eq!(volume_curve_after_a_save("*"), None);
+
+        assert!(validate_inp_id("*", "curve").is_err());
+        assert_eq!(validate_inp_id("**", "curve").unwrap(), "**");
+    }
+
+    /// A file can hold such an id in quotes. A project that has one opens,
+    /// keeps it through a save, and can be given a better one.
+    #[test]
+    fn a_model_already_holding_a_refused_id_opens_and_can_be_renamed() {
+        let text = CASCADE_INP.replace("P2  J1", "\"[A]\"  J1");
+        let network = hydra::io::parse(text.as_bytes()).expect("opens");
+        let mut saved = hydra::io::parse(&hydra::write_inp(&network)).expect("opens again");
+        assert_eq!(saved.links.len(), 3);
+        let held = saved.links[1].base.id.clone();
+        assert!(validate_inp_id(&held, "element").is_err(), "{held}");
+        rename_element_in_network(&mut saved, "pipe", &held, "A").expect("renames");
+        assert_eq!(saved.links[1].base.id, "A");
+
+        let drainage = "[OPTIONS]\nFLOW_UNITS CMS\n\
+             [JUNCTIONS]\n\"A B\" 10 3 0 0 0\n* 10 3 0 0 0\n\
+             [OUTFALLS]\nO1 8 FREE NO\n";
+        let (mut network, _) = hydra::swmm::objects::parse_network(drainage);
+        let text = hydra::swmm::inp_writer::write_inp(&network).expect("write");
+        let (saved, _) = hydra::swmm::objects::parse_network(&text);
+        for net in [&network, &saved] {
+            assert_eq!(net.vertices[0].id, "A B");
+            assert_eq!(net.vertices[1].id, "*");
+        }
+        rename_uds_element(&mut network, "*", "J2").expect("renames");
+        assert_eq!(network.vertices[1].id, "J2");
     }
 
     #[test]
