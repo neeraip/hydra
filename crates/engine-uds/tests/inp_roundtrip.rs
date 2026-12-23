@@ -444,7 +444,7 @@ fn every_fixture_survives_export_and_re_import_whole() {
 /// writer states itself, one save per word.
 #[test]
 fn every_word_of_a_choice_survives_export_and_re_import() {
-    let choices: [(&str, &str, &[&str]); 3] = [
+    let choices: [(&str, &str, &[&str]); 4] = [
         (
             "hydraulic_options.inp",
             "NORMAL_FLOW_LIMITED  FROUDE",
@@ -468,6 +468,13 @@ fn every_word_of_a_choice_survives_export_and_re_import() {
                 "INFILTRATION GREEN_AMPT",
                 "INFILTRATION MODIFIED_GREEN_AMPT",
             ],
+        ),
+        // The one name in the overland sections no fixture sets: a flow
+        // read from a series, whose name holds a space here.
+        (
+            "surface_mesh.inp",
+            "SPECIFIED_FLOW  0.17   ",
+            &["TS_FLOW \"Tide 1\""],
         ),
     ];
     let fixtures = fixtures();
