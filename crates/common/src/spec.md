@@ -1,6 +1,6 @@
 # Hydra — Foundation Contract
 
-Status: **v1.18 — 2026-09-08** (v1.1 added opaque per-block options
+Status: **v1.19 — 2026-12-22** (v1.1 added opaque per-block options
 to the production contract, §3.4; v1.2 added the chart fragment item,
 §3.3; v1.3 added engine availability and import formats, §2.1–2.3; v1.4
 added the recognition contract and its routing rules, §2.5; v1.5 — with a
@@ -44,7 +44,8 @@ it only knows the first); v1.18 let a variable's identity come from the
 model, §6.3, so an engine can publish one series per pollutant a model
 declares — a catalog fixed in the engine's own code cannot name objects
 only the model names, which left applications unable to offer
-concentration at all.
+concentration at all; v1.19 refused a new identifier the model's file
+cannot give back, §4.5.3.
 This document follows the same spec-first workflow as the engine specs:
 implementation changes flow from changes here, never the reverse.
 
@@ -1032,6 +1033,14 @@ Everything else is the engine's
 default, and defaults are the engine's judgement — a zero maximum depth
 that means "raise it to the crown of the highest connecting conduit" is a
 sensible default in one engine and meaningless in another.
+
+**An identifier the model's file cannot give back is refused**, at creation
+and at renaming alike. A file format gives some characters a meaning of
+their own: they end a field, open a section, or stand for "none here". An
+identifier made of them is accepted by the model and lost, or takes its
+neighbours with it, the next time the file is opened, far from the edit
+that caused it. The refusal applies to identifiers being given, never to
+those a model already holds: a model that opens keeps opening.
 
 #### 4.5.4 Removal
 
