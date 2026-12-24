@@ -73,7 +73,7 @@ jobs:
         working-directory: crates/gui/frontend
         run: pnpm install --frozen-lockfile
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
         with:
           target: ${{ matrix.target }}
           cache: false
@@ -85,7 +85,7 @@ jobs:
           # evict the caches every other workflow depends on.
           save-if: false
 
-      - uses: cargo-bins/cargo-binstall@v1.26.2
+      - uses: cargo-bins/cargo-binstall@v1.31.0
 
       - name: Cache Tauri CLI
         uses: actions/cache@v6

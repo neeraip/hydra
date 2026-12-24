@@ -57,7 +57,7 @@ jobs:
       gui_tag: ${{ steps.release.outputs['crates/gui--tag_name'] }}
     steps:
       - id: release
-        uses: googleapis/release-please-action@v5.0.0
+        uses: googleapis/release-please-action@v5.0.4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
@@ -81,7 +81,7 @@ jobs:
         with:
           ref: ${{ matrix.pr.headBranchName }}
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
         with:
           cache: false
 
