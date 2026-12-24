@@ -44,7 +44,7 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.3
 
       - name: Install just
-        uses: taiki-e/install-action@v2.91.1
+        uses: taiki-e/install-action@v2.91.5
         with:
           tool: just
 
